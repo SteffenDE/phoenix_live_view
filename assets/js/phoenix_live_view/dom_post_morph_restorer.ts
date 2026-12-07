@@ -53,32 +53,26 @@ export default class DOMPostMorphRestorer {
   //      by storing the id of their previous sibling
   //   3) New elements are going to be put in the right place by morphdom during append.
   //      For prepend, we move them to the first position in the container
-  perform() {
-    const container = DOM.byId(this.containerId);
+  perform(byId: (id: string) => Element | null = (id) => DOM.byId(id) || null) {
+    const container = byId(this.containerId);
     if (!container) {
       return;
     }
     this.elementsToModify.forEach((elementToModify) => {
       if (elementToModify.previousElementId) {
-        maybe(
-          document.getElementById(elementToModify.previousElementId),
-          (previousElem) => {
-            maybe(
-              document.getElementById(elementToModify.elementId),
-              (elem) => {
-                const isInRightPlace =
-                  elem.previousElementSibling &&
-                  elem.previousElementSibling.id == previousElem.id;
-                if (!isInRightPlace) {
-                  previousElem.insertAdjacentElement("afterend", elem);
-                }
-              },
-            );
-          },
-        );
+        maybe(byId(elementToModify.previousElementId), (previousElem) => {
+          maybe(byId(elementToModify.elementId), (elem) => {
+            const isInRightPlace =
+              elem.previousElementSibling &&
+              elem.previousElementSibling.id == previousElem.id;
+            if (!isInRightPlace) {
+              previousElem.insertAdjacentElement("afterend", elem);
+            }
+          });
+        });
       } else {
         // This is the first element in the container
-        maybe(document.getElementById(elementToModify.elementId), (elem) => {
+        maybe(byId(elementToModify.elementId), (elem) => {
           const isInRightPlace = elem.previousElementSibling == null;
           if (!isInRightPlace) {
             container.insertAdjacentElement("afterbegin", elem);
@@ -89,7 +83,7 @@ export default class DOMPostMorphRestorer {
 
     if (this.updateType == "prepend") {
       this.elementIdsToAdd.reverse().forEach((elemId) => {
-        maybe(document.getElementById(elemId), (elem) =>
+        maybe(byId(elemId), (elem) =>
           container.insertAdjacentElement("afterbegin", elem),
         );
       });

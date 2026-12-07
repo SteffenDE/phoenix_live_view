@@ -1,17 +1,9 @@
 import {
-  PHX_COMPONENT,
   PHX_PRUNE,
-  PHX_ROOT_ID,
-  PHX_SESSION,
-  PHX_SKIP,
-  PHX_MAGIC_ID,
-  PHX_STATIC,
   PHX_TRIGGER_ACTION,
   PHX_UPDATE,
   PHX_PATCH_FOCUSED,
   PHX_STREAM,
-  PHX_STREAM_REF,
-  PHX_VIEW_REF,
   PHX_VIEWPORT_TOP,
   PHX_VIEWPORT_BOTTOM,
   PHX_PORTAL,
@@ -26,14 +18,18 @@ import DOMPostMorphRestorer from "./dom_post_morph_restorer";
 import morphdom from "morphdom";
 import View from "./view";
 import LiveSocket from "./live_socket";
-import type Shadow from "./shadow";
-import type { PageUpdate } from "./shadow";
+import {
+  type MorphdomOptions,
+  isKeptByContainer,
+  isSkipped,
+  mergeChildViewAttrs,
+  mergeStickyAttrs,
+  rootOptions,
+} from "./morph_rules";
+import { HTMLSource, type PatchSource } from "./patch_source";
+import StreamPatch from "./stream_patch";
 
 type Stream = Set<any>;
-type MorphdomOptions = Parameters<typeof morphdom>[2] & {
-  // morphdom's types are outdated
-  onBeforeElUpdated: (fromEl: Element, toEl: Element) => boolean | Element;
-};
 type BeforeUpdatedCallback = (fromEl: Element, toEl: Element) => void;
 type AfterAddedCallback = (el: Node) => void;
 type AfterUpdatedCallback = (el: Element) => void;
@@ -41,16 +37,17 @@ type AfterPhxChildAddedCallback = (el: Element) => void;
 type AfterDiscardedCallback = (el: Node) => void;
 type AfterTransitionsDiscardedCallback = (els: Element[]) => void;
 
+/** Patches the page with HTML from the server, or from the shadow if something is locked. */
 export default class DOMPatch {
   private view: View;
   private liveSocket: LiveSocket;
   private container: Element;
   private rootID: string;
-  private html: string | Node;
-  private streams: Stream;
-  private streamInserts: Record<string, any>;
-  private streamComponentRestore: Record<string, any>;
-  private targetCID: number | null;
+  readonly html: string | Node;
+  readonly streams: Stream;
+  readonly targetCID: number | null;
+  private streamPatch: StreamPatch;
+  private source: PatchSource | null;
   private pendingRemoves: any[];
   private phxRemove: string;
   private targetContainer: Element;
@@ -60,19 +57,13 @@ export default class DOMPatch {
   private afterPhxChildAddedCallbacks: AfterPhxChildAddedCallback[];
   private afterDiscardedCallbacks: AfterDiscardedCallback[];
   private afterTransitionsDiscardedCallbacks: AfterTransitionsDiscardedCallback[];
-  // set if the page is updated from the shadow, see Shadow
-  private shadow: Shadow | null;
-  private shadowUpdates: PageUpdate[];
-  // set while the HTML is applied to the shadow instead of the page
-  private shadowTarget: Shadow | null = null;
-
   constructor(
     view: View,
     container: Element,
     html: string | Node,
     streams: Set<Stream>,
     targetCID: number | null,
-    opts: { shadow?: Shadow; updates?: PageUpdate[] } = {},
+    source: PatchSource | null = null,
   ) {
     this.view = view;
     this.liveSocket = view.liveSocket;
@@ -80,12 +71,22 @@ export default class DOMPatch {
     this.rootID = view.root.id;
     this.html = html;
     this.streams = streams;
-    this.streamInserts = {};
-    this.streamComponentRestore = {};
+    this.source = source;
+    this.streamPatch = new StreamPatch(streams, {
+      all: (selector) => DOM.all(document, selector),
+      byId: (id) => document.getElementById(id),
+      ownsItem: (item) => !!view.ownsElement(item),
+      discardItem: (item) => {
+        // only remove the element now if it has no phx-remove binding
+        if (!this.maybePendingRemove(item)) {
+          item.remove();
+          this.onNodeDiscarded(item);
+        }
+      },
+    });
     this.targetCID = targetCID;
     this.pendingRemoves = [];
     this.phxRemove = this.liveSocket.binding("remove");
-    // If we patch a component, we always pass a string
     // With a shadow, the component isn't necessarily on the page.
     this.targetContainer =
       targetCID && !view.shadow
@@ -97,8 +98,10 @@ export default class DOMPatch {
     this.afterPhxChildAddedCallbacks = [];
     this.afterDiscardedCallbacks = [];
     this.afterTransitionsDiscardedCallbacks = [];
-    this.shadow = opts.shadow || null;
-    this.shadowUpdates = opts.updates || [];
+  }
+
+  static fromSource(view: View, source: PatchSource): DOMPatch {
+    return new DOMPatch(view, view.el, "", new Set(), null, source);
   }
 
   beforeUpdated(callback: BeforeUpdatedCallback) {
@@ -137,10 +140,12 @@ export default class DOMPatch {
   }
 
   perform(isJoinPatch) {
-    const { view, liveSocket, html, container } = this;
+    const { view, liveSocket, container, targetContainer } = this;
+    const { streamPatch: streams } = this;
+    const patchSource =
+      this.source || new HTMLSource(targetContainer, this.html, isJoinPatch);
     const reportError = (code, message, metadata, context?) =>
       view.logError(code, message, metadata, context);
-    const { shadow, targetContainer } = this;
 
     const focused = liveSocket.getActiveElement();
     const { selectionStart, selectionEnd } =
@@ -161,67 +166,26 @@ export default class DOMPatch {
 
     let externalFormTriggered: Element | null = null;
 
-    const morph = (targetContainer, source, withChildren = false) => {
+    const morph = (target, source, withRoot = false) => {
       const morphCallbacks: MorphdomOptions = {
-        // normally, we are running with childrenOnly, as the patch HTML for a LV
-        // does not include the LV attrs (data-phx-session, etc.)
-        // when we are patching a live component, we do want to patch the root element as well;
-        // another case is the recursive patch of a stream item that was kept on reset (-> onBeforeNodeAdded)
-        childrenOnly:
-          targetContainer.getAttribute(PHX_COMPONENT) === null && !withChildren,
-        keyedRoot: targetContainer.getAttribute(PHX_COMPONENT) != null,
-        getNodeKey: (node) => {
-          if (!(node instanceof Element)) return null;
-          if (shadow) return shadow.key(node);
-          if (DOM.isPhxDestroyed(node)) {
-            return null;
-          }
-          // If we have a join patch, then by definition there was no PHX_MAGIC_ID.
-          // This is important to reduce the amount of elements morphdom discards.
-          if (isJoinPatch) {
-            return node.id;
-          }
-
-          // If ID was touched by JavaScript hook, use PHX_MAGIC_ID for matching.
-          // This ensures morphdom can match elements even when JS modifies their IDs.
-          if (DOM.private(node, "clientsideIdAttribute")) {
-            return node.getAttribute(PHX_MAGIC_ID);
-          }
-
-          return node.id || node.getAttribute(PHX_MAGIC_ID);
-        },
+        ...rootOptions(target, withRoot),
+        getNodeKey: (node) =>
+          node instanceof Element ? patchSource.key(node) : null,
         // skip indexing from children when container is stream
-        skipFromChildren: (from) => {
-          // the shadow already contains all items in the correct order
-          return !shadow && from.getAttribute(phxUpdate) === PHX_STREAM;
-        },
+        skipFromChildren: (from) =>
+          patchSource.isPartial && from.getAttribute(phxUpdate) === PHX_STREAM,
         // tell morphdom how to add a child
         addChild: (parent: Element, child: Element) =>
-          this.addChild(parent, child),
+          streams.addChild(parent, child),
         onBeforeNodeAdded: (el) => {
           if (!(el instanceof Element)) {
             return el;
           }
 
-          // don't add update_only nodes if they did not already exist
-          if (
-            this.getStreamInsert(el)?.updateOnly &&
-            !this.streamComponentRestore[el.id]
-          ) {
-            return false;
-          }
-
           DOM.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
-
-          let morphedEl = el;
-          // this is a stream item that was kept on reset, recursively morph it
-          if (this.streamComponentRestore[el.id]) {
-            morphedEl = this.streamComponentRestore[el.id];
-            delete this.streamComponentRestore[el.id];
-            morph(morphedEl, el, true);
-          }
-
-          return morphedEl;
+          return streams.beforeAdded(el, (item, source) =>
+            morph(item, source, true),
+          );
         },
         onNodeAdded: (el) => {
           if (!(el instanceof Element)) {
@@ -229,11 +193,11 @@ export default class DOMPatch {
             return;
           }
 
-          this.maybeReOrderStream(el, true);
+          streams.maybeReorder(el, true);
 
           // phx-portal handling
           if (DOM.isPortalTemplate(el)) {
-            portalCallbacks.push(() => this.teleport(el, morph));
+            portalCallbacks.push(() => this.teleport(el, morph, patchSource));
           }
 
           // hack to fix Safari handling of img srcset and video tags
@@ -257,12 +221,7 @@ export default class DOMPatch {
 
           // data-phx-runtime-hook
           if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
-            const script = this.handleRuntimeHook(
-              el as HTMLScriptElement,
-              source,
-            );
-            shadow?.replaceLink(script, el);
-            el = script;
+            el = this.handleRuntimeHook(el as HTMLScriptElement, patchSource);
           }
 
           added.push(el);
@@ -277,16 +236,7 @@ export default class DOMPatch {
           if (el.getAttribute(PHX_PRUNE) !== null) {
             return true;
           }
-          if (
-            !shadow &&
-            el.parentElement !== null &&
-            el.id &&
-            DOM.isPhxUpdate(el.parentElement, phxUpdate, [
-              PHX_STREAM,
-              "append",
-              "prepend",
-            ])
-          ) {
+          if (patchSource.isPartial && isKeptByContainer(el, phxUpdate)) {
             return false;
           }
           // don't remove teleported elements
@@ -296,7 +246,7 @@ export default class DOMPatch {
           if (this.maybePendingRemove(el)) {
             return false;
           }
-          if (this.skipCIDSibling(el)) {
+          if (isSkipped(el)) {
             return false;
           }
 
@@ -320,16 +270,13 @@ export default class DOMPatch {
             externalFormTriggered = el;
           }
           updates.push(el);
-          this.maybeReOrderStream(el, false);
+          streams.maybeReorder(el);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
-          // locked, or not rendered since the last update
-          if (shadow && !shadow.needsUpdate(toEl)) {
+          if (!patchSource.needsUpdate(toEl)) {
             return false;
           }
-          if (shadow) {
-            this.copyTeleportedAttrs(fromEl, toEl);
-          }
+          this.copyTeleportedAttrs(fromEl, toEl);
           DOM.syncPendingAttrs(fromEl, toEl);
           DOM.maintainPrivateHooks(
             fromEl,
@@ -337,7 +284,7 @@ export default class DOMPatch {
             phxViewportTop,
             phxViewportBottom,
           );
-          if (!shadow) {
+          if (patchSource.isPartial) {
             DOM.cleanChildNodes(toEl, phxUpdate, reportError);
           }
           const isFocusedFormEl =
@@ -346,13 +293,13 @@ export default class DOMPatch {
             DOM.isEditableInput(fromEl);
           const focusedSelectChanged =
             isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
-          if (this.skipCIDSibling(toEl)) {
+          if (isSkipped(toEl)) {
             // if this is a live component used in a stream, we may need to reorder it
-            this.maybeReOrderStream(fromEl);
+            streams.maybeReorder(fromEl);
             return false;
           }
           if (DOM.isPhxSticky(fromEl)) {
-            this.mergeStickyAttrs(fromEl, toEl);
+            mergeStickyAttrs(fromEl, toEl);
             return false;
           }
           if (
@@ -376,20 +323,18 @@ export default class DOMPatch {
           }
           // nested view handling
           if (DOM.isPhxChild(toEl)) {
-            this.mergeChildViewAttrs(fromEl, toEl);
+            mergeChildViewAttrs(fromEl, toEl, this.rootID);
             DOM.applyStickyOperations(fromEl);
             return false;
           }
 
           // now copy regular DOM.private data
           DOM.copyPrivates(toEl, fromEl);
-          if (shadow && toEl.hasAttribute(PHX_STREAM_REF)) {
-            this.setStreamRef(toEl, toEl.getAttribute(PHX_STREAM_REF));
-          }
+          DOM.restoreStreamRef(toEl);
 
           // phx-portal handling
           if (DOM.isPortalTemplate(toEl)) {
-            portalCallbacks.push(() => this.teleport(toEl, morph));
+            portalCallbacks.push(() => this.teleport(toEl, morph, patchSource));
             // for the magicId optimization we need to ensure that the template contents
             // are properly updated as they are used when restoring a cloned tree
             // Note: we can't write fromEl.innerHTML = toEl.innerHTML because in Chrome
@@ -419,7 +364,7 @@ export default class DOMPatch {
               fromEl.blur();
             }
             if (
-              !shadow &&
+              patchSource.isPartial &&
               DOM.isPhxUpdate(toEl, phxUpdate, ["append", "prepend"])
             ) {
               appendPrependUpdates.push(
@@ -439,38 +384,28 @@ export default class DOMPatch {
         },
       };
 
-      morphdom(targetContainer, source, morphCallbacks);
+      morphdom(target, source, morphCallbacks);
     };
 
     this.trackBeforeUpdated(container, container);
 
     liveSocket.time("morphdom", () => {
-      this.prepareStreams();
+      streams.start();
 
       // clear stream items from the dead render if they are not inserted again
       if (isJoinPatch) {
-        DOM.all(this.container, `[${phxUpdate}=${PHX_STREAM}]`)
-          // it is important to filter the element before removing them, as
-          // it may happen that streams are nested and the owner check fails if
-          // a parent is removed before a child
-          .filter((el) => this.view.ownsElement(el))
-          .forEach((el) => {
-            Array.from(el.children).forEach((child) => {
-              // we already performed the owner check, each child is guaranteed to be owned
-              // by the view. To prevent the nested owner check from failing in case of nested
-              // streams where the parent is removed before the child, we force the removal
-              this.removeStreamChildElement(child, true);
-            });
-          });
+        streams.clear(
+          DOM.all(container, `[${phxUpdate}=${PHX_STREAM}]`)
+            // it is important to filter the element before removing them, as
+            // it may happen that streams are nested and the owner check fails if
+            // a parent is removed before a child
+            .filter((el) => view.ownsElement(el)),
+        );
       }
 
-      if (shadow) {
-        this.shadowUpdates.forEach(({ el, source }) =>
-          morph(el, source, el !== container),
-        );
-      } else {
-        morph(targetContainer, html);
-      }
+      patchSource.updates.forEach(({ el, source }) =>
+        morph(el, source, el !== container),
+      );
 
       // normal patch complete, teleport elements now
       // and handle nested teleportation up to depth 5
@@ -502,7 +437,7 @@ export default class DOMPatch {
 
     if (liveSocket.isDebugEnabled()) {
       detectDuplicateIds(reportError);
-      detectInvalidStreamInserts(this.streamInserts, reportError);
+      detectInvalidStreamInserts(streams.inserts, reportError);
       // warn if there are any inputs named "id"
       Array.from(document.querySelectorAll("input[name=id]")).forEach(
         (node) => {
@@ -559,212 +494,6 @@ export default class DOMPatch {
     return true;
   }
 
-  /**
-   * Applies the HTML and the streams to the shadow. This has no side effects on the page,
-   * so there are no hooks, transitions, portals or focused elements to consider.
-   *
-   * Returns the components that were removed.
-   */
-  performOnShadow(shadow: Shadow, isJoinPatch: boolean): number[] {
-    const target = this.targetCID
-      ? shadow.findComponent(this.targetCID)
-      : shadow.root;
-    // the component was already removed
-    if (!target) return [];
-
-    const phxUpdate = this.liveSocket.binding(PHX_UPDATE);
-    const reportError = (code, message, metadata, context?) =>
-      this.view.logError(code, message, metadata, context);
-    const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
-    const discarded: Element[] = [];
-    this.shadowTarget = shadow;
-    this.afterDiscarded((el) => {
-      if (el instanceof Element) discarded.push(el);
-    });
-
-    const morph = (target: Element, source, withChildren = false) => {
-      const isComponent = target.hasAttribute(PHX_COMPONENT);
-      const callbacks: MorphdomOptions = {
-        childrenOnly: !isComponent && !withChildren,
-        keyedRoot: isComponent,
-        getNodeKey: (node) => {
-          if (!(node instanceof Element)) return null;
-          return node.id || (!isJoinPatch && node.getAttribute(PHX_MAGIC_ID));
-        },
-        skipFromChildren: (from) => from.getAttribute(phxUpdate) === PHX_STREAM,
-        addChild: (parent: Element, child: Element) =>
-          this.addChild(parent, child),
-        onBeforeNodeAdded: (el) => {
-          if (!(el instanceof Element)) return el;
-          const kept = this.streamComponentRestore[el.id];
-          if (!kept) return this.getStreamInsert(el).updateOnly ? false : el;
-          delete this.streamComponentRestore[el.id];
-          morph(kept, el, true);
-          return kept;
-        },
-        onNodeAdded: (el) => {
-          if (el instanceof Element) this.maybeReOrderStream(el, true);
-        },
-        onBeforeNodeDiscarded: (el) =>
-          !(el instanceof Element) ||
-          el.hasAttribute(PHX_PRUNE) ||
-          !(
-            el.id &&
-            el.parentElement &&
-            DOM.isPhxUpdate(el.parentElement, phxUpdate, [
-              PHX_STREAM,
-              "append",
-              "prepend",
-            ])
-          ),
-        onNodeDiscarded: (el) => this.trackAfterDiscarded(el),
-        onElUpdated: (el) => this.maybeReOrderStream(el, false),
-        onBeforeElUpdated: (fromEl, toEl) => {
-          DOM.cleanChildNodes(toEl, phxUpdate, reportError);
-          if (this.skipCIDSibling(toEl)) {
-            this.maybeReOrderStream(fromEl);
-            return false;
-          }
-          shadow.markRendered(fromEl);
-          if (DOM.isPhxSticky(fromEl)) {
-            this.mergeStickyAttrs(fromEl, toEl);
-            return false;
-          }
-          if (DOM.isIgnored(fromEl, phxUpdate)) {
-            DOM.mergeAttrs(fromEl, toEl, { isIgnored: true });
-            return false;
-          }
-          if (DOM.isPhxChild(toEl)) {
-            this.mergeChildViewAttrs(fromEl, toEl);
-            return false;
-          }
-          DOM.copyPrivates(toEl, fromEl);
-          DOM.applyStickyOperations(toEl);
-          if (DOM.isPortalTemplate(fromEl) && DOM.isPortalTemplate(toEl)) {
-            DOM.mergeAttrs(fromEl, toEl);
-            const from = fromEl.content.firstElementChild;
-            const to = toEl.content.firstElementChild;
-            if (to && this.skipCIDSibling(to)) return false;
-            if (
-              from &&
-              to &&
-              from.id === to.id &&
-              from.tagName === to.tagName
-            ) {
-              morph(from, to, true);
-            } else {
-              Array.from(fromEl.content.children).forEach((el) =>
-                this.trackAfterDiscarded(el),
-              );
-              fromEl.content.replaceChildren(...toEl.content.childNodes);
-            }
-            return false;
-          }
-          if (DOM.isPhxUpdate(toEl, phxUpdate, ["append", "prepend"])) {
-            appendPrependUpdates.push(
-              new DOMPostMorphRestorer(
-                fromEl,
-                toEl,
-                toEl.getAttribute(phxUpdate),
-              ),
-            );
-          }
-          DOM.syncAttrsToProps(toEl);
-          return fromEl;
-        },
-      };
-      morphdom(target, source, callbacks);
-    };
-
-    if (target === shadow.root) {
-      shadow.markRendered(target);
-    }
-    this.prepareStreams();
-    if (isJoinPatch) {
-      shadow.all(`[${phxUpdate}=${PHX_STREAM}] > *`).forEach((child) => {
-        this.removeStreamChildElement(child);
-      });
-    }
-    morph(target, this.html);
-    appendPrependUpdates.forEach((update) => update.perform());
-
-    const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
-    const cids = discarded
-      .flatMap((el) => DOM.all(el, selector).concat(el))
-      .filter((el) => el.matches(selector))
-      .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!));
-    return Array.from(new Set(cids)).filter(
-      (cid) => !shadow.findComponent(cid),
-    );
-  }
-
-  private prepareStreams() {
-    const shadow = this.shadowTarget;
-    this.streams.forEach(([ref, inserts, deleteIds, reset]) => {
-      inserts.forEach(([key, streamAt, limit, updateOnly]) => {
-        this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
-      });
-      if (reset !== undefined) {
-        const selector = `[${PHX_STREAM_REF}="${ref}"]`;
-        const children = shadow
-          ? shadow.all(selector)
-          : DOM.all(document, selector);
-        children.forEach((child) => this.removeStreamChildElement(child));
-      }
-      deleteIds.forEach((id) => {
-        const child = shadow ? shadow.byId(id) : document.getElementById(id);
-        if (child) {
-          this.removeStreamChildElement(child);
-        }
-      });
-    });
-  }
-
-  private addChild(parent: Element, child: Element) {
-    const { ref, streamAt } = this.getStreamInsert(child);
-    if (ref === undefined) {
-      return parent.appendChild(child);
-    }
-
-    this.setStreamRef(child, ref);
-
-    // streaming
-    if (streamAt === 0) {
-      parent.insertAdjacentElement("afterbegin", child);
-    } else if (streamAt === -1) {
-      const lastChild = parent.lastElementChild;
-      if (lastChild && !lastChild.hasAttribute(PHX_STREAM_REF)) {
-        const nonStreamChild = parent.querySelector(
-          `:scope > :not([${PHX_STREAM_REF}])`,
-        );
-        parent.insertBefore(child, nonStreamChild);
-      } else {
-        parent.appendChild(child);
-      }
-    } else if (streamAt > 0) {
-      const sibling = parent.children[streamAt] ?? null;
-      parent.insertBefore(child, sibling);
-    }
-  }
-
-  private mergeStickyAttrs(fromEl: Element, toEl: Element) {
-    [PHX_SESSION, PHX_STATIC, PHX_ROOT_ID].forEach((attr) => {
-      const toVal = toEl.getAttribute(attr);
-      if (toVal && fromEl.getAttribute(attr) !== toVal) {
-        fromEl.setAttribute(attr, toVal);
-      }
-    });
-  }
-
-  private mergeChildViewAttrs(fromEl: Element, toEl: Element) {
-    const prevSession = fromEl.getAttribute(PHX_SESSION);
-    DOM.mergeAttrs(fromEl, toEl, { exclude: [PHX_STATIC] });
-    if (prevSession) {
-      fromEl.setAttribute(PHX_SESSION, prevSession);
-    }
-    fromEl.setAttribute(PHX_ROOT_ID, this.rootID);
-  }
-
   private copyTeleportedAttrs(fromEl: Element, toEl: Element) {
     [PHX_TELEPORTED_REF, PHX_TELEPORTED_SRC].forEach((attr) => {
       const value = fromEl.getAttribute(attr);
@@ -798,7 +527,7 @@ export default class DOMPatch {
 
   private onNodeDiscarded(el) {
     // nested view handling
-    if (!this.shadowTarget && (DOM.isPhxChild(el) || DOM.isPhxSticky(el))) {
+    if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
       this.liveSocket.destroyViewByEl(el);
     }
     this.trackAfterDiscarded(el);
@@ -810,99 +539,6 @@ export default class DOMPatch {
       return true;
     } else {
       return false;
-    }
-  }
-
-  private removeStreamChildElement(child, force = false) {
-    // make sure to only remove elements owned by the current view
-    // see https://github.com/phoenixframework/phoenix_live_view/issues/3047
-    // and https://github.com/phoenixframework/phoenix_live_view/issues/3681
-    if (!force && !this.shadowTarget && !this.view.ownsElement(child)) {
-      return;
-    }
-    // the shadow only contains elements of this view
-    if (this.shadowTarget && child.parentElement) {
-      this.shadowTarget.markRendered(child.parentElement);
-    }
-
-    // we need to store the node if it is actually re-added in the same patch
-    // we do NOT want to execute phx-remove, we do NOT want to call onNodeDiscarded
-    if (this.streamInserts[child.id]) {
-      this.streamComponentRestore[child.id] = child;
-      child.remove();
-    } else {
-      // only remove the element now if it has no phx-remove binding
-      if (this.shadowTarget || !this.maybePendingRemove(child)) {
-        child.remove();
-        this.onNodeDiscarded(child);
-      }
-    }
-  }
-
-  private getStreamInsert(el) {
-    const insert = el.id ? this.streamInserts[el.id] : {};
-    return insert || {};
-  }
-
-  private setStreamRef(el, ref) {
-    DOM.putStreamRef(el, ref);
-  }
-
-  private maybeReOrderStream(el: Element, isNew = false) {
-    const { ref, streamAt, reset } = this.getStreamInsert(el);
-    if (streamAt === undefined) {
-      return;
-    }
-
-    // we need to set the PHX_STREAM_REF here as well as addChild is invoked only for parents
-    this.setStreamRef(el, ref);
-
-    if (!reset && !isNew) {
-      // we only reorder if the element is new or it's a stream reset
-      return;
-    }
-
-    // check if the element has a parent element;
-    // it doesn't if we are currently recursively morphing (restoring a saved stream child)
-    // because the element is not yet added to the real dom;
-    // reordering does not make sense in that case anyway
-    if (!el.parentElement) {
-      return;
-    }
-
-    if (streamAt === 0) {
-      DOM.moveBefore(el.parentElement, el, el.parentElement.firstElementChild);
-    } else if (streamAt > 0) {
-      const children = Array.from(el.parentElement.children);
-      const oldIndex = children.indexOf(el);
-      if (streamAt >= children.length - 1) {
-        DOM.moveBefore(el.parentElement, el, null);
-      } else {
-        const sibling = children[streamAt];
-        if (oldIndex > streamAt) {
-          DOM.moveBefore(el.parentElement, el, sibling);
-        } else {
-          DOM.moveBefore(el.parentElement, el, sibling.nextElementSibling);
-        }
-      }
-    }
-
-    this.maybeLimitStream(el);
-  }
-
-  private maybeLimitStream(el) {
-    const { limit } = this.getStreamInsert(el);
-    if (limit !== null) {
-      const children = Array.from(el.parentElement.children);
-      if (limit < 0 && children.length > limit * -1) {
-        children
-          .slice(0, children.length + limit)
-          .forEach((child) => this.removeStreamChildElement(child));
-      } else if (limit >= 0 && children.length > limit) {
-        children
-          .slice(limit)
-          .forEach((child) => this.removeStreamChildElement(child));
-      }
     }
   }
 
@@ -938,11 +574,7 @@ export default class DOMPatch {
     return !fromEl.isEqualNode(toEl);
   }
 
-  private skipCIDSibling(el) {
-    return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
-  }
-
-  private teleport(el, morph) {
+  private teleport(el, morph, patchSource: PatchSource) {
     const targetSelector = el.getAttribute(PHX_PORTAL);
     const portalContainer = document.querySelector(targetSelector);
     if (!portalContainer) {
@@ -954,7 +586,7 @@ export default class DOMPatch {
     // the case here
     const toTeleport = el.content.firstElementChild;
     // the PHX_SKIP optimization can also apply inside of the <template> elements
-    if (this.skipCIDSibling(toTeleport)) {
+    if (toTeleport && isSkipped(toTeleport)) {
       return;
     }
     if (!toTeleport?.id) {
@@ -978,7 +610,7 @@ export default class DOMPatch {
         toTeleport.localName,
       );
       portalContainer.appendChild(portalTarget);
-      this.shadow?.replaceLink(portalTarget, toTeleport);
+      patchSource.elementReplaced(portalTarget, toTeleport);
     }
     // mark the target as teleported;
     // to prevent unnecessary attribute modifications, we set the attribute
@@ -990,9 +622,7 @@ export default class DOMPatch {
     // We need to clone the element, because in some cases morphdom might
     // morph the same element multiple times and morphdom modifies the source
     // element.
-    const source = this.shadow
-      ? this.shadow.copySource(toTeleport)
-      : toTeleport.cloneNode(true);
+    const source = patchSource.copy(toTeleport);
     this.copyTeleportedAttrs(toTeleport, source);
     morph(portalTarget, source, true);
     toTeleport.removeAttribute(PHX_TELEPORTED_REF);
@@ -1003,22 +633,10 @@ export default class DOMPatch {
     this.view.pushPortalElementId(toTeleport.id);
   }
 
-  private handleRuntimeHook(el: HTMLScriptElement, source: string) {
+  private handleRuntimeHook(el: HTMLScriptElement, patchSource: PatchSource) {
     // usually, scripts are not executed when morphdom adds them to the DOM
     // we special case runtime colocated hooks
-    const name = el.getAttribute(PHX_RUNTIME_HOOK)!;
-    let nonce = el.hasAttribute("nonce") ? el.getAttribute("nonce") : null;
-    if (nonce !== null && this.shadow) {
-      // browsers hide the attribute once the element is on the page
-      nonce = el.nonce || nonce;
-    } else if (nonce !== null) {
-      const template = document.createElement("template");
-      template.innerHTML = source;
-      nonce =
-        template.content
-          .querySelector(`script[${PHX_RUNTIME_HOOK}="${CSS.escape(name)}"]`)
-          ?.getAttribute("nonce") ?? null;
-    }
+    const nonce = el.hasAttribute("nonce") ? patchSource.scriptNonce(el) : null;
     const script = document.createElement("script");
     script.textContent = el.textContent;
     DOM.mergeAttrs(script, el, { isIgnored: false });
@@ -1026,6 +644,7 @@ export default class DOMPatch {
       script.nonce = nonce;
     }
     el.replaceWith(script);
+    patchSource.elementReplaced(script, el);
     return script;
   }
 }

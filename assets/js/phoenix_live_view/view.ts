@@ -66,6 +66,8 @@ import Browser from "./browser";
 import DOM, { FormInputLike, QueryableNode } from "./dom";
 import ElementRef from "./element_ref";
 import Shadow from "./shadow";
+import ShadowPatch from "./shadow_patch";
+import ShadowSource from "./shadow_source";
 import DOMPatch from "./dom_patch";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
@@ -526,7 +528,7 @@ export default class View {
 
   dropPendingRefs() {
     if (this.shadow) {
-      const parked = this.shadow.parkedElements(":scope");
+      const parked = Array.from(this.shadow.parked);
       this.shadow = null;
       this.afterElementsRemoved(parked, false);
     }
@@ -697,14 +699,19 @@ export default class View {
   }
 
   performPatch(patch, pruneCids, isJoinPatch = false) {
-    if (!this.shadow && Shadow.lockedElements(this).length > 0) {
+    if (!this.shadow && Shadow.hasLocks(this)) {
       this.shadow = new Shadow(this);
     }
     if (!this.shadow) {
       return this.performPagePatch(patch, pruneCids, isJoinPatch);
     }
 
-    const removedCIDs = patch.performOnShadow(this.shadow, isJoinPatch);
+    const removedCIDs = new ShadowPatch(
+      this,
+      this.shadow,
+      patch,
+      isJoinPatch,
+    ).perform();
     // A component that is added back must be rendered completely, even if it is still
     // visible in a locked element.
     removedCIDs.forEach((cid) => this.rendered?.resetRender(cid));
@@ -718,21 +725,16 @@ export default class View {
   // Released elements are updated as if their lock was already removed.
   updatePageFromShadow(released: Set<Element>, pruneCids: boolean) {
     const shadow = this.shadow!;
-    const { updates, discarded, isLocked } = shadow.preparePage(released);
+    const source = new ShadowSource(shadow, released);
+    source.prepare();
     let phxChildrenAdded = false;
-    if (updates.length > 0) {
-      const patch = new DOMPatch(this, this.el, "", new Set(), null, {
-        shadow,
-        updates,
-      });
+    if (source.updates.length > 0) {
+      const patch = DOMPatch.fromSource(this, source);
       phxChildrenAdded = this.performPagePatch(patch, pruneCids, false);
     }
-    shadow.pageUpdated();
-    this.afterElementsRemoved(
-      discarded.filter((el) => !el.isConnected),
-      pruneCids,
-    );
-    if (!isLocked && this.shadow === shadow) {
+    source.finish();
+    this.afterElementsRemoved(source.discarded, pruneCids);
+    if (!source.isLocked && this.shadow === shadow) {
       this.shadow = null;
     }
     return phxChildrenAdded;
@@ -2858,11 +2860,7 @@ export default class View {
   private hasComponent(cid) {
     return (
       DOM.findComponent(this.id, cid) !== null ||
-      (this.shadow !== null &&
-        (this.shadow.findComponent(cid) !== null ||
-          this.shadow.parkedElements(
-            `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}="${cid}"]`,
-          ).length > 0))
+      (this.shadow !== null && this.shadow.hasComponent(cid))
     );
   }
 

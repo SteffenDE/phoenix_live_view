@@ -117,15 +117,19 @@ theorem.
 
 ## Implementation and tests
 
-`shadow.ts` implements the algorithm. `DOMPatch` applies the HTML to the shadow, and then
-updates the page from it.
+- `shadow.ts` is the copy of the page without locks.
+- `shadow_patch.ts` applies HTML from the server to the shadow.
+- `shadow_source.ts` decides what to update on the page, with the same steps as the model.
+  `dom_patch.ts` then updates the page.
+
+The tests are:
 
 - `model.ts` is the algorithm from `Locks.lean` in TypeScript, translated by hand.
 - `locks_test.ts` runs random sessions and compares the page with the model after each step.
   It also checks unique IDs, typed text in an unfocused input, and which components are
   reported as removed.
 - `shadow_test.ts` tests single cases for elements without an ID, focused inputs, hooks,
-  hidden elements, `phx-update="ignore"`, portals, nested LiveViews and pages without locks.
+  hidden elements, `phx-update` with `ignore`, `append` and `prepend`, portals, nested LiveViews and pages without locks.
 
 ## Limits
 

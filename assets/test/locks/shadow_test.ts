@@ -160,6 +160,43 @@ describe("locked elements", () => {
     expect(find("#ignored").dataset.text).toBe("2");
   });
 
+  test.each([
+    ["append", "abc"],
+    ["prepend", "cab"],
+  ])("freeze containers with phx-update=%s", (update, expected) => {
+    const html = (...items: string[][]) =>
+      `<div id="list" phx-update="${update}">${items
+        .map(([id, text]) => `<p id="${id}">${text}</p>`)
+        .join("")}</div>`;
+    start(html(["a", "a"], ["b", "b"]));
+    const ref = lock("#list");
+    // the server sends an existing item after a new one
+    patch(html(["c", "c"], ["a", "a"]));
+    expect(find("#list").textContent).toBe("ab");
+    ack(ref);
+    expect(find("#list").textContent).toBe(expected);
+
+    // the same without a lock
+    patch("");
+    patch(html(["a", "a"], ["b", "b"]));
+    patch(html(["c", "c"], ["a", "a"]));
+    expect(find("#list").textContent).toBe(expected);
+  });
+
+  test("keep elements if client code changed their id", () => {
+    const html = (text: string) =>
+      `<p id="lock">${text}</p><b data-phx-id="m1">${text}</b>`;
+    start(html("0"));
+    const el = find("b");
+    view.liveSocket.js().setAttribute(el, "id", "client");
+    const ref = lock("#lock");
+    patch(html("1"));
+    expect(find("b")).toBe(el);
+    expect(el.textContent).toBe("1");
+    ack(ref);
+    expect(find("b")).toBe(el);
+  });
+
   test("freeze portals inside of them", () => {
     const html = (text: string) =>
       `<div id="lock"><template id="portal" data-phx-portal="#target"><p id="content">${text}</p></template></div><i>${text}</i>`;

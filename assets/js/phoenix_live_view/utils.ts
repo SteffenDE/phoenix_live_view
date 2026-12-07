@@ -65,10 +65,11 @@ export function detectDuplicateIds(reportError: LogError = logError) {
 export function detectInvalidStreamInserts(
   inserts,
   reportError: LogError = logError,
+  byId: (id: string) => Element | null = (id) => document.getElementById(id),
 ) {
   const invalidContainers = new Set<Element>();
   Object.keys(inserts).forEach((id) => {
-    const streamEl = document.getElementById(id);
+    const streamEl = byId(id);
     if (
       streamEl &&
       streamEl.parentElement &&

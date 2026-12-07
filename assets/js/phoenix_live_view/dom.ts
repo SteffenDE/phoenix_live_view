@@ -848,10 +848,18 @@ const DOM = {
     ops.forEach(([name, op, _stashed]) => this.putSticky(el, name, op));
   },
 
+  // The stream ref is not part of the HTML, so it must be applied after each patch.
   putStreamRef(el, ref) {
     DOM.putSticky(el, PHX_STREAM_REF, (el) =>
       el.setAttribute(PHX_STREAM_REF, ref),
     );
+  },
+
+  // Copies of an element have the attribute, but not the private data.
+  restoreStreamRef(el) {
+    if (el.hasAttribute(PHX_STREAM_REF)) {
+      DOM.putStreamRef(el, el.getAttribute(PHX_STREAM_REF));
+    }
   },
 
   // When supported, use the atomic moveBefore
