@@ -9,6 +9,7 @@ import {
   KEYED,
   KEYED_COUNT,
   KEYED_MOVED,
+  ROOT,
   TEMPLATES,
 } from "phoenix_live_view/constants";
 
@@ -357,6 +358,43 @@ describe("Rendered", () => {
     <span>0: <b data-phx-id="c3-123" data-phx-component="3" data-phx-view="123">FROM index_1 world</b></span><span>1: <b data-phx-id="c4-123" data-phx-component="4" data-phx-view="123">FROM index_2 world</b></span>
   </p>
 </div>`.trim(),
+      );
+    });
+
+    test("only skips function components that were rendered before", () => {
+      const rendered = new Rendered("123", {
+        0: 1,
+        1: "",
+        [STATIC]: ["", "", ""],
+        [COMPONENTS]: {
+          1: { 0: "", 1: "", [STATIC]: ["<div>", "", "</div>"], [ROOT]: 1 },
+        },
+      });
+      rendered.toString();
+
+      // the component is added back with a new function component
+      rendered.resetRender(1);
+      rendered.mergeDiff({
+        [COMPONENTS]: {
+          1: { 1: { 0: "new", [STATIC]: ["<p>", "</p>"], [ROOT]: 1 } },
+        },
+      });
+      const root =
+        '<div data-phx-id="c1-123" data-phx-component="1" data-phx-view="123"';
+      expect(rendered.toString([1]).buffer).toBe(
+        `${root}><p data-phx-id="m1-123">new</p></div>`,
+      );
+
+      // the component is skipped, which discards its content
+      rendered.mergeDiff({ 1: "changed" });
+      expect(rendered.toString([]).buffer).toBe(
+        `${root} data-phx-skip></div>changed`,
+      );
+
+      // the function component has the same id as the rendered one
+      rendered.mergeDiff({ [COMPONENTS]: { 1: { 0: "text" } } });
+      expect(rendered.componentToString(1).buffer).toBe(
+        `${root}>text<p data-phx-id="m1-123">new</p></div>`,
       );
     });
 
