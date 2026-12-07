@@ -386,8 +386,11 @@ export default class Rendered {
     }
 
     // this condition is called when first rendering an optimizable function component.
-    // LC have their magicId previously set
-    if (changeTracking && isRoot && !rendered.magicId) {
+    // LC have their magicId previously set. The magicId must also be set when
+    // changeTracking is false. Otherwise, it would be set by a later render whose
+    // HTML may be discarded because a parent is skipped, and we would then skip
+    // an element that is not on the page.
+    if (isRoot && !rendered.magicId) {
       rendered.newRender = true;
       rendered.magicId = this.nextMagicID();
     }
@@ -399,18 +402,12 @@ export default class Rendered {
     // We can only skip when changeTracking is supported,
     // and when the root element hasn't experienced an unrendered merge (newRender true).
     if (isRoot) {
-      let skip = false;
-      let attrs;
       // When a LC is re-added to the page, we need to re-render the entire LC tree,
       // therefore changeTracking is false; however, we need to keep all the magicIds
       // from any function component so the next time the LC is updated, we can apply
       // the skip optimization
-      if (changeTracking || rendered.magicId) {
-        skip = changeTracking && !rendered.newRender;
-        attrs = { [PHX_MAGIC_ID]: rendered.magicId, ...rootAttrs };
-      } else {
-        attrs = rootAttrs;
-      }
+      const skip = changeTracking && !rendered.newRender;
+      const attrs = { [PHX_MAGIC_ID]: rendered.magicId, ...rootAttrs };
       if (skip) {
         attrs[PHX_SKIP] = true;
       }
