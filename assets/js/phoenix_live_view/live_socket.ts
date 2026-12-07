@@ -1102,6 +1102,13 @@ export default class LiveSocket {
   }
 
   /** @internal */
+  viewsWithShadow(): View[] {
+    return (Object.values(this.roots) as View[])
+      .flatMap((root) => root.withDescendants())
+      .filter((view) => view.shadow);
+  }
+
+  /** @internal */
   destroyViewByEl(el) {
     const root = this.getRootById(el.getAttribute(PHX_ROOT_ID));
     if (root && root.id === el.id) {

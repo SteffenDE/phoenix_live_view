@@ -34,7 +34,10 @@ export default class Model {
   }
 
   private update() {
-    const known = (id: string) => find(this.page, id) || this.parked.get(id);
+    const known = (id: string) =>
+      [this.page, ...this.parked.values()]
+        .map((el) => (el.id === id ? el : find(el, id)))
+        .find((el) => el);
     const kept = (el: Element) =>
       (el.id && this.locks.has(el.id) && known(el.id)) || null;
 
@@ -56,13 +59,15 @@ export default class Model {
     };
     const page = build(this.shadow);
 
-    const hidden = [...this.locks.keys()].filter((id) => !find(page, id));
-    const removed = new Set([...outside, ...hidden]);
+    const hidden = [...this.locks.keys()]
+      .filter((id) => !find(page, id))
+      .flatMap((id) => known(id) || [])
+      .map((el) => prune(el, outside));
     const parked = new Map<string, Element>();
-    hidden.forEach((id) => {
-      const old = known(id);
-      if (old) parked.set(id, prune(old, removed));
-    });
+    hidden
+      // it stays inside of another hidden element
+      .filter(({ id }) => !hidden.some((el) => find(el, id)))
+      .forEach((el) => parked.set(el.id, el));
     this.page = page;
     this.parked = parked;
   }

@@ -1,6 +1,6 @@
 # Laws for locked elements
 
-Status: proposal. `main` does not satisfy all of these laws.
+Status: implemented on this branch. See the end of this document for what is proven and tested.
 
 An element is locked while it waits for the server to acknowledge an event. This
 document defines what the client must guarantee while elements are locked. The laws
@@ -112,6 +112,24 @@ server page and a list of hidden locked elements, but no nested copies. Check it
 `session_locked` is about the tag, attributes and text of the locked element. Its children
 can still leave because of law 1.
 
-The proofs are about the model, not about the JavaScript code. `model.ts` is the same
-algorithm in TypeScript, written by hand, so that tests can compare the client with it. Laws 6
-and 8 to 16 have no theorem.
+The proofs are about the model, not about the JavaScript code. Laws 6 and 8 to 16 have no
+theorem.
+
+## Implementation and tests
+
+`shadow.ts` implements the algorithm. `DOMPatch` applies the HTML to the shadow, and then
+updates the page from it.
+
+- `model.ts` is the algorithm from `Locks.lean` in TypeScript, translated by hand.
+- `locks_test.ts` runs random sessions and compares the page with the model after each step.
+  It also checks unique IDs, typed text in an unfocused input, and which components are
+  reported as removed.
+- `shadow_test.ts` tests single cases for elements without an ID, focused inputs, hooks,
+  hidden elements, `phx-update="ignore"`, portals, nested LiveViews and pages without locks.
+
+## Limits
+
+- An element without an ID is matched by its position, as without locks. If the server inserts
+  an element before it, it can be replaced, and then its lock ends.
+- An element without a lock that moves into a locked element is removed, and added again at
+  the release. Its hook is destroyed and mounted again.

@@ -1,0 +1,362 @@
+import { Socket } from "phoenix";
+import LiveSocket from "phoenix_live_view/live_socket";
+import { rootContainer, simulateJoinedView } from "../test_helpers";
+import Model from "./model";
+import Server, { COMPONENTS, STREAMS, ZONES } from "./server";
+
+/**
+ * A step is one thing that happens in a session. Steps only contain random numbers
+ * that are resolved when they run, so any subset of a session is valid, too.
+ */
+export type Change =
+  | { change: "text" }
+  | { change: "wrap"; zone: string }
+  | { change: "move"; name: string; place: string | undefined; index: number }
+  | { change: "assign"; name: string; key: "text" | "inner" | "extra" }
+  | { change: "insert"; stream: string; at: number; existing: number | null }
+  | { change: "delete"; stream: string; index: number }
+  | { change: "reset"; stream: string };
+export type Step =
+  // the server renders the LiveView or a single component
+  | { step: "view"; all: boolean; changes: Change[] }
+  | { step: "component"; name: string; changes: Change[] }
+  // an event locks an element until the server replies; replies arrive in order
+  | { step: "lock"; id: string }
+  | { step: "ack" }
+  // the user types into an input that the server doesn't know
+  | { step: "type" }
+  // the server handles the next message about removed components
+  | { step: "cids" };
+
+export const generate = (seed: number, length: number): Step[] => {
+  let state = seed;
+  // mulberry32
+  const random = (n: number): number => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+  const pick = <T>(items: readonly T[]): T => items[random(items.length)];
+  const times = <T>(n: number, fun: () => T): T[] =>
+    Array.from({ length: n }, fun);
+
+  const streamChange = (stream: string): Change =>
+    pick<() => Change>([
+      () => ({
+        change: "insert",
+        stream,
+        at: pick([0, -1]),
+        existing: random(3) === 0 ? random(10) : null,
+      }),
+      () => ({ change: "delete", stream, index: random(10) }),
+      () =>
+        random(3) === 0
+          ? { change: "reset", stream }
+          : { change: "delete", stream, index: 0 },
+    ])();
+  const assign = (name: string): Change => ({
+    change: "assign",
+    name,
+    key: pick(["text", "inner", "extra"] as const),
+  });
+  const move = (): Change => {
+    const name = pick(COMPONENTS);
+    // The client drops stream items of a removed component, so the list moves
+    // between zones, but it is never removed.
+    const places =
+      name === "list"
+        ? ZONES
+        : name === "parent"
+          ? [...ZONES, undefined]
+          : [...ZONES, "parent", undefined];
+    return { change: "move", name, place: pick(places), index: random(3) };
+  };
+  const viewChange = (): Change =>
+    pick<() => Change>([
+      () => ({ change: "text" }),
+      () => ({ change: "wrap", zone: pick(ZONES) }),
+      move,
+      move,
+      () => assign(pick(COMPONENTS)),
+      () => streamChange(pick(STREAMS)),
+    ])();
+
+  return times(length, () =>
+    pick<() => Step>([
+      () => ({
+        step: "view",
+        all: random(4) === 0,
+        changes: times(1 + random(3), viewChange),
+      }),
+      () => ({
+        step: "view",
+        all: false,
+        changes: times(1 + random(3), viewChange),
+      }),
+      () => {
+        const name = pick(COMPONENTS);
+        const change = () =>
+          name === "list" && random(2) ? streamChange("list") : assign(name);
+        return {
+          step: "component",
+          name,
+          changes: times(1 + random(2), change),
+        };
+      },
+      () => ({
+        step: "lock",
+        id: pick(["outer", "inner", "other", ...COMPONENTS]),
+      }),
+      () => ({ step: "ack" }),
+      () => ({ step: random(2) ? "type" : "cids" }),
+    ])(),
+  );
+};
+
+const applyChange = (server: Server, change: Change, version: string) => {
+  switch (change.change) {
+    case "text":
+      server.text = version;
+      break;
+    case "wrap":
+      server.wrapped[change.zone] = !server.wrapped[change.zone];
+      break;
+    case "move":
+      server.move(change.name, change.place, change.index);
+      break;
+    case "assign": {
+      const assigns = server.assigns[change.name];
+      assigns[change.key] =
+        change.key === "extra" && assigns.extra ? "" : version;
+      break;
+    }
+    case "insert": {
+      const { items } = server.streams[change.stream];
+      const existing =
+        change.existing !== null && items.length > 0
+          ? items[change.existing % items.length][0]
+          : null;
+      const id = existing || `${change.stream}-${version}`;
+      server.insert(change.stream, id, version, change.at);
+      break;
+    }
+    case "delete": {
+      const { items, inserts } = server.streams[change.stream];
+      const item = items[change.index % items.length];
+      // an item that was inserted by the same diff
+      if (item && !inserts.some(([id]) => id === item[0])) {
+        server.delete(change.stream, item[0]);
+      }
+      break;
+    }
+    case "reset":
+      // a reset applies to the items from before the diff
+      if (server.streams[change.stream].inserts.length === 0) {
+        server.reset(change.stream);
+      }
+  }
+};
+
+// Only keeps the tags, ids and text.
+const normalize = (container: Element): string => {
+  const copy = container.cloneNode(true) as Element;
+  copy.querySelectorAll("*").forEach((el) => {
+    Array.from(el.attributes)
+      .filter(({ name }) => name !== "id")
+      .forEach(({ name }) => el.removeAttribute(name));
+  });
+  return copy.innerHTML;
+};
+
+export class Mismatch extends Error {}
+
+/** Runs the steps and throws if the page is wrong after any of them. */
+export const run = async (steps: Step[]) => {
+  document.body.innerHTML = "";
+  const socket = new LiveSocket("/live", Socket);
+  const el: HTMLElement = rootContainer("");
+  el.setAttribute("data-phx-session", "session");
+  const view: any = simulateJoinedView(el, socket);
+  const server = new Server();
+  const messages: (() => void)[] = [];
+  const wronglyReported: string[] = [];
+  const refs: number[] = [];
+  let model: Model;
+  let version = 0;
+  let typed = "";
+
+  view.pushWithReply = (_refGenerator, event, { cids }) =>
+    new Promise((resolve) => {
+      wronglyReported.push(...server.placedComponents(cids));
+      messages.push(() => {
+        if (event === "cids_will_destroy") server.willDestroy(cids);
+        const resp =
+          event === "cids_destroyed" ? { cids: server.destroyed(cids) } : {};
+        resolve({ type: "ok", resp });
+      });
+    });
+
+  const update = (diff: object) => {
+    // merging changes the diff
+    if (Object.keys(diff).length > 0)
+      view.update(JSON.parse(JSON.stringify(diff)), []);
+  };
+  const compare = (what: string, got: string, want: string) => {
+    if (got !== want)
+      throw new Mismatch(`${what}\n  got:  ${got}\n  want: ${want}`);
+  };
+  const check = () => {
+    const ids = Array.from(el.querySelectorAll("[id]")).map(({ id }) => id);
+    const duplicates = ids.filter((id, index) => ids.indexOf(id) !== index);
+    compare("duplicate ids", `${duplicates}`, "");
+    compare("the page", normalize(el), normalize(model.page));
+    compare("components reported as removed", `${wronglyReported}`, "");
+    compare(
+      "the input",
+      el.querySelector<HTMLInputElement>("#input")!.value,
+      typed,
+    );
+  };
+  const ack = () => {
+    const ref = refs.shift();
+    if (ref !== undefined) {
+      view.undoRefs(ref, "event");
+      model.ack(ref);
+    }
+  };
+
+  const runStep = (step: Step) => {
+    switch (step.step) {
+      case "view":
+      case "component": {
+        step.changes.forEach((change) =>
+          applyChange(server, change, String(++version)),
+        );
+        update(
+          step.step === "view"
+            ? server.renderView(step.all)
+            : server.renderComponent(step.name),
+        );
+        model.diff(server.toHTML());
+        break;
+      }
+      case "lock": {
+        const target = el.querySelector(`[id="${step.id}"]`);
+        if (target) {
+          refs.push(view.ref);
+          model.lock(step.id, view.ref);
+          view.putRef(
+            [{ el: target, lock: true, loading: true }],
+            "event",
+            "click",
+          );
+        }
+        break;
+      }
+      case "ack":
+        ack();
+        break;
+      case "type":
+        typed = `typed ${++version}`;
+        el.querySelector<HTMLInputElement>("#input")!.value = typed;
+        break;
+      case "cids":
+        messages.shift()?.();
+    }
+  };
+
+  const handleReplies = async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+
+  const errors = jest.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    update(server.renderView());
+    model = new Model(server.toHTML());
+    check();
+    for (const step of steps) {
+      runStep(step);
+      await handleReplies();
+      check();
+    }
+    while (refs.length > 0) {
+      ack();
+      check();
+    }
+    while (messages.length > 0) {
+      messages.shift()!();
+      await handleReplies();
+    }
+    check();
+    compare(
+      "components that were not reported",
+      `${server.leakedComponents()}`,
+      "",
+    );
+  } finally {
+    errors.mockRestore();
+    socket.destroyAllViews();
+    document.body.innerHTML = "";
+  }
+};
+
+const failure = async (steps: Step[]): Promise<Error | null> => {
+  try {
+    await run(steps);
+    return null;
+  } catch (error) {
+    return error as Error;
+  }
+};
+
+/** Returns the error of a failing session and a minimal session that also fails. */
+export const findFailure = async (
+  steps: Step[],
+): Promise<{ steps: Step[]; error: Error } | null> => {
+  let error = await failure(steps);
+  if (!error) return null;
+
+  // Remove steps, then single changes, until every remaining one is necessary.
+  let isSmaller = true;
+  const attempt = async (candidate: Step[]): Promise<boolean> => {
+    const candidateError = await failure(candidate);
+    if (!candidateError) return false;
+    steps = candidate;
+    error = candidateError;
+    return (isSmaller = true);
+  };
+  while (isSmaller) {
+    isSmaller = false;
+    for (let size = steps.length >> 1; size > 0; size >>= 1) {
+      for (let i = 0; i + size <= steps.length;) {
+        const isRemoved = await attempt([
+          ...steps.slice(0, i),
+          ...steps.slice(i + size),
+        ]);
+        if (!isRemoved) i += size;
+      }
+    }
+    for (let i = 0; i < steps.length; i++) {
+      for (let j = 0; ;) {
+        const step = steps[i];
+        if (
+          !("changes" in step) ||
+          step.changes.length < 2 ||
+          j >= step.changes.length
+        )
+          break;
+        const changes = step.changes.filter((_change, index) => index !== j);
+        if (
+          !(await attempt(
+            steps.map((other, index) =>
+              index === i ? { ...step, changes } : other,
+            ),
+          ))
+        )
+          j++;
+      }
+    }
+  }
+  return { steps, error };
+};

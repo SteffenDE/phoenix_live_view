@@ -2,6 +2,7 @@ import { Socket } from "phoenix";
 import { createHook } from "phoenix_live_view/index";
 import LiveSocket from "phoenix_live_view/live_socket";
 import DOM from "phoenix_live_view/dom";
+import DOMPatch from "phoenix_live_view/dom_patch";
 import LiveUploader from "phoenix_live_view/live_uploader";
 import UploadEntry from "phoenix_live_view/upload_entry";
 import View from "phoenix_live_view/view";
@@ -3197,12 +3198,13 @@ describe("View + Component", function () {
       [0, 1, false, false],
       [1, 0, false, false],
     ] as const)(
-      "nested clones reconcile once (parent %i, child %i, opt-in %s, focused %s)",
+      "nested locks reconcile once (parent %i, child %i, opt-in %s, focused %s)",
       (parentRef, childRef, patchFocused, focused) => {
         const liveSocket = new LiveSocket("/live", Socket);
         const el = rootContainer(
           '<form id="form"><input id="input" value="initial" phx-patch-focused /></form>',
         );
+        el.setAttribute("data-phx-session", "session");
         const view = simulateJoinedView(el, liveSocket);
         const form = el.querySelector("form")!;
         const input = el.querySelector("input")!;
@@ -3215,32 +3217,32 @@ describe("View + Component", function () {
           node.setAttribute("data-phx-ref-loading", String(ref));
         }
         input.value = "si";
-        const formClone = form.cloneNode(true) as HTMLFormElement;
-        const outerInput = formClone.querySelector("input")!;
-        const nestedInput = outerInput.cloneNode(true) as HTMLInputElement;
-        nestedInput.value = "server";
-        if (!patchFocused) nestedInput.removeAttribute("phx-patch-focused");
-        DOM.putPrivate(outerInput, "data-phx-ref-lock", nestedInput);
-        DOM.putPrivate(form, "data-phx-ref-lock", formClone);
+        const attr = patchFocused ? "phx-patch-focused" : "";
+        view.performPatch(
+          new DOMPatch(
+            view,
+            el,
+            `<div><form id="form"><input id="input" value="server" ${attr} /></form></div>`,
+            new Set(),
+            null,
+          ),
+          false,
+        );
+        expect(input.value).toBe("si");
         input.value = "silk";
         if (focused) input.focus();
         else input.blur();
         const values: string[] = [];
-        const original = view.undoElRef.bind(view);
-        view.undoElRef = (...args) => {
-          const result = original(...args);
+        for (const ref of [0, 1]) {
+          view.undoRefs(ref, "q");
           values.push(input.value);
-          return result;
-        };
-
-        view.undoRefs(Math.min(parentRef, childRef), "q");
-        view.undoRefs(Math.max(parentRef, childRef), "q");
+        }
 
         expect(input.value).toBe(focused && !patchFocused ? "silk" : "server");
         expect(values).not.toContain("si");
         expect(input.hasAttribute("phx-patch-focused")).toBe(patchFocused);
         expect(el.querySelector("[data-phx-ref-lock]")).toBeNull();
-        expect(DOM.private(input, "data-phx-ref-lock")).toBeUndefined();
+        expect(view.shadow).toBeNull();
       },
     );
 
@@ -3288,18 +3290,26 @@ describe("View + Component", function () {
     test("replaces any previous applied component", () => {
       const liveSocket = new LiveSocket("/live", Socket);
       const el = rootContainer("");
+      el.setAttribute("data-phx-session", "session");
 
       const fromEl = tag(
         "span",
         { "data-phx-ref-src": el.id, "data-phx-ref-lock": "1" },
         "hello",
       );
-      const toEl = tag("span", { class: "new" }, "world");
-
-      DOM.putPrivate(fromEl, "data-phx-ref-lock", toEl);
-
       el.appendChild(fromEl);
       const view = simulateJoinedView(el, liveSocket);
+      view.performPatch(
+        new DOMPatch(
+          view,
+          el,
+          '<div><span class="new">world</span></div>',
+          new Set(),
+          null,
+        ),
+        false,
+      );
+      expect(el.textContent).toBe("hello");
 
       view.undoRefs(1, "");
       expect(el.innerHTML).toBe('<span class="new">world</span>');
@@ -3307,8 +3317,8 @@ describe("View + Component", function () {
 
     test("triggers beforeUpdate and updated hooks", () => {
       global.document.body.innerHTML = "";
-      let beforeUpdate = false;
-      let updated = false;
+      let beforeUpdate: boolean;
+      let updated: boolean;
       const Hooks = {
         MyHook: {
           beforeUpdate() {
@@ -3337,8 +3347,12 @@ describe("View + Component", function () {
         [],
       );
 
-      const toEl = tag("span", { id: "myhook", "phx-hook": "MyHook" }, "world");
-      DOM.putPrivate(el.querySelector("#myhook"), "data-phx-ref-lock", toEl);
+      beforeUpdate = updated = false;
+      view.update(
+        { s: ['<span id="myhook" phx-hook="MyHook">world</span>'] },
+        [],
+      );
+      expect(beforeUpdate).toBe(false);
 
       view.undoRefs(1, "");
 
@@ -3349,8 +3363,8 @@ describe("View + Component", function () {
       expect(el.querySelector("#myhook")!.outerHTML).toBe(
         '<span id="myhook" phx-hook="MyHook">world</span>',
       );
-      expect(beforeUpdate).toBe(true);
-      expect(updated).toBe(true);
+      expect(beforeUpdate!).toBe(true);
+      expect(updated!).toBe(true);
     });
   });
 });

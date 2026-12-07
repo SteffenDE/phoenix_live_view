@@ -65,6 +65,7 @@ import {
 import Browser from "./browser";
 import DOM, { FormInputLike, QueryableNode } from "./dom";
 import ElementRef from "./element_ref";
+import Shadow from "./shadow";
 import DOMPatch from "./dom_patch";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
@@ -101,6 +102,8 @@ export default class View {
   isDead: boolean;
   root: View;
   portalElementIds: Set<string>;
+  // the state of the page without locks, only used while something is locked
+  shadow: Shadow | null;
   private channel: Channel;
   private rendered: Rendered | null;
   private flash: string | null;
@@ -214,6 +217,7 @@ export default class View {
       };
     });
     this.portalElementIds = new Set();
+    this.shadow = null;
   }
 
   setHref(href) {
@@ -521,6 +525,11 @@ export default class View {
   }
 
   dropPendingRefs() {
+    if (this.shadow) {
+      const parked = this.shadow.parkedElements(":scope");
+      this.shadow = null;
+      this.afterElementsRemoved(parked, false);
+    }
     DOM.all(document, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (el) => {
       el.removeAttribute(PHX_REF_LOADING);
       el.removeAttribute(PHX_REF_SRC);
@@ -688,6 +697,48 @@ export default class View {
   }
 
   performPatch(patch, pruneCids, isJoinPatch = false) {
+    if (!this.shadow && Shadow.lockedElements(this).length > 0) {
+      this.shadow = new Shadow(this);
+    }
+    if (!this.shadow) {
+      return this.performPagePatch(patch, pruneCids, isJoinPatch);
+    }
+
+    const removedCIDs = patch.performOnShadow(this.shadow, isJoinPatch);
+    // A component that is added back must be rendered completely, even if it is still
+    // visible in a locked element.
+    removedCIDs.forEach((cid) => this.rendered?.resetRender(cid));
+    const phxChildrenAdded = this.updatePageFromShadow(new Set(), pruneCids);
+    if (pruneCids) {
+      this.maybePushComponentsDestroyed(removedCIDs);
+    }
+    return phxChildrenAdded;
+  }
+
+  // Released elements are updated as if their lock was already removed.
+  updatePageFromShadow(released: Set<Element>, pruneCids: boolean) {
+    const shadow = this.shadow!;
+    const { updates, discarded, isLocked } = shadow.preparePage(released);
+    let phxChildrenAdded = false;
+    if (updates.length > 0) {
+      const patch = new DOMPatch(this, this.el, "", new Set(), null, {
+        shadow,
+        updates,
+      });
+      phxChildrenAdded = this.performPagePatch(patch, pruneCids, false);
+    }
+    shadow.pageUpdated();
+    this.afterElementsRemoved(
+      discarded.filter((el) => !el.isConnected),
+      pruneCids,
+    );
+    if (!isLocked && this.shadow === shadow) {
+      this.shadow = null;
+    }
+    return phxChildrenAdded;
+  }
+
+  private performPagePatch(patch, pruneCids, isJoinPatch) {
     const removedEls: Array<Element> = [];
     let phxChildrenAdded = false;
     const updatedHookIds = new Set();
@@ -986,6 +1037,7 @@ export default class View {
     }
 
     this.rendered!.mergeDiff(diff);
+    const cids = this.rendered!.componentCIDs(diff);
     let phxChildrenAdded = false;
 
     // When the diff only contains component diffs, then walk components
@@ -995,7 +1047,8 @@ export default class View {
       this.liveSocket.time("component patch complete", () => {
         const parentCids = DOM.findExistingParentCIDs(
           this.id,
-          this.rendered!.componentCIDs(diff),
+          cids,
+          this.shadow?.roots(),
         );
         parentCids.forEach((parentCID) => {
           if (
@@ -1015,6 +1068,15 @@ export default class View {
         phxChildrenAdded = this.performPatch(patch, true);
       });
     }
+
+    // Components that were not rendered, because their parent is not on the page, must not
+    // be skipped if a later diff adds them.
+    cids.forEach((cid) => {
+      const component = this.shadow
+        ? this.shadow.findComponent(cid)
+        : DOM.findComponent(this.id, cid);
+      if (!component) this.rendered!.resetRender(cid);
+    });
 
     this.liveSocket.dispatchEvents(events);
     if (phxChildrenAdded) {
@@ -1187,6 +1249,16 @@ export default class View {
       },
     );
     this.eachChild((child) => child.applyPendingUpdates());
+  }
+
+  /** Returns this root view and all views inside of it. */
+  withDescendants(): View[] {
+    return [
+      this,
+      ...Object.values(this.children || {}).flatMap((children) =>
+        Object.values(children),
+      ),
+    ];
   }
 
   eachChild(callback) {
@@ -1599,41 +1671,31 @@ export default class View {
       return;
     } // exit if external form triggered
     const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
+    const shadowViews = this.liveSocket.viewsWithShadow();
+    let els = DOM.all(document, selector).concat(
+      shadowViews.flatMap((view) => view.shadow!.parkedElements(selector)),
+    );
 
     if (onlyEls) {
-      onlyEls = new Set(onlyEls);
-      DOM.all(document, selector, (parent) => {
-        if (onlyEls && !onlyEls.has(parent)) {
-          return;
-        }
-        // undo any child refs within parent first
-        DOM.all(parent, selector, (child) =>
-          this.undoElRef(child, ref, phxEvent),
-        );
-        this.undoElRef(parent, ref, phxEvent);
-      });
-    } else {
-      DOM.all(document, selector, (el) => this.undoElRef(el, ref, phxEvent));
+      const parents = els.filter((el) => onlyEls.includes(el));
+      // undo any child refs within parent first
+      els = parents.flatMap((el) => DOM.all(el, selector).concat(el));
     }
-  }
 
-  undoElRef(el, ref, phxEvent) {
-    const elRef = new ElementRef(el);
-
-    elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
-      // we need to perform a full patch on unlocked elements
-      // to perform all the necessary logic (like calling updated for hooks, etc.)
-      const patch = new DOMPatch(this, el, clonedTree, new Set(), null, {
-        undoRef: ref,
+    // Apply the updates that were held back by the locks. The locks are only removed
+    // afterwards, because listeners expect that the element is up to date.
+    const uniqueEls = new Set(els);
+    const released = new Set(
+      els.filter((el) => new ElementRef(el).isLockUndoneBy(ref)),
+    );
+    if (released.size > 0) {
+      shadowViews.forEach((view) => {
+        if (view.updatePageFromShadow(released, true)) {
+          view.joinNewChildren();
+        }
       });
-      const phxChildrenAdded = this.performPatch(patch, true);
-      DOM.all(el, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (child) =>
-        this.undoElRef(child, ref, phxEvent),
-      );
-      if (phxChildrenAdded) {
-        this.joinNewChildren();
-      }
-    });
+    }
+    uniqueEls.forEach((el) => new ElementRef(el).maybeUndo(ref, phxEvent));
   }
 
   refSrc() {
@@ -2792,9 +2854,21 @@ export default class View {
       }, Object.create(null));
   }
 
+  // Components can be missing on the page, because they were added to a locked element.
+  private hasComponent(cid) {
+    return (
+      DOM.findComponent(this.id, cid) !== null ||
+      (this.shadow !== null &&
+        (this.shadow.findComponent(cid) !== null ||
+          this.shadow.parkedElements(
+            `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}="${cid}"]`,
+          ).length > 0))
+    );
+  }
+
   maybePushComponentsDestroyed(destroyedCIDs) {
     let willDestroyCIDs = destroyedCIDs.filter((cid) => {
-      return DOM.findComponent(this.id, cid) === null;
+      return !this.hasComponent(cid);
     });
 
     const onError = (result, cids) => {
@@ -2823,7 +2897,7 @@ export default class View {
             // See if any of the cids we wanted to destroy were added back,
             // if they were added back, we don't actually destroy them.
             let completelyDestroyCIDs = willDestroyCIDs.filter((cid) => {
-              return DOM.findComponent(this.id, cid) === null;
+              return !this.hasComponent(cid);
             });
 
             if (completelyDestroyCIDs.length > 0) {

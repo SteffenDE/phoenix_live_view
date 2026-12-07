@@ -1,11 +1,10 @@
 import { Socket } from "phoenix";
 import LiveSocket from "phoenix_live_view/live_socket";
 import DOMPatch from "phoenix_live_view/dom_patch";
-import DOM from "phoenix_live_view/dom";
 import { rootContainer, simulateJoinedView } from "../test_helpers";
 
-// Component diffs must follow all ancestor clones, even if the nearest live
-// ancestor has no private clone or the component root is itself locked.
+// Component diffs must be held back by all locks around the component, also if the
+// component root is itself locked.
 describe("component patches inside nested locks", () => {
   let socket: LiveSocket;
   afterEach(() => {
@@ -13,7 +12,7 @@ describe("component patches inside nested locks", () => {
     document.body.innerHTML = "";
   });
 
-  test("ignores a component diff when a nested clone has already removed its target", () => {
+  test("ignores a component diff when its target was already removed in a nested lock", () => {
     socket = new LiveSocket("/live", Socket);
     const root = rootContainer(
       '<div id="outer"><div id="inner"><div id="component" data-phx-component="1" data-phx-view="root">old</div></div></div>',
@@ -55,14 +54,14 @@ describe("component patches inside nested locks", () => {
     expect(root.querySelector("#component")).toBeNull();
   });
 
-  for (const prepareClone of [false, true]) {
+  for (const prepareShadow of [false, true]) {
     for (const lockComponent of [false, true]) {
       test.each([
         [0, 0],
         [0, 1],
         [1, 0],
       ])(
-        `defers component patches (existing clone=${prepareClone}, component locked=${lockComponent}, refs=%i/%i)`,
+        `defers component patches (existing shadow=${prepareShadow}, component locked=${lockComponent}, refs=%i/%i)`,
         (outerRef, innerRef) => {
           const html =
             '<div id="outer"><div id="inner"><div id="component" data-phx-component="1" data-phx-view="root">old</div></div></div>';
@@ -84,7 +83,7 @@ describe("component patches inside nested locks", () => {
             el.setAttribute("data-phx-ref-lock", String(ref));
             el.setAttribute("data-phx-ref-loading", String(ref));
           }
-          if (prepareClone) {
+          if (prepareShadow) {
             view.performPatch(
               new DOMPatch(
                 view,
@@ -95,7 +94,7 @@ describe("component patches inside nested locks", () => {
               ),
               false,
             );
-            expect(DOM.private(outer, "data-phx-ref-lock")).toBeDefined();
+            expect(view.shadow).not.toBeNull();
           }
           const patch = (label: string) =>
             view.performPatch(

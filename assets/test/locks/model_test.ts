@@ -33,3 +33,18 @@ test("a hidden element keeps its content until its own ack", () => {
   model.ack(1);
   expect(page(model)).toBe('<p id="a"><b id="b">1</b></p>');
 });
+
+test("hidden elements stay inside of each other", () => {
+  const model = new Model('<p id="a"></p><i id="b">0<b id="c">0</b></i>');
+  model.lock("a", 0);
+  model.lock("b", 1);
+  model.lock("c", 2);
+  model.diff('<p id="a"><i id="b">1<b id="c">1</b></i></p>');
+  expect(page(model)).toBe('<p id="a"></p>');
+  model.ack(0);
+  expect(page(model)).toBe('<p id="a"><i id="b">0<b id="c">0</b></i></p>');
+  model.ack(1);
+  expect(page(model)).toBe('<p id="a"><i id="b">1<b id="c">0</b></i></p>');
+  model.ack(2);
+  expect(page(model)).toBe('<p id="a"><i id="b">1<b id="c">1</b></i></p>');
+});

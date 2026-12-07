@@ -46,7 +46,7 @@ export default class ElementRef {
 
   // public
 
-  maybeUndo(ref, phxEvent, eachCloneCallback) {
+  maybeUndo(ref, phxEvent) {
     if (!this.isWithin(ref)) {
       // we cannot undo the lock / loading now, as there is a newer one already set;
       // we need to store the original ref we tried to send the undo event later
@@ -57,8 +57,7 @@ export default class ElementRef {
       return;
     }
 
-    // undo locks and apply clones
-    this.undoLocks(ref, phxEvent, eachCloneCallback);
+    this.undoLocks(ref, phxEvent);
 
     // undo loading states
     this.undoLoading(ref, phxEvent);
@@ -103,22 +102,11 @@ export default class ElementRef {
     );
   }
 
-  // Check for cloned PHX_REF_LOCK element that has been morphed behind
-  // the scenes while this element was locked in the DOM.
-  // When we apply the cloned tree to the active DOM element, we must
-  //
-  //   1. execute pending mounted hooks for nodes now in the DOM
-  //   2. undo any ref inside the cloned tree that has since been ack'd
-  private undoLocks(ref, phxEvent, eachCloneCallback) {
+  private undoLocks(ref, phxEvent) {
     if (!this.isLockUndoneBy(ref)) {
       return;
     }
 
-    const clonedTree = DOM.private(this.el, PHX_REF_LOCK);
-    if (clonedTree) {
-      eachCloneCallback(clonedTree);
-      DOM.deletePrivate(this.el, PHX_REF_LOCK);
-    }
     this.el.removeAttribute(PHX_REF_LOCK);
 
     const opts = {

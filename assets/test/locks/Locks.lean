@@ -59,9 +59,21 @@ def sync (locked : Nat → Bool) (shadow known : Page) : Page :=
 
 /-- Locked elements that are still part of the server page, but not visible, because the
 server moved them into another locked element. -/
+def isHidden (locked : Nat → Bool) (shadow known : Page) (i : Nat) : Bool :=
+  locked i && decide (i ∈ ids shadow) && decide (i ∉ ids (sync locked shadow known))
+
+/-- The outermost elements in `H`. Elements in `E` are taken out of their parent, so they
+don't belong to the content of an element around them. -/
+def tops (E : List Nat) (H : Nat → Bool) (inside : Bool) : Page → List Nat
+  | nil => []
+  | cons i _ c r =>
+    if i ∈ E then tops E H false c ++ tops E H inside r
+    else if !inside && H i then i :: (tops E H true c ++ tops E H inside r)
+    else tops E H inside c ++ tops E H inside r
+
+/-- The hidden elements that are not part of the content of another hidden element. -/
 def hidden (locked : Nat → Bool) (shadow known : Page) : List Nat :=
-  (ids known).filter fun i =>
-    locked i && decide (i ∈ ids shadow) && decide (i ∉ ids (sync locked shadow known))
+  tops (outside locked known shadow) (isHidden locked shadow known) false known
 
 /-- The hidden elements with their old content. The client keeps them aside. -/
 def park (locked : Nat → Bool) (shadow known : Page) : Page :=
@@ -372,16 +384,233 @@ theorem build_hidden {locked page E H} : ∀ {s : Page},
     · rw [ihc fun x hx => h x (mem_cons.2 (.inr (.inl hx)))]
     · rw [prune_append fun x hx => h x (mem_cons.2 (.inr (.inl hx)))]
 
-theorem mem_hidden {locked shadow known i} : i ∈ hidden locked shadow known ↔
+theorem find_none {x} : ∀ {p : Page}, x ∉ ids p → find x p = none := by
+  intro p
+  induction p with
+  | nil => simp [find]
+  | cons i w a b iha ihb => grind [find_cons, find_cons_none, ids]
+
+theorem find_some {x} : ∀ {p : Page}, x ∈ ids p → ∃ v c, find x p = some (v, c) := by
+  intro p hx
+  rcases h : find x p with _ | ⟨v, c⟩
+  · exfalso
+    induction p with
+    | nil => simp [ids] at hx
+    | cons i w a b iha ihb =>
+      obtain ⟨h1, h2, h3⟩ := find_cons_none.1 h
+      rcases mem_cons.1 hx with rfl | hx | hx
+      · exact h1 rfl
+      · exact iha hx h2
+      · exact ihb hx h3
+  · exact ⟨v, c, rfl⟩
+
+theorem mem_tops {E H b x} : ∀ {p : Page}, x ∈ tops E H b p →
+    x ∈ ids p ∧ H x = true ∧ x ∉ E := by
+  intro p
+  induction p generalizing b with
+  | nil => simp [tops]
+  | cons i v c r ihc ihr =>
+    intro h
+    simp only [tops] at h
+    split at h
+    · rcases List.mem_append.1 h with h | h
+      · have := ihc h; exact ⟨mem_cons.2 (.inr (.inl this.1)), this.2⟩
+      · have := ihr h; exact ⟨mem_cons.2 (.inr (.inr this.1)), this.2⟩
+    · split at h
+      · rename_i hE hH
+        rcases List.mem_cons.1 h with rfl | h
+        · exact ⟨mem_cons.2 (.inl rfl), by simp_all, hE⟩
+        · rcases List.mem_append.1 h with h | h
+          · have := ihc h; exact ⟨mem_cons.2 (.inr (.inl this.1)), this.2⟩
+          · have := ihr h; exact ⟨mem_cons.2 (.inr (.inr this.1)), this.2⟩
+      · rcases List.mem_append.1 h with h | h
+        · have := ihc h; exact ⟨mem_cons.2 (.inr (.inl this.1)), this.2⟩
+        · have := ihr h; exact ⟨mem_cons.2 (.inr (.inr this.1)), this.2⟩
+
+theorem tops_nodup {E H b} : ∀ {p : Page}, (ids p).Nodup → (tops E H b p).Nodup := by
+  intro p
+  induction p generalizing b with
+  | nil => simp [tops]
+  | cons i v c r ihc ihr =>
+    intro h
+    obtain ⟨h1, h2, h3, h4, h5⟩ := nodup_cons.1 h
+    have both : ∀ b b', (tops E H b c ++ tops E H b' r).Nodup := fun b b' =>
+      List.nodup_append.2 ⟨ihc h3, ihr h4, fun x hx y hy e =>
+        h5 x (mem_tops hx).1 (e ▸ (mem_tops hy).1)⟩
+    simp only [tops]
+    split
+    · exact both _ _
+    · split
+      · refine List.nodup_cons.2 ⟨fun h => ?_, both _ _⟩
+        rcases List.mem_append.1 h with h | h
+        · exact h1 (mem_tops h).1
+        · exact h2 (mem_tops h).1
+      · exact both _ _
+
+/-- Inside of a hidden element, only content of elements in `E` can be outermost. -/
+theorem tops_inside {E H x} : ∀ {p : Page}, (ids p).Nodup → x ∈ tops E H true p →
+    x ∉ ids (prune E p) := by
+  intro p
+  induction p with
+  | nil => simp [tops]
+  | cons i v c r ihc ihr =>
+    intro h hx hm
+    obtain ⟨h1, h2, h3, h4, h5⟩ := nodup_cons.1 h
+    by_cases hi : i ∈ E
+    · simp only [tops, hi, ite_true] at hx
+      simp only [prune, hi, ite_true] at hm
+      rcases List.mem_append.1 hx with hx | hx
+      · exact h5 x (mem_tops hx).1 (mem_prune hm).1
+      · exact ihr h4 hx hm
+    · simp [tops, hi] at hx
+      simp only [prune, hi, ite_false] at hm
+      rcases hx with hx | hx <;> rcases mem_cons.1 hm with rfl | hm | hm
+      · exact h1 (mem_tops hx).1
+      · exact ihc h3 hx hm
+      · exact h5 x (mem_tops hx).1 (mem_prune hm).1
+      · exact h2 (mem_tops hx).1
+      · exact h5 x (mem_prune hm).1 (mem_tops hx).1
+      · exact ihr h4 hx hm
+
+/-- Outermost elements are not part of each other's content. -/
+theorem tops_disjoint {E H b j w d x} : ∀ {p : Page}, (ids p).Nodup →
+    j ∈ tops E H b p → find j p = some (w, d) → x ∈ tops E H b p →
+    x ∉ ids (prune E d) := by
+  intro p
+  induction p generalizing b with
+  | nil => simp [tops]
+  | cons i v c r ihc ihr =>
+    intro h hj hf hx hm
+    obtain ⟨h1, h2, h3, h4, h5⟩ := nodup_cons.1 h
+    have hd := (mem_prune hm).1
+    -- both are in the children, or both are in the siblings
+    have both : ∀ b b', j ∈ tops E H b c ++ tops E H b' r →
+        x ∈ tops E H b c ++ tops E H b' r → False := by
+      intro b b' hj hx
+      rcases List.mem_append.1 hj with hj | hj
+      · have hjc := (mem_tops hj).1
+        rcases find_cons.1 hf with ⟨rfl, _, _⟩ | ⟨_, hf⟩ | ⟨_, hn, _⟩
+        · exact h1 hjc
+        · rcases List.mem_append.1 hx with hx | hx
+          · exact ihc h3 hj hf hx hm
+          · exact h5 x ((find_mem hf).2 x hd) (mem_tops hx).1
+        · obtain ⟨_, _, hs⟩ := find_some hjc
+          rw [hn] at hs; cases hs
+      · have hjr := (mem_tops hj).1
+        rcases find_cons.1 hf with ⟨rfl, _, _⟩ | ⟨_, hf⟩ | ⟨_, _, hf⟩
+        · exact h2 hjr
+        · exact h5 j (find_mem hf).1 hjr
+        · rcases List.mem_append.1 hx with hx | hx
+          · exact h5 x (mem_tops hx).1 ((find_mem hf).2 x hd)
+          · exact ihr h4 hj hf hx hm
+    simp only [tops] at hj hx
+    split at hj
+    · rename_i hi; simp only [hi, ite_true] at hx; exact both _ _ hj hx
+    · rename_i hi
+      simp only [hi, ite_false] at hx
+      split at hj
+      · rename_i hH
+        simp only [hH, ite_true] at hx
+        rcases List.mem_cons.1 hj with rfl | hj'
+        · -- the element itself is outermost
+          rcases find_cons.1 hf with ⟨_, _, rfl⟩ | ⟨hne, _⟩ | ⟨hne, _⟩
+          · rcases List.mem_cons.1 hx with rfl | hx
+            · exact h1 hd
+            · rcases List.mem_append.1 hx with hx | hx
+              · exact tops_inside h3 hx hm
+              · exact h5 x hd (mem_tops hx).1
+          · exact hne rfl
+          · exact hne rfl
+        · rcases List.mem_cons.1 hx with rfl | hx
+          · have hne : x ≠ j := by
+              rintro rfl
+              rcases List.mem_append.1 hj' with hj' | hj'
+              · exact h1 (mem_tops hj').1
+              · exact h2 (mem_tops hj').1
+            rcases find_cons.1 hf with ⟨e, _, _⟩ | ⟨_, hf⟩ | ⟨_, _, hf⟩
+            · exact hne e
+            · exact h1 ((find_mem hf).2 x hd)
+            · exact h2 ((find_mem hf).2 x hd)
+          · exact both _ _ hj' hx
+      · rename_i hH
+        simp only [hH] at hx
+        exact both _ _ hj (by simpa using hx)
+
+/-- Every element in `H` is outermost, or part of the content of an outermost one. -/
+theorem tops_cover {E H x} : ∀ {p : Page}, (ids p).Nodup → x ∈ ids p → H x = true →
+    x ∉ E → ∀ b, x ∈ tops E H b p ∨ (b = true ∧ x ∈ ids (prune E p)) ∨
+      ∃ j w d, j ∈ tops E H b p ∧ find j p = some (w, d) ∧ x ∈ ids (prune E d) := by
+  intro p
+  induction p with
+  | nil => simp [ids]
+  | cons i v c r ihc ihr =>
+    intro h hx hH hE b
+    obtain ⟨h1, h2, h3, h4, h5⟩ := nodup_cons.1 h
+    have inC : ∀ {j w d}, find j c = some (w, d) → find j (cons i v c r) = some (w, d) :=
+      fun hf => find_cons.2 (.inr (.inl ⟨fun e => h1 (e ▸ (find_mem hf).1), hf⟩))
+    have inR : ∀ {j w d}, find j r = some (w, d) → find j (cons i v c r) = some (w, d) :=
+      fun {j _ _} hf => find_cons.2 (.inr (.inr ⟨fun e => h2 (e ▸ (find_mem hf).1),
+        find_none fun h => h5 j h (find_mem hf).1, hf⟩))
+    have hself : find i (cons i v c r) = some (v, c) := by simp [find]
+    by_cases hi : i ∈ E
+    · simp only [tops, prune, hi, ite_true, List.mem_append]
+      rcases mem_cons.1 hx with rfl | hx | hx
+      · exact absurd hi hE
+      · rcases ihc h3 hx hH hE false with h | ⟨h, _⟩ | ⟨j, w, d, hj, hf, hm⟩
+        · exact .inl (.inl h)
+        · cases h
+        · exact .inr (.inr ⟨j, w, d, .inl hj, inC hf, hm⟩)
+      · rcases ihr h4 hx hH hE b with h | ⟨h, hm⟩ | ⟨j, w, d, hj, hf, hm⟩
+        · exact .inl (.inr h)
+        · exact .inr (.inl ⟨h, hm⟩)
+        · exact .inr (.inr ⟨j, w, d, .inr hj, inR hf, hm⟩)
+    · by_cases hb : (!b && H i) = true
+      · have hbf : b = false := by cases b <;> simp_all
+        subst hbf
+        simp only [tops, hi, hb, ite_true, ite_false, List.mem_cons, List.mem_append]
+        rcases mem_cons.1 hx with rfl | hx | hx
+        · exact .inl (.inl rfl)
+        · rcases ihc h3 hx hH hE true with h | ⟨_, hm⟩ | ⟨j, w, d, hj, hf, hm⟩
+          · exact .inl (.inr (.inl h))
+          · exact .inr (.inr ⟨i, v, c, .inl rfl, hself, hm⟩)
+          · exact .inr (.inr ⟨j, w, d, .inr (.inl hj), inC hf, hm⟩)
+        · rcases ihr h4 hx hH hE false with h | ⟨h, _⟩ | ⟨j, w, d, hj, hf, hm⟩
+          · exact .inl (.inr (.inr h))
+          · cases h
+          · exact .inr (.inr ⟨j, w, d, .inr (.inr hj), inR hf, hm⟩)
+      · have ht : tops E H b (cons i v c r) = tops E H b c ++ tops E H b r := by
+          simp only [tops, hi, hb, ite_false]; simp
+        have hp : prune E (cons i v c r) = cons i v (prune E c) (prune E r) := by
+          simp [prune, hi]
+        rw [ht, hp]
+        simp only [List.mem_append]
+        rcases mem_cons.1 hx with rfl | hx | hx
+        · cases b with
+          | true => exact .inr (.inl ⟨rfl, mem_cons.2 (.inl rfl)⟩)
+          | false => simp [hH] at hb
+        · rcases ihc h3 hx hH hE b with h | ⟨h, hm⟩ | ⟨j, w, d, hj, hf, hm⟩
+          · exact .inl (.inl h)
+          · exact .inr (.inl ⟨h, mem_cons.2 (.inr (.inl hm))⟩)
+          · exact .inr (.inr ⟨j, w, d, .inl hj, inC hf, hm⟩)
+        · rcases ihr h4 hx hH hE b with h | ⟨h, hm⟩ | ⟨j, w, d, hj, hf, hm⟩
+          · exact .inl (.inr h)
+          · exact .inr (.inl ⟨h, mem_cons.2 (.inr (.inr hm))⟩)
+          · exact .inr (.inr ⟨j, w, d, .inr hj, inR hf, hm⟩)
+
+theorem isHidden_iff {locked shadow known i} : isHidden locked shadow known i = true ↔
+    locked i = true ∧ i ∈ ids shadow ∧ i ∉ ids (sync locked shadow known) := by
+  simp [isHidden, and_assoc]
+
+theorem mem_hidden {locked shadow known i} (h : i ∈ hidden locked shadow known) :
     i ∈ ids known ∧ locked i = true ∧ i ∈ ids shadow ∧
-      i ∉ ids (sync locked shadow known) := by
-  simp [hidden, and_assoc]
+      i ∉ ids (sync locked shadow known) :=
+  ⟨(mem_tops h).1, isHidden_iff.1 (mem_tops h).2.1⟩
 
 /-- The page and the parked elements are built like one page. -/
 theorem remember_eq (locked shadow known) : remember locked shadow known =
     build locked known (outside locked known shadow ++ hidden locked shadow known)
       (append shadow (stubs (hidden locked shadow known))) := by
-  rw [build_append, build_hidden fun x hx h => (mem_hidden.1 h).2.2.2 hx]
+  rw [build_append, build_hidden fun x hx h => (mem_hidden h).2.2.2 hx]
   rfl
 
 theorem outside_remember (locked shadow known) :
@@ -392,8 +621,8 @@ theorem outside_remember (locked shadow known) :
 theorem outside_hidden_nodup {locked shadow known} (hs : (ids shadow).Nodup)
     (hk : (ids known).Nodup) :
     (outside locked known shadow ++ hidden locked shadow known).Nodup :=
-  List.nodup_append.2 ⟨outside_nodup hs, hk.filter _,
-    fun a ha b hb e => (mem_hidden.1 (e ▸ hb)).2.2.2 (outside_mem ha)⟩
+  List.nodup_append.2 ⟨outside_nodup hs, tops_nodup hk,
+    fun _ ha _ hb e => (mem_hidden (e ▸ hb)).2.2.2 (outside_mem ha)⟩
 
 theorem unique_known {locked shadow known} (hs : (ids shadow).Nodup)
     (hk : (ids known).Nodup) : (ids (remember locked shadow known)).Nodup := by
@@ -434,12 +663,6 @@ theorem current_outside (locked shadow page) :
   build_mask shadow
 
 /-! ### Law 4: frozen inside of locks -/
-
-theorem find_none {x} : ∀ {p : Page}, x ∉ ids p → find x p = none := by
-  intro p
-  induction p with
-  | nil => simp [find]
-  | cons i w a b iha ihb => grind [find_cons, find_cons_none, ids]
 
 theorem build_find {locked page E i v c} (hl : locked i = true)
     (hf : find i page = some (v, c)) : ∀ {s : Page}, (outside locked page s).Nodup →
@@ -505,20 +728,6 @@ theorem frozen_exactly {locked shadow known i v c} (hs : (ids shadow).Nodup)
   rw [frozen hs hl hf hi, prune_eq hn]
 
 /-! ### Law 7: no lost locks -/
-
-theorem find_some {x} : ∀ {p : Page}, x ∈ ids p → ∃ v c, find x p = some (v, c) := by
-  intro p hx
-  rcases h : find x p with _ | ⟨v, c⟩
-  · exfalso
-    induction p with
-    | nil => simp [ids] at hx
-    | cons i w a b iha ihb =>
-      obtain ⟨h1, h2, h3⟩ := find_cons_none.1 h
-      rcases mem_cons.1 hx with rfl | hx | hx
-      · exact h1 rfl
-      · exact iha hx h2
-      · exact ihb hx h3
-  · exact ⟨v, c, rfl⟩
 
 /-- Finding an element inside of another one gives the same result as on the page. -/
 theorem find_inside {i j v w c d} : ∀ {p : Page}, (ids p).Nodup →
@@ -586,24 +795,33 @@ theorem locked_kept {locked shadow known i v c} (hs : (ids shadow).Nodup)
     · exact hk'
     · exact fun _ h => h
     · exact hj
+  -- `i` is part of the content of another lock
+  have inside : ∀ {j w d}, locked j = true → find j known = some (w, d) →
+      j ∈ outside locked known shadow ++ hidden locked shadow known →
+      (∀ x ∈ ids (prune (outside locked known shadow) d),
+        x ∉ hidden locked shadow known) →
+      i ∈ ids (prune (outside locked known shadow) d) →
+      find i (remember locked shadow known) = some (v,
+        prune (outside locked known shadow ++ hidden locked shadow known) c) := by
+    intro j w d hlj hg hj hno hid
+    obtain ⟨v', c', hf'⟩ := find_some (mem_prune hid).1
+    have := find_inside hk hg hf'
+    rw [hf] at this
+    cases this
+    exact find_inside hn (top hlj hg hj)
+      (find_prune (find_nodup hk hg) hf' (by rw [prune_append hno]; exact hid))
   by_cases hm : i ∈ ids (sync locked shadow known)
   · rcases mem_build hm with ho | ⟨j, w, d, hj, hlj, hg, hid⟩
     · exact top hl hf (by simp [ho])
-    · -- inside of another visible lock
-      have hd := find_nodup hk hg
-      have eq : prune (outside locked known shadow ++ hidden locked shadow known) d
-          = prune (outside locked known shadow) d := by
-        apply prune_append
-        intro x hx hh
-        apply (mem_hidden.1 hh).2.2.2
-        exact (find_mem (frozen hs hlj hg hj)).2 x hx
-      obtain ⟨v', c', hf'⟩ := find_some (mem_prune hid).1
-      have := find_inside hk hg hf'
-      rw [hf] at this
-      cases this
-      exact find_inside hn (top hlj hg (by simp [hj]))
-        (find_prune hd hf' (by rw [eq]; exact hid))
-  · exact top hl hf (by simp [mem_hidden.2 ⟨(find_mem hf).1, hl, hi, hm⟩])
+    · exact inside hlj hg (by simp [hj])
+        (fun x hx hh => (mem_hidden hh).2.2.2 ((find_mem (frozen hs hlj hg hj)).2 x hx)) hid
+  · have hE : i ∉ outside locked known shadow := fun h => hm (outside_mem h)
+    rcases tops_cover hk (find_mem hf).1 (isHidden_iff.2 ⟨hl, hi, hm⟩) hE false with
+      h | ⟨h, _⟩ | ⟨j, w, d, hj, hg, hid⟩
+    · exact top hl hf (List.mem_append.2 (.inr h))
+    · cases h
+    · exact inside (mem_hidden hj).2.1 hg (List.mem_append.2 (.inr hj))
+        (fun x hx hh => tops_disjoint hk hj hg hh hx) hid
 
 /-! ### Sessions -/
 
@@ -702,6 +920,16 @@ example :
     let hidden := steps.foldl step start
     let released := step hidden (.locks fun i => i == 2)
     hidden.page = cons 1 0 nil nil ∧ released.page = cons 1 0 (cons 2 0 nil nil) nil := by
+  decide
+
+/-- Hidden elements stay inside of each other: 3 is part of 2, both are locked, and 2 moves
+into the locked element 1. When 1 is released, 2 still contains 3. -/
+example :
+    let page := cons 1 0 nil (cons 2 0 (cons 3 0 nil nil) nil)
+    let start : State := { shadow := page, locked := fun _ => false, page, parked := nil }
+    let steps := [.locks fun _ => true,
+      .diff (cons 1 0 (cons 2 9 (cons 3 9 nil nil) nil) nil), .locks fun i => i != 1]
+    (steps.foldl step start).page = cons 1 0 (cons 2 0 (cons 3 0 nil nil) nil) nil := by
   decide
 
 end Locks
