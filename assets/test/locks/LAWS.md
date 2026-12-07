@@ -59,8 +59,11 @@ If laws conflict, the one with the lower number wins.
 
 10. **Identity.** An element that stays in the server page with the same ID and tag keeps
     its DOM node, also if it moves into or out of a lock.
-11. **User input.** Releasing a lock doesn't reset text, focus or selection, unless the same
-    diffs would have reset them without the lock.
+11. **User input.** A patch never changes the value of a focused input, locked or not. The
+    existing exceptions are `phx-patch-focused` and a focused select whose options
+    changed, and they wait for the release if the input is frozen. Releasing a lock
+    doesn't reset text, focus or selection, unless the same diffs would have reset them
+    without the lock.
 12. **Client changes.** Sticky changes by `Phoenix.LiveView.JS` and the content of
     `phx-update="ignore"` survive locking and unlocking.
 
@@ -79,12 +82,31 @@ If laws conflict, the one with the lower number wins.
 16. **No locks, no cost.** Without locks, the client does no extra work that grows with the
     size of the page and keeps no second copy of it.
 
-## Decisions to confirm
+## Decisions
 
-| Question                                      | Proposal                             | `main`                                                                                             |
-| --------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------- |
-| An element moves out of a lock                | It moves immediately (laws 1, 3)     | Can be shown twice                                                                                 |
-| An element moves into a lock                  | Hidden until the release (laws 3, 4) | Same                                                                                               |
-| A stream item in a lock is deleted            | Stays until the release (law 4)      | Removed immediately, can come back if an update was already pending                                |
-| An inner lock is released before an outer one | Content stays frozen (law 5)         | Same                                                                                               |
-| A focused input is locked                     | Frozen like everything else (law 4)  | The patch still goes to the visible input, which keeps its value unless `phx-patch-focused` is set |
+- An element that moves out of a lock moves immediately (laws 1 and 3). `main` can show it
+  twice.
+- A stream item that is deleted inside of a lock stays until the release (law 4). `main`
+  removes it immediately.
+- A focused input is frozen like everything else (laws 4 and 11). `main` merges attributes
+  into it if the input itself is locked. This was added in 1.0.0-rc.4, because an ack could
+  overwrite the focused input.
+
+## Proofs
+
+`Locks.lean` models the page as a tree of elements with IDs, and uses one shadow copy of the
+server page with no nested copies. Check it with Lean 4.36.0: `lean Locks.lean`.
+
+| Law | Theorem                              |
+| --- | ------------------------------------ |
+| 1   | `unique_ids`, `session_unique_ids`   |
+| 2   | `convergence`, `session_convergence` |
+| 3   | `current_outside`                    |
+| 4   | `frozen`, `frozen_exactly`           |
+
+The proofs are about the model, not about the JavaScript code. Laws 5 to 16 have no theorem
+yet.
+
+Open: the model violates law 7 if a locked element moves into another locked element and the
+outer lock is released first. The file contains this example. To fix it, the client has to
+keep hidden locked elements until their own release.
