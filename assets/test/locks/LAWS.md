@@ -92,21 +92,26 @@ If laws conflict, the one with the lower number wins.
   into it if the input itself is locked. This was added in 1.0.0-rc.4, because an ack could
   overwrite the focused input.
 
+- A locked element that the server moves into another locked element is hidden, and keeps
+  its old content until its own ack (law 7). The client keeps it aside in the meantime.
+
 ## Proofs
 
-`Locks.lean` models the page as a tree of elements with IDs, and uses one shadow copy of the
-server page with no nested copies. Check it with Lean 4.36.0: `lean Locks.lean`.
+`Locks.lean` models the page as a tree of elements with IDs. It uses one shadow copy of the
+server page and a list of hidden locked elements, but no nested copies. Check it with Lean
+4.36.0: `lean Locks.lean`.
 
-| Law | Theorem                              |
-| --- | ------------------------------------ |
-| 1   | `unique_ids`, `session_unique_ids`   |
-| 2   | `convergence`, `session_convergence` |
-| 3   | `current_outside`                    |
-| 4   | `frozen`, `frozen_exactly`           |
+| Law     | Theorem                              |
+| ------- | ------------------------------------ |
+| 1       | `unique_ids`, `session_unique_ids`   |
+| 2       | `convergence`, `session_convergence` |
+| 3       | `current_outside`                    |
+| 4       | `frozen`, `frozen_exactly`           |
+| 5 and 7 | `locked_kept`, `session_locked`      |
 
-The proofs are about the model, not about the JavaScript code. Laws 5 to 16 have no theorem
-yet.
+`session_locked` is about the tag, attributes and text of the locked element. Its children
+can still leave because of law 1.
 
-Open: the model violates law 7 if a locked element moves into another locked element and the
-outer lock is released first. The file contains this example. To fix it, the client has to
-keep hidden locked elements until their own release.
+The proofs are about the model, not about the JavaScript code. `model.ts` is the same
+algorithm in TypeScript, written by hand, so that tests can compare the client with it. Laws 6
+and 8 to 16 have no theorem.
