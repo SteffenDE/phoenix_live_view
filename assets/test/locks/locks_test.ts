@@ -24,7 +24,7 @@ const KNOWN_FAILURES: Record<Check, number> = {
   "unique ids": 54,
   "page without locks": 27,
   "page with locks": 60,
-  "typed text": 22,
+  "typed text": 0,
   components: 3,
 };
 const LENGTH = 15;
@@ -84,6 +84,10 @@ const move = (name: string, place?: string, index = 0) => ({
 const assign = (name: string, key: string) => ({ change: "assign", name, key });
 
 test.each<[string, Step[]]>([
+  [
+    "the user types into a locked form with a clone",
+    [lock("outer"), view({ change: "text" }), { step: "type" }],
+  ],
   [
     "an element around a lock is locked later",
     [

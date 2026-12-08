@@ -26,6 +26,8 @@ import {
   currentStreamItems,
   ensureClone,
   isLocked,
+  isUnchangedField,
+  markRendered,
   ownsCurrent,
   transferNestedClone,
 } from "./lock_clones";
@@ -428,6 +430,9 @@ export default class DOMPatch {
           ) {
             return false;
           }
+          if (undoRef !== null && isUnchangedField(toEl)) {
+            return false;
+          }
           // Updates for a locked element go to its clone, so we tell morphdom to use the
           // clone for this branch from here on (see lock_clones.ts). A focused input is not
           // overwritten anyway.
@@ -435,6 +440,7 @@ export default class DOMPatch {
             const clone = ensureClone(fromEl);
             if (!isFocusedFormEl) fromEl = clone;
           }
+          markRendered(fromEl);
 
           // nested view handling
           if (DOM.isPhxChild(toEl)) {

@@ -16,6 +16,18 @@ import type View from "./view";
  * See assets/test/locks/LAWS.md for the rules.
  */
 
+// private data for fields in a clone that the server did not render since it was created
+const UNCHANGED = "unchanged-since-lock";
+
+export const markRendered = (el: Element) => DOM.deletePrivate(el, UNCHANGED);
+
+/**
+ * Whether the element in a clone is a field that the server did not render. The ack must not
+ * update it then, because the user could have changed its value in the meantime.
+ */
+export const isUnchangedField = (el: Element): boolean =>
+  el.matches("input, select, textarea") && !!DOM.private(el, UNCHANGED);
+
 /** Returns the clone with the updates for a locked element, if there were any. */
 export const cloneOf = (el: Element): Element | null =>
   DOM.private(el, PHX_REF_LOCK) || null;
@@ -32,6 +44,9 @@ export const ensureClone = (lockedEl: Element): Element => {
   // private data is not cloned, but updates would remove the attribute without it
   DOM.all(clone, `[${PHX_STREAM_REF}]`, (item) =>
     DOM.putStreamRef(item, item.getAttribute(PHX_STREAM_REF)),
+  );
+  [clone, ...DOM.all(clone, "input, select, textarea")].forEach((el) =>
+    DOM.putPrivate(el, UNCHANGED, true),
   );
   // Elements inside of it can already have a clone. From now on, all updates go to the new
   // clone, so it must contain theirs. Both trees still have the same structure.
