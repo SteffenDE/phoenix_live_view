@@ -66,7 +66,13 @@ import Browser from "./browser";
 import DOM, { FormInputLike, QueryableNode } from "./dom";
 import ElementRef from "./element_ref";
 import DOMPatch from "./dom_patch";
-import { deferToOuterLock } from "./lock_clones";
+import {
+  currentComponent,
+  deferToOuterLock,
+  eachClone,
+  markReleased,
+  outermostComponents,
+} from "./lock_clones";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
 import Rendered from "./rendered";
@@ -776,7 +782,12 @@ export default class View {
 
   afterElementsRemoved(elements, pruneCids) {
     const destroyedCIDs: Array<number> = [];
-    elements.forEach((parent) => {
+    // components can also be in the clone of a locked element only
+    const clones: Array<Element> = [];
+    elements.forEach((el) => {
+      eachClone((clone) => clones.push(clone), el);
+    });
+    elements.concat(clones).forEach((parent) => {
       const components = DOM.all(
         parent,
         `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`,
@@ -994,8 +1005,8 @@ export default class View {
     // Otherwise, patch entire LV container.
     if (this.rendered!.isComponentOnlyDiff(diff)) {
       this.liveSocket.time("component patch complete", () => {
-        const parentCids = DOM.findExistingParentCIDs(
-          this.id,
+        const parentCids = outermostComponents(
+          this,
           this.rendered!.componentCIDs(diff),
         );
         parentCids.forEach((parentCID) => {
@@ -1016,6 +1027,8 @@ export default class View {
         phxChildrenAdded = this.performPatch(patch, true);
       });
     }
+    // components that were not rendered must not be skipped if they are added later
+    this.resetMissingComponents(this.rendered!.componentCIDs(diff));
 
     this.liveSocket.dispatchEvents(events);
     if (phxChildrenAdded) {
@@ -1615,6 +1628,10 @@ export default class View {
       });
     } else {
       DOM.all(document, selector, (el) => this.undoElRef(el, ref, phxEvent));
+      // the same elements can be locked in the clone of another element
+      eachClone((clone) =>
+        DOM.all(clone, selector, (el) => this.undoElRef(el, ref, phxEvent)),
+      );
     }
   }
 
@@ -1623,6 +1640,7 @@ export default class View {
 
     elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
       if (deferToOuterLock(this, el, ref)) return;
+      markReleased(el);
       // we need to perform a full patch on unlocked elements
       // to perform all the necessary logic (like calling updated for hooks, etc.)
       const patch = new DOMPatch(this, el, clonedTree, new Set(), null, {
@@ -2794,10 +2812,28 @@ export default class View {
       }, Object.create(null));
   }
 
+  // Whether the component is visible or in the clone of a locked element.
+  private componentExists(cid: number): boolean {
+    return (
+      DOM.findComponent(this.id, cid) !== null ||
+      currentComponent(this, cid) !== null
+    );
+  }
+
+  private resetMissingComponents(cids: number[]) {
+    cids
+      .filter((cid) => !currentComponent(this, cid))
+      .forEach((cid) => this.rendered!.resetRender(cid));
+  }
+
   maybePushComponentsDestroyed(destroyedCIDs) {
-    let willDestroyCIDs = destroyedCIDs.filter((cid) => {
-      return DOM.findComponent(this.id, cid) === null;
-    });
+    // We must reset the render change tracking for cids that could be added back from the
+    // server so we don't skip them. They can still be visible in a locked element.
+    this.resetMissingComponents(destroyedCIDs);
+
+    let willDestroyCIDs = destroyedCIDs.filter(
+      (cid) => !this.componentExists(cid),
+    );
 
     const onError = (result, cids) => {
       if (!this.isDestroyed()) {
@@ -2811,10 +2847,6 @@ export default class View {
     };
 
     if (willDestroyCIDs.length > 0) {
-      // we must reset the render change tracking for cids that
-      // could be added back from the server so we don't skip them
-      willDestroyCIDs.forEach((cid) => this.rendered!.resetRender(cid));
-
       this.pushWithReply(null, "cids_will_destroy", {
         cids: willDestroyCIDs,
       }).then((result) => {
@@ -2824,9 +2856,9 @@ export default class View {
           this.liveSocket.requestDOMUpdate(() => {
             // See if any of the cids we wanted to destroy were added back,
             // if they were added back, we don't actually destroy them.
-            let completelyDestroyCIDs = willDestroyCIDs.filter((cid) => {
-              return DOM.findComponent(this.id, cid) === null;
-            });
+            let completelyDestroyCIDs = willDestroyCIDs.filter(
+              (cid) => !this.componentExists(cid),
+            );
 
             if (completelyDestroyCIDs.length > 0) {
               this.pushWithReply(null, "cids_destroyed", {

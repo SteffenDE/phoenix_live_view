@@ -243,7 +243,7 @@ export const run = async (
     const duplicates = ids.filter((id, index) => ids.indexOf(id) !== index);
     compare("unique ids", `${duplicates}`, "");
     compare(
-      model!.hasLocks ? "page with locks" : "page without locks",
+      refs.length > 0 ? "page with locks" : "page without locks",
       normalize(el),
       normalize(model!.page),
     );

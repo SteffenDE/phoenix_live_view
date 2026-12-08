@@ -12,10 +12,6 @@ export default class Model {
     this.shadow = this.page = parse(html);
   }
 
-  get hasLocks(): boolean {
-    return this.locks.size > 0;
-  }
-
   diff(html: string) {
     this.shadow = parse(html);
     this.endLocksOfRemoved();

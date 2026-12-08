@@ -21,11 +21,12 @@ import {
 
 import { detectDuplicateIds, detectInvalidStreamInserts } from "./utils";
 import {
-  componentPatchTarget,
   currentByIds,
+  currentComponent,
   currentStreamItems,
   ensureClone,
   isLocked,
+  LockedContent,
   isUnchangedField,
   markRendered,
   ownsCurrent,
@@ -92,7 +93,8 @@ export default class DOMPatch {
     this.phxRemove = this.liveSocket.binding("remove");
     // If we patch a component, we always pass a string
     this.targetContainer = targetCID
-      ? DOM.getComponent(this.view.id, targetCID)
+      ? DOM.findComponent(view.id, targetCID) ||
+        currentComponent(view, targetCID)
       : container;
     this.beforeUpdatedCallbacks = [];
     this.afterAddedCallbacks = [];
@@ -144,21 +146,17 @@ export default class DOMPatch {
   }
 
   perform(isJoinPatch) {
-    const { view, liveSocket, html, container, undoRef } = this;
+    const { view, liveSocket, html, container } = this;
+    let { undoRef } = this;
     const reportError = (code, message, metadata, context?) =>
       view.logError(code, message, metadata, context);
     let targetContainer = this.targetContainer;
 
     if (this.targetCID) {
-      const componentTarget = componentPatchTarget(
-        view,
-        targetContainer,
-        this.targetCID,
-      );
-      // A deferred ancestor may already have removed this component. Don't
-      // apply its diff to the visible subtree that is waiting to be removed.
-      if (!componentTarget) return;
-      targetContainer = componentTarget;
+      const component = currentComponent(view, this.targetCID);
+      // the server already removed the component
+      if (!component) return;
+      targetContainer = component;
     }
 
     const focused = liveSocket.getActiveElement();
@@ -169,8 +167,8 @@ export default class DOMPatch {
     const phxViewportBottom = liveSocket.binding(PHX_VIEWPORT_BOTTOM);
     const phxTriggerExternal = liveSocket.binding(PHX_TRIGGER_ACTION);
     const phxPatchFocused = liveSocket.binding(PHX_PATCH_FOCUSED);
-    const added: Array<Node> = [];
-    const updates: Array<Element> = [];
+    let added: Array<Node> = [];
+    let updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
     const unlockedStreams: Array<[Element, string[]]> = [];
 
@@ -180,6 +178,14 @@ export default class DOMPatch {
     let portalCallbacks: Array<() => void> = [];
 
     let externalFormTriggered: Element | null = null;
+
+    const lockedContent = LockedContent.find(
+      view,
+      // an ack can show elements that are still visible in any other lock
+      undoRef === null ? targetContainer : document,
+      undoRef,
+      (el) => this.elementKey(el, isJoinPatch),
+    );
 
     const morph = (
       targetContainer,
@@ -196,22 +202,8 @@ export default class DOMPatch {
         keyedRoot: targetContainer.getAttribute(PHX_COMPONENT) != null,
         getNodeKey: (node) => {
           if (!(node instanceof Element)) return null;
-          if (DOM.isPhxDestroyed(node)) {
-            return null;
-          }
-          // If we have a join patch, then by definition there was no PHX_MAGIC_ID.
-          // This is important to reduce the amount of elements morphdom discards.
-          if (isJoinPatch) {
-            return node.id;
-          }
-
-          // If ID was touched by JavaScript hook, use PHX_MAGIC_ID for matching.
-          // This ensures morphdom can match elements even when JS modifies their IDs.
-          if (DOM.private(node, "clientsideIdAttribute")) {
-            return node.getAttribute(PHX_MAGIC_ID);
-          }
-
-          return node.id || node.getAttribute(PHX_MAGIC_ID);
+          const key = this.elementKey(node, isJoinPatch);
+          return key && lockedContent?.isOutdated(node) ? null : key;
         },
         // skip indexing from children when container is stream
         skipFromChildren: (from) => {
@@ -267,7 +259,11 @@ export default class DOMPatch {
             morph(morphedEl, el, true);
           }
 
-          return morphedEl;
+          return lockedContent && undoRef === null && morphedEl === el
+            ? lockedContent.resolveAdded(el, (current, source) =>
+                morph(current, source, true),
+              )
+            : morphedEl;
         },
         onNodeAdded: (el) => {
           if (!(el instanceof Element)) {
@@ -275,7 +271,11 @@ export default class DOMPatch {
             return;
           }
 
-          this.maybeReOrderStream(el, true);
+          lockedContent?.track(el);
+          // the order of items from a clone is already correct
+          if (!lockedContent?.isInsideTaken(el)) {
+            this.maybeReOrderStream(el, true);
+          }
 
           // phx-portal handling
           if (DOM.isPortalTemplate(el)) {
@@ -308,13 +308,19 @@ export default class DOMPatch {
 
           added.push(el);
         },
-        onNodeDiscarded: (el) => this.onNodeDiscarded(el),
+        onNodeDiscarded: (el) => {
+          if (el instanceof Element) lockedContent?.trackDiscarded(el);
+          this.onNodeDiscarded(el);
+        },
         onBeforeNodeDiscarded: (el) => {
           // Non-element nodes can always be discarded
           if (!(el instanceof Element)) {
             return true;
           }
 
+          if (lockedContent?.wasTaken(el)) {
+            return false;
+          }
           if (el.getAttribute(PHX_PRUNE) !== null) {
             return true;
           }
@@ -363,6 +369,12 @@ export default class DOMPatch {
           this.maybeReOrderStream(el, false);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
+          const pageEl = fromEl;
+          lockedContent?.track(fromEl);
+          // morphdom can find an element again that was just taken from a clone
+          if (fromEl === toEl) {
+            return false;
+          }
           DOM.syncPendingAttrs(fromEl, toEl);
           DOM.maintainPrivateHooks(
             fromEl,
@@ -513,7 +525,8 @@ export default class DOMPatch {
             DOM.syncAttrsToProps(toEl);
             DOM.applyStickyOperations(toEl);
             this.trackBeforeUpdated(fromEl, toEl);
-            return fromEl;
+            // if we return an element, morphdom has to index all of its content again
+            return fromEl === pageEl ? true : fromEl;
           }
         },
       };
@@ -556,6 +569,16 @@ export default class DOMPatch {
       }
 
       morph(targetContainer, html);
+      const replaced = lockedContent?.finish((visible, source) => {
+        // like an ack that doesn't release any locks
+        undoRef ??= -1;
+        morph(visible, source, true);
+      });
+      if (replaced && replaced.length > 0) {
+        const isReplaced = (el) => replaced.some((root) => root.contains(el));
+        added = added.filter((el) => !isReplaced(el));
+        updates = updates.filter((el) => !isReplaced(el));
+      }
       unlockedStreams.forEach(([streamEl, ids]) =>
         this.restoreStream(streamEl, ids),
       );
@@ -647,6 +670,30 @@ export default class DOMPatch {
     return true;
   }
 
+  // the key that morphdom uses to match elements
+  private elementKey(node: Element, isJoinPatch: boolean): string | null {
+    // this is called for each element, and many don't have any attributes
+    if (!node.hasAttributes()) {
+      return null;
+    }
+    if (DOM.isPhxDestroyed(node)) {
+      return null;
+    }
+    // If we have a join patch, then by definition there was no PHX_MAGIC_ID.
+    // This is important to reduce the amount of elements morphdom discards.
+    if (isJoinPatch) {
+      return node.id;
+    }
+
+    // If ID was touched by JavaScript hook, use PHX_MAGIC_ID for matching.
+    // This ensures morphdom can match elements even when JS modifies their IDs.
+    if (DOM.private(node, "clientsideIdAttribute")) {
+      return node.getAttribute(PHX_MAGIC_ID);
+    }
+
+    return node.id || node.getAttribute(PHX_MAGIC_ID);
+  }
+
   private trackBeforeUpdated(fromEl: Element, toEl: Element) {
     this.beforeUpdatedCallbacks.forEach((cb) => cb(fromEl, toEl));
   }
@@ -732,7 +779,7 @@ export default class DOMPatch {
       if (item && item === next) {
         next = next.nextElementSibling;
       } else if (item) {
-        this.moveOrInsertBefore(streamEl, item, next);
+        DOM.moveBefore(streamEl, item, next);
       }
     });
   }
@@ -765,50 +812,23 @@ export default class DOMPatch {
     }
 
     if (streamAt === 0) {
-      this.moveOrInsertBefore(
-        el.parentElement,
-        el,
-        el.parentElement.firstElementChild,
-      );
+      DOM.moveBefore(el.parentElement, el, el.parentElement.firstElementChild);
     } else if (streamAt > 0) {
       const children = Array.from(el.parentElement.children);
       const oldIndex = children.indexOf(el);
       if (streamAt >= children.length - 1) {
-        this.moveOrInsertBefore(el.parentElement, el, null);
+        DOM.moveBefore(el.parentElement, el, null);
       } else {
         const sibling = children[streamAt];
         if (oldIndex > streamAt) {
-          this.moveOrInsertBefore(el.parentElement, el, sibling);
+          DOM.moveBefore(el.parentElement, el, sibling);
         } else {
-          this.moveOrInsertBefore(
-            el.parentElement,
-            el,
-            sibling.nextElementSibling,
-          );
+          DOM.moveBefore(el.parentElement, el, sibling.nextElementSibling);
         }
       }
     }
 
     this.maybeLimitStream(el);
-  }
-
-  // Reorder a child within its parent. When supported, use the atomic
-  // moveBefore (https://developer.mozilla.org/en-US/docs/Web/API/Node/moveBefore)
-  // so connected custom elements (and other state-bearing nodes like iframes)
-  // are not disconnected and reconnected by the move. Falls back to
-  // insertBefore otherwise. Passing `ref === null` moves to the end.
-  // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
-  private moveOrInsertBefore(parent, child, ref) {
-    if (typeof parent.moveBefore === "function") {
-      try {
-        parent.moveBefore(child, ref);
-        return;
-      } catch {
-        // moveBefore can throw (e.g. HierarchyRequestError) in cases where
-        // an atomic move is not possible; fall back to insertBefore.
-      }
-    }
-    parent.insertBefore(child, ref);
   }
 
   private maybeLimitStream(el) {

@@ -1,8 +1,7 @@
 # Laws for locked elements
 
-Status: the client does not follow all laws yet. `KNOWN_FAILURES` in `locks_test.ts` has the
-number of random sessions that fail. Laws 1 and 2 must hold without known failures in the end.
-Rare exceptions from the other laws are acceptable if they are listed under "Limits".
+Status: laws 1 and 2 must hold without known failures. Rare exceptions from the other laws are
+acceptable if they are listed under "Limits".
 
 An element is locked while it waits for the server to acknowledge an event. This
 document defines what the client must guarantee while elements are locked. The laws
@@ -125,9 +124,18 @@ theorem.
   It also checks unique IDs, typed text in an unfocused input, and which components are
   reported as removed.
 
-The client uses a different algorithm than the model, with a copy of each locked element.
+- `behavior_test.ts` tests single cases for elements without an ID, focused inputs, hooks,
+  hidden elements, `phx-update`, portals and nested LiveViews.
+
+The client uses a different algorithm than the model, with a clone for each locked element.
+See `lock_clones.ts`.
 
 ## Limits
 
 - An element without an ID is matched by its position, as without locks. If the server inserts
   an element before it, it can be replaced, and then its lock ends.
+- If the server removes a locked element and adds it back before the ack, it stays frozen until
+  the ack. In the model, its lock ends. The same applies to elements that are locked after the
+  server removed them. In 60,000 random sessions on 2026-12-08, 41 showed a different page
+  while an element was locked.
+- The content of a portal inside of a locked element is updated immediately.

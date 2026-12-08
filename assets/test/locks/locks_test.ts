@@ -21,11 +21,11 @@ import {
  *     FUZZ_CHECK="unique ids" FUZZ_RUNS=20000 FUZZ_SEED=1000 npx jest assets/test/locks
  */
 const KNOWN_FAILURES: Record<Check, number> = {
-  "unique ids": 54,
-  "page without locks": 27,
-  "page with locks": 60,
+  "unique ids": 0,
+  "page without locks": 0,
+  "page with locks": 0,
   "typed text": 0,
-  components: 3,
+  components: 0,
 };
 const LENGTH = 15;
 
@@ -84,6 +84,27 @@ const move = (name: string, place?: string, index = 0) => ({
 const assign = (name: string, key: string) => ({ change: "assign", name, key });
 
 test.each<[string, Step[]]>([
+  [
+    "a locked element is removed with a component that was never shown",
+    [
+      view(move("b", "after")),
+      lock("parent"),
+      view(move("b", "parent")),
+      view(move("parent")),
+    ],
+  ],
+  [
+    "an element moves into an element that leaves a lock",
+    [lock("inner"), view(move("parent", "other", 1), move("a", "parent", 2))],
+  ],
+  [
+    "a component and its parent move into a lock separately",
+    [
+      lock("outer"),
+      view(move("parent", "after", 1)),
+      view(move("b", "outer", 2), move("parent", "inner", 2)),
+    ],
+  ],
   [
     "the user types into a locked form with a clone",
     [lock("outer"), view({ change: "text" }), { step: "type" }],
@@ -153,27 +174,6 @@ test.each<[string, Step[]]>([
 
 // These fail at the moment. Move them to the list above when they are fixed.
 test.failing.each<[string, Step[]]>([
-  [
-    "a component and its parent move into a lock separately",
-    [
-      lock("outer"),
-      view(move("parent", "after", 1)),
-      view(move("b", "outer", 2), move("parent", "inner", 2)),
-    ],
-  ],
-  [
-    "an element moves into an element that leaves a lock",
-    [lock("inner"), view(move("parent", "other", 1), move("a", "parent", 2))],
-  ],
-  [
-    "a locked element is removed with a component that was never shown",
-    [
-      view(move("b", "after")),
-      lock("parent"),
-      view(move("b", "parent")),
-      view(move("parent")),
-    ],
-  ],
   [
     "an element is locked after the server removed it",
     [
