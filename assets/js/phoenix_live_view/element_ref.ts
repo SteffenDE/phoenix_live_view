@@ -10,6 +10,7 @@ import {
 } from "./constants";
 
 import DOM from "./dom";
+import { cloneOf, deleteClone } from "./lock_clones";
 
 export default class ElementRef {
   static onUnlock(el, callback) {
@@ -114,10 +115,10 @@ export default class ElementRef {
       return;
     }
 
-    const clonedTree = DOM.private(this.el, PHX_REF_LOCK);
+    const clonedTree = cloneOf(this.el);
     if (clonedTree) {
       eachCloneCallback(clonedTree);
-      DOM.deletePrivate(this.el, PHX_REF_LOCK);
+      deleteClone(this.el);
     }
     this.el.removeAttribute(PHX_REF_LOCK);
 
