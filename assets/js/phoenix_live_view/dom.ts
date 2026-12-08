@@ -13,6 +13,7 @@ import {
   PHX_PRIVATE,
   PHX_REF_SRC,
   PHX_REF_LOCK,
+  PHX_STREAM_REF,
   PHX_PENDING_ATTRS,
   PHX_ROOT_ID,
   PHX_SESSION,
@@ -832,6 +833,12 @@ const DOM = {
       }
       return ops;
     });
+  },
+
+  putStreamRef(el, ref) {
+    this.putSticky(el, PHX_STREAM_REF, (el) =>
+      el.setAttribute(PHX_STREAM_REF, ref),
+    );
   },
 
   applyStickyOperations(el) {

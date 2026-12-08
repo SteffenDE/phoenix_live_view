@@ -22,8 +22,11 @@ import {
 import { detectDuplicateIds, detectInvalidStreamInserts } from "./utils";
 import {
   componentPatchTarget,
+  currentByIds,
+  currentStreamItems,
   ensureClone,
   isLocked,
+  ownsCurrent,
   transferNestedClone,
 } from "./lock_clones";
 import DOM from "./dom";
@@ -167,6 +170,7 @@ export default class DOMPatch {
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
+    const unlockedStreams: Array<[Element, string[]]> = [];
 
     // as the portal target itself could be at the end of the DOM,
     // it may not be present while morphing previous parts;
@@ -218,7 +222,7 @@ export default class DOMPatch {
             return parent.appendChild(child);
           }
 
-          this.setStreamRef(child, ref);
+          DOM.putStreamRef(child, ref);
 
           // streaming
           if (streamAt === 0) {
@@ -488,6 +492,18 @@ export default class DOMPatch {
               );
             }
 
+            if (
+              undoRef !== null &&
+              DOM.isPhxUpdate(toEl, phxUpdate, [PHX_STREAM])
+            ) {
+              // morphdom moves the children, so we need to store their order now
+              const ids = Array.from<Element, string>(
+                toEl.children,
+                (item) => item.id,
+              );
+              unlockedStreams.push([fromEl, ids]);
+            }
+
             DOM.syncAttrsToProps(toEl);
             DOM.applyStickyOperations(toEl);
             this.trackBeforeUpdated(fromEl, toEl);
@@ -507,16 +523,13 @@ export default class DOMPatch {
           this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
         });
         if (reset !== undefined) {
-          DOM.all(document, `[${PHX_STREAM_REF}="${ref}"]`, (child) => {
-            this.removeStreamChildElement(child);
-          });
+          currentStreamItems(view, ref).forEach((child) =>
+            this.removeStreamChildElement(child),
+          );
         }
-        deleteIds.forEach((id) => {
-          const child = document.getElementById(id);
-          if (child) {
-            this.removeStreamChildElement(child);
-          }
-        });
+        currentByIds(view, deleteIds).forEach((child) =>
+          this.removeStreamChildElement(child),
+        );
       });
 
       // clear stream items from the dead render if they are not inserted again
@@ -537,6 +550,9 @@ export default class DOMPatch {
       }
 
       morph(targetContainer, html);
+      unlockedStreams.forEach(([streamEl, ids]) =>
+        this.restoreStream(streamEl, ids),
+      );
 
       // normal patch complete, teleport elements now
       // and handle nested teleportation up to depth 5
@@ -670,7 +686,7 @@ export default class DOMPatch {
     // make sure to only remove elements owned by the current view
     // see https://github.com/phoenixframework/phoenix_live_view/issues/3047
     // and https://github.com/phoenixframework/phoenix_live_view/issues/3681
-    if (!force && !this.view.ownsElement(child)) {
+    if (!force && !ownsCurrent(this.view, child)) {
       return;
     }
 
@@ -680,23 +696,44 @@ export default class DOMPatch {
       this.streamComponentRestore[child.id] = child;
       child.remove();
     } else {
-      // only remove the element now if it has no phx-remove binding
-      if (!this.maybePendingRemove(child)) {
+      // only remove the element now if it has no phx-remove binding;
+      // an element in the clone of a locked element is not visible
+      if (!child.isConnected || !this.maybePendingRemove(child)) {
         child.remove();
         this.onNodeDiscarded(child);
       }
     }
   }
 
+  // The clone of a locked element contains the items that the stream should have. morphdom
+  // only adds and updates them, as it doesn't remove or move children of a stream.
+  private restoreStream(streamEl: Element, ids: string[]) {
+    const isInStream = new Set(ids);
+    Array.from(streamEl.children)
+      .filter(
+        (item) => item.hasAttribute(PHX_STREAM_REF) && !isInStream.has(item.id),
+      )
+      .forEach((item) => this.removeStreamChildElement(item, true));
+
+    const items = new Map(
+      Array.from(streamEl.children).map((item) => [item.id, item]),
+    );
+    let next = streamEl.firstElementChild;
+    ids.forEach((id) => {
+      // items that are not in the stream any more can wait for their phx-remove transition
+      while (next && !isInStream.has(next.id)) next = next.nextElementSibling;
+      const item = items.get(id);
+      if (item && item === next) {
+        next = next.nextElementSibling;
+      } else if (item) {
+        this.moveOrInsertBefore(streamEl, item, next);
+      }
+    });
+  }
+
   private getStreamInsert(el) {
     const insert = el.id ? this.streamInserts[el.id] : {};
     return insert || {};
-  }
-
-  private setStreamRef(el, ref) {
-    DOM.putSticky(el, PHX_STREAM_REF, (el) =>
-      el.setAttribute(PHX_STREAM_REF, ref),
-    );
   }
 
   private maybeReOrderStream(el: Element, isNew = false) {
@@ -706,7 +743,7 @@ export default class DOMPatch {
     }
 
     // we need to set the PHX_STREAM_REF here as well as addChild is invoked only for parents
-    this.setStreamRef(el, ref);
+    DOM.putStreamRef(el, ref);
 
     if (!reset && !isNew) {
       // we only reorder if the element is new or it's a stream reset

@@ -1,4 +1,4 @@
-import { PHX_REF_LOCK, PHX_REF_SRC } from "./constants";
+import { PHX_REF_LOCK, PHX_REF_SRC, PHX_STREAM_REF } from "./constants";
 import DOM from "./dom";
 import type View from "./view";
 
@@ -25,7 +25,14 @@ export const deleteClone = (el: Element) => DOM.deletePrivate(el, PHX_REF_LOCK);
 /** Returns the existing clone of a locked element or creates it. */
 export const ensureClone = (lockedEl: Element): Element => {
   DOM.applyStickyOperations(lockedEl);
-  const clone = cloneOf(lockedEl) || (lockedEl.cloneNode(true) as Element);
+  const existing = cloneOf(lockedEl);
+  if (existing) return existing;
+
+  const clone = lockedEl.cloneNode(true) as Element;
+  // private data is not cloned, but updates would remove the attribute without it
+  DOM.all(clone, `[${PHX_STREAM_REF}]`, (item) =>
+    DOM.putStreamRef(item, item.getAttribute(PHX_STREAM_REF)),
+  );
   DOM.putPrivate(lockedEl, PHX_REF_LOCK, clone);
   return clone;
 };
@@ -110,3 +117,66 @@ export const componentPatchTarget = (
   const next = DOM.findComponent(view.id, cid, nextClone);
   return next && componentPatchTarget(view, next, cid, nextClone);
 };
+
+/**
+ * Returns the current versions of the elements on the page that match the selector. Inside
+ * of a locked element, these are the elements in its clone. Missing clones are created, so
+ * the result can be modified.
+ */
+const allCurrent = (
+  view: View,
+  selector: string,
+  matches: (el: Element) => boolean,
+): Element[] => {
+  const find = (root: Document | Element, clone: Element | null): Element[] => {
+    const isOwned = (el: Element) =>
+      clone ? isOwnedInClone(view, el) : view.ownsElement(el);
+    const found: Element[] = [];
+    const locks = new Set<Element>();
+    DOM.all(root, selector)
+      .filter((el) => matches(el) && isOwned(el))
+      .forEach((el) => {
+        const lock = outermostLock(view, el, clone);
+        lock ? locks.add(lock) : found.push(el);
+      });
+    // the element can also be in a clone only
+    DOM.all(root, `[${PHX_REF_LOCK}]`)
+      .filter((lock) => cloneOf(lock) && isOwned(lock))
+      .forEach((lock) => locks.add(outermostLock(view, lock, clone) || lock));
+    locks.forEach((lock) => {
+      const next = ensureClone(lock);
+      found.push(...find(next, next));
+    });
+    return found;
+  };
+  return find(document, null);
+};
+
+// A clone doesn't include the LiveView around it.
+const isOwnedInClone = (view: View, el: Element): boolean => {
+  const viewEl = DOM.closestViewEl(el);
+  return !viewEl || viewEl.id === view.id;
+};
+
+const hasLocks = () => document.querySelector(`[${PHX_REF_LOCK}]`) !== null;
+
+/** Returns the current items of a stream, see allCurrent. */
+export const currentStreamItems = (view: View, ref: string): Element[] => {
+  const selector = `[${PHX_STREAM_REF}="${ref}"]`;
+  return hasLocks()
+    ? allCurrent(view, selector, () => true)
+    : DOM.all(document, selector);
+};
+
+/** Returns the current elements with the given IDs, see allCurrent. */
+export const currentByIds = (view: View, ids: string[]): Element[] => {
+  if (ids.length > 0 && hasLocks()) {
+    const isIncluded = new Set(ids);
+    return allCurrent(view, "[id]", (el) => isIncluded.has(el.id));
+  }
+  return ids.flatMap((id) => document.getElementById(id) || []);
+};
+
+/** Whether the LiveView owns the element, which can be on the page or in a clone. */
+export const ownsCurrent = (view: View, el: Element): boolean =>
+  el.isConnected ? !!view.ownsElement(el) : isOwnedInClone(view, el);

@@ -22,8 +22,8 @@ import {
  */
 const KNOWN_FAILURES: Record<Check, number> = {
   "unique ids": 55,
-  "page without locks": 81,
-  "page with locks": 120,
+  "page without locks": 36,
+  "page with locks": 71,
   "typed text": 22,
   components: 4,
 };
@@ -84,6 +84,36 @@ const move = (name: string, place?: string, index = 0) => ({
 const assign = (name: string, key: string) => ({ change: "assign", name, key });
 
 test.each<[string, Step[]]>([
+  [
+    "a stream item is inserted at the top of a locked list",
+    [
+      lock("outer"),
+      component("list", {
+        change: "insert",
+        stream: "list",
+        at: 0,
+        existing: null,
+      }),
+    ],
+  ],
+  [
+    "a stream item is deleted from a list with a clone",
+    [
+      lock("outer"),
+      view({ change: "text" }),
+      view({ change: "delete", stream: "list", index: 0 }),
+    ],
+  ],
+  [
+    "a stream is reset in a locked list",
+    [
+      lock("outer"),
+      view(
+        { change: "reset", stream: "locked" },
+        { change: "insert", stream: "locked", at: -1, existing: null },
+      ),
+    ],
+  ],
   [
     "a stream moves out of a lock while an item is updated",
     [
