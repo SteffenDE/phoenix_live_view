@@ -159,7 +159,7 @@ export const deferToOuterLock = (
  * Returns the outermost locked element around an element. For elements in a clone, `clone`
  * must be its root.
  */
-export const outermostLock = (
+const outermostLock = (
   view: View,
   el: Element,
   clone: Element | null = null,

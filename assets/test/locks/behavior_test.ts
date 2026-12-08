@@ -62,7 +62,7 @@ describe("locked elements", () => {
     expect(find("button")).toBe(button);
   });
 
-  test.failing("freeze a focused input, also with phx-patch-focused", () => {
+  test("freeze a focused input, also with phx-patch-focused", () => {
     start('<input id="input" value="0">');
     const input = find<HTMLInputElement>("#input");
     input.focus();

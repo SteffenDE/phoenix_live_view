@@ -123,7 +123,6 @@ theorem.
 - `locks_test.ts` runs random sessions and compares the page with the model after each step.
   It also checks unique IDs, typed text in an unfocused input, and which components are
   reported as removed.
-
 - `behavior_test.ts` tests single cases for elements without an ID, focused inputs, hooks,
   hidden elements, `phx-update`, portals and nested LiveViews.
 
@@ -134,8 +133,10 @@ See `lock_clones.ts`.
 
 - An element without an ID is matched by its position, as without locks. If the server inserts
   an element before it, it can be replaced, and then its lock ends.
-- If the server removes a locked element and adds it back before the ack, it stays frozen until
-  the ack. In the model, its lock ends. The same applies to elements that are locked after the
-  server removed them. In 60,000 random sessions on 2026-12-08, 41 showed a different page
-  while an element was locked.
+- If the server removes a locked element and adds it back before the ack, the element can stay
+  frozen until the ack. In the model, its lock ends when it is removed.
+- If a locked element is also inside of another lock, or was hidden in one, it can show newer
+  content before its own ack when it moves or appears. Law 4 doesn't allow this.
+- These two cases are rare. In 60,000 random sessions on 2026-12-08, 39 showed a different page
+  than the model while an element was locked. The other checks found no failures.
 - The content of a portal inside of a locked element is updated immediately.

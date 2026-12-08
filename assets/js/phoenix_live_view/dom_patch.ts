@@ -383,11 +383,11 @@ export default class DOMPatch {
             phxViewportBottom,
           );
           DOM.cleanChildNodes(toEl, phxUpdate, reportError);
-          const isFocusedFormEl =
+          let isFocusedFormEl =
             focused &&
             fromEl.isSameNode(focused) &&
             DOM.isEditableInput(fromEl);
-          const focusedSelectChanged =
+          let focusedSelectChanged =
             isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
           if (this.skipCIDSibling(toEl)) {
             // A skipped update returns before the normal update path below, so
@@ -446,11 +446,11 @@ export default class DOMPatch {
             return false;
           }
           // Updates for a locked element go to its clone, so we tell morphdom to use the
-          // clone for this branch from here on (see lock_clones.ts). A focused input is not
-          // overwritten anyway.
+          // clone for this branch from here on (see lock_clones.ts). The clone is never
+          // focused, so the ack decides what to do with a focused input.
           if (isLocked(fromEl, undoRef)) {
-            const clone = ensureClone(fromEl);
-            if (!isFocusedFormEl) fromEl = clone;
+            fromEl = ensureClone(fromEl);
+            isFocusedFormEl = focusedSelectChanged = false;
           }
           markRendered(fromEl);
 
