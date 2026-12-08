@@ -6,6 +6,8 @@ export interface StreamTree {
   all(selector: string): Element[];
   byId(id: string): Element | null;
   ownsItem(item: Element): boolean;
+  /** Called for an item that was removed, but is added again by the same patch. */
+  keepItem?(item: Element): void;
   /** Removes an item that is not added again by the same patch. */
   discardItem(item: Element): void;
 }
@@ -172,6 +174,7 @@ export default class StreamPatch {
     if (this.inserts[item.id]) {
       this.kept[item.id] = item;
       item.remove();
+      this.tree.keepItem?.(item);
     } else {
       this.tree.discardItem(item);
     }

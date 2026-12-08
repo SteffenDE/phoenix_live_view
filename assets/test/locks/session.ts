@@ -182,7 +182,7 @@ export const run = async (steps: Step[]) => {
   const messages: (() => void)[] = [];
   const wronglyReported: string[] = [];
   const refs: number[] = [];
-  let model: Model;
+  let model: Model | undefined;
   let version = 0;
   let typed = "";
 
@@ -198,9 +198,11 @@ export const run = async (steps: Step[]) => {
     });
 
   const update = (diff: object) => {
+    // the server doesn't send empty diffs
+    if (Object.keys(diff).length === 0) return;
     // merging changes the diff
-    if (Object.keys(diff).length > 0)
-      view.update(JSON.parse(JSON.stringify(diff)), []);
+    view.update(JSON.parse(JSON.stringify(diff)), []);
+    model?.diff(server.toHTML());
   };
   const compare = (what: string, got: string, want: string) => {
     if (got !== want)
@@ -210,7 +212,7 @@ export const run = async (steps: Step[]) => {
     const ids = Array.from(el.querySelectorAll("[id]")).map(({ id }) => id);
     const duplicates = ids.filter((id, index) => ids.indexOf(id) !== index);
     compare("duplicate ids", `${duplicates}`, "");
-    compare("the page", normalize(el), normalize(model.page));
+    compare("the page", normalize(el), normalize(model!.page));
     compare("components reported as removed", `${wronglyReported}`, "");
     compare(
       "the input",
@@ -222,7 +224,7 @@ export const run = async (steps: Step[]) => {
     const ref = refs.shift();
     if (ref !== undefined) {
       view.undoRefs(ref, "event");
-      model.ack(ref);
+      model!.ack(ref);
     }
   };
 
@@ -238,14 +240,13 @@ export const run = async (steps: Step[]) => {
             ? server.renderView(step.all)
             : server.renderComponent(step.name),
         );
-        model.diff(server.toHTML());
         break;
       }
       case "lock": {
         const target = el.querySelector(`[id="${step.id}"]`);
         if (target) {
           refs.push(view.ref);
-          model.lock(step.id, view.ref);
+          model!.lock(step.id, view.ref);
           view.putRef(
             [{ el: target, lock: true, loading: true }],
             "event",

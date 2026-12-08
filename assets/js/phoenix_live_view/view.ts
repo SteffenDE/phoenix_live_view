@@ -66,7 +66,6 @@ import Browser from "./browser";
 import DOM, { FormInputLike, QueryableNode } from "./dom";
 import ElementRef from "./element_ref";
 import Shadow from "./shadow";
-import ShadowPatch from "./shadow_patch";
 import ShadowSource from "./shadow_source";
 import DOMPatch from "./dom_patch";
 import LiveUploader from "./live_uploader";
@@ -104,7 +103,7 @@ export default class View {
   isDead: boolean;
   root: View;
   portalElementIds: Set<string>;
-  // the state of the page without locks, only used while something is locked
+  // the state of locked elements without the locks, see Shadow
   shadow: Shadow | null;
   private channel: Channel;
   private rendered: Rendered | null;
@@ -702,42 +701,37 @@ export default class View {
     if (!this.shadow && Shadow.hasLocks(this)) {
       this.shadow = new Shadow(this);
     }
-    if (!this.shadow) {
-      return this.performPagePatch(patch, pruneCids, isJoinPatch);
-    }
-
-    const removedCIDs = new ShadowPatch(
-      this,
-      this.shadow,
+    const phxChildrenAdded = this.performPagePatch(
       patch,
+      pruneCids,
       isJoinPatch,
-    ).perform();
+    );
     // A component that is added back must be rendered completely, even if it is still
     // visible in a locked element.
-    removedCIDs.forEach((cid) => this.rendered?.resetRender(cid));
-    const phxChildrenAdded = this.updatePageFromShadow(new Set(), pruneCids);
-    if (pruneCids) {
-      this.maybePushComponentsDestroyed(removedCIDs);
+    patch.removedCIDs.forEach((cid) => this.rendered?.resetRender(cid));
+    if (pruneCids && patch.removedCIDs.length > 0) {
+      this.maybePushComponentsDestroyed(patch.removedCIDs);
     }
+    this.dropUnusedShadow();
     return phxChildrenAdded;
   }
 
   // Released elements are updated as if their lock was already removed.
-  updatePageFromShadow(released: Set<Element>, pruneCids: boolean) {
-    const shadow = this.shadow!;
-    const source = new ShadowSource(shadow, released);
-    source.prepare();
-    let phxChildrenAdded = false;
-    if (source.updates.length > 0) {
-      const patch = DOMPatch.fromSource(this, source);
-      phxChildrenAdded = this.performPagePatch(patch, pruneCids, false);
-    }
-    source.finish();
-    this.afterElementsRemoved(source.discarded, pruneCids);
-    if (!source.isLocked && this.shadow === shadow) {
+  updatePageFromShadow(released: Set<Element>) {
+    const source = new ShadowSource(
+      this.shadow!,
+      this.shadow!.release(released),
+    );
+    const patch = DOMPatch.fromSource(this, source);
+    const phxChildrenAdded = this.performPagePatch(patch, true, false);
+    this.dropUnusedShadow();
+    return phxChildrenAdded;
+  }
+
+  private dropUnusedShadow() {
+    if (this.shadow?.isEmpty) {
       this.shadow = null;
     }
-    return phxChildrenAdded;
   }
 
   private performPagePatch(patch, pruneCids, isJoinPatch) {
@@ -820,7 +814,10 @@ export default class View {
       this.afterElementsRemoved(els, pruneCids),
     );
     patch.perform(isJoinPatch);
-    this.afterElementsRemoved(removedEls, pruneCids);
+    this.afterElementsRemoved(
+      removedEls.filter((el) => !this.shadow?.isParked(el)),
+      pruneCids,
+    );
 
     this.liveSocket.triggerDOM("onPatchEnd", [patch.targetContainer]);
     return phxChildrenAdded;
@@ -1050,7 +1047,7 @@ export default class View {
         const parentCids = DOM.findExistingParentCIDs(
           this.id,
           cids,
-          this.shadow?.roots(),
+          this.shadow ? this.shadow.componentTree() : undefined,
         );
         parentCids.forEach((parentCID) => {
           if (
@@ -1079,6 +1076,7 @@ export default class View {
         : DOM.findComponent(this.id, cid);
       if (!component) this.rendered!.resetRender(cid);
     });
+    this.shadow?.endOutdatedLocks();
 
     this.liveSocket.dispatchEvents(events);
     if (phxChildrenAdded) {
@@ -1692,12 +1690,13 @@ export default class View {
     );
     if (released.size > 0) {
       shadowViews.forEach((view) => {
-        if (view.updatePageFromShadow(released, true)) {
+        if (view.updatePageFromShadow(released)) {
           view.joinNewChildren();
         }
       });
     }
     uniqueEls.forEach((el) => new ElementRef(el).maybeUndo(ref, phxEvent));
+    shadowViews.forEach((view) => view.shadow?.endOutdatedLocks());
   }
 
   refSrc() {

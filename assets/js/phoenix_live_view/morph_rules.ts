@@ -28,7 +28,8 @@ export const rootOptions = (target: Element, withRoot: boolean) => {
 
 /** The key that is used to match an element with the HTML from the server. */
 export const htmlKey = (el: Element, isJoinPatch: boolean): string | null => {
-  if (DOM.isPhxDestroyed(el)) {
+  // this is called for each element, and many don't have any attributes
+  if (!el.hasAttributes() || DOM.isPhxDestroyed(el)) {
     return null;
   }
   // If we have a join patch, then by definition there was no PHX_MAGIC_ID.

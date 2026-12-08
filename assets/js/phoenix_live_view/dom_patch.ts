@@ -27,6 +27,7 @@ import {
   rootOptions,
 } from "./morph_rules";
 import { HTMLSource, type PatchSource } from "./patch_source";
+import ShadowPatch from "./shadow_patch";
 import StreamPatch from "./stream_patch";
 
 type Stream = Set<any>;
@@ -48,6 +49,10 @@ export default class DOMPatch {
   readonly targetCID: number | null;
   private streamPatch: StreamPatch;
   private source: PatchSource | null;
+  private shadowPatch: ShadowPatch | null = null;
+  private discarded: Element[] = [];
+  /** Components that the server removed, but that can still be visible if locked. */
+  removedCIDs: number[] = [];
   private pendingRemoves: any[];
   private phxRemove: string;
   private targetContainer: Element;
@@ -75,7 +80,8 @@ export default class DOMPatch {
     this.streamPatch = new StreamPatch(streams, {
       all: (selector) => DOM.all(document, selector),
       byId: (id) => document.getElementById(id),
-      ownsItem: (item) => !!view.ownsElement(item),
+      ownsItem: (item) =>
+        !!view.ownsElement(item) && !this.shadowPatch?.isFrozen(item),
       discardItem: (item) => {
         // only remove the element now if it has no phx-remove binding
         if (!this.maybePendingRemove(item)) {
@@ -140,10 +146,15 @@ export default class DOMPatch {
   }
 
   perform(isJoinPatch) {
-    const { view, liveSocket, container, targetContainer } = this;
+    const { view, liveSocket, container } = this;
+    const { shadow } = view;
     const { streamPatch: streams } = this;
-    const patchSource =
-      this.source || new HTMLSource(targetContainer, this.html, isJoinPatch);
+    let { targetContainer } = this;
+    if (shadow && this.targetCID) {
+      targetContainer = shadow.findComponent(this.targetCID);
+      // the server already removed the component
+      if (!targetContainer) return;
+    }
     const reportError = (code, message, metadata, context?) =>
       view.logError(code, message, metadata, context);
 
@@ -166,7 +177,21 @@ export default class DOMPatch {
 
     let externalFormTriggered: Element | null = null;
 
-    const morph = (target, source, withRoot = false) => {
+    const noStreams = new StreamPatch(new Set(), {
+      all: () => [],
+      byId: () => null,
+      ownsItem: () => false,
+      discardItem: () => {},
+    });
+
+    const morph = (
+      patchSource: PatchSource,
+      target,
+      source,
+      withRoot = false,
+    ) => {
+      // the shadow already contains the result of the stream operations
+      const streams = patchSource.isPartial ? this.streamPatch : noStreams;
       const morphCallbacks: MorphdomOptions = {
         ...rootOptions(target, withRoot),
         getNodeKey: (node) =>
@@ -183,9 +208,12 @@ export default class DOMPatch {
           }
 
           DOM.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
-          return streams.beforeAdded(el, (item, source) =>
-            morph(item, source, true),
+          const addedEl = streams.beforeAdded(el, (item, source) =>
+            morph(patchSource, item, source, true),
           );
+          return addedEl === el && shadowPatch && patchSource.isPartial
+            ? shadowPatch.resolveAdded(el)
+            : addedEl;
         },
         onNodeAdded: (el) => {
           if (!(el instanceof Element)) {
@@ -193,7 +221,9 @@ export default class DOMPatch {
             return;
           }
 
-          streams.maybeReorder(el, true);
+          if (!shadowPatch?.isPartOfShown(el)) {
+            streams.maybeReorder(el, true);
+          }
 
           // phx-portal handling
           if (DOM.isPortalTemplate(el)) {
@@ -236,6 +266,10 @@ export default class DOMPatch {
           if (el.getAttribute(PHX_PRUNE) !== null) {
             return true;
           }
+          // morphdom doesn't know that the element was moved to its new place
+          if (shadow?.wasPlaced(el)) {
+            return false;
+          }
           if (patchSource.isPartial && isKeptByContainer(el, phxUpdate)) {
             return false;
           }
@@ -273,7 +307,12 @@ export default class DOMPatch {
           streams.maybeReorder(el);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
-          if (!patchSource.needsUpdate(toEl)) {
+          if (fromEl === toEl || !patchSource.needsUpdate(toEl)) {
+            return false;
+          }
+          if (patchSource.isPartial && shadowPatch?.handles(fromEl, toEl)) {
+            shadowPatch.updateElement(fromEl, toEl);
+            streams.maybeReorder(fromEl);
             return false;
           }
           this.copyTeleportedAttrs(fromEl, toEl);
@@ -387,9 +426,27 @@ export default class DOMPatch {
       morphdom(target, source, morphCallbacks);
     };
 
+    const patchPage = (patchSource: PatchSource) =>
+      patchSource.updates.forEach(({ el, source }) =>
+        morph(patchSource, el, source, el !== container),
+      );
+    const shadowPatch =
+      shadow && !this.source
+        ? new ShadowPatch(
+            view,
+            shadow,
+            this.streams,
+            isJoinPatch,
+            this.discarded,
+            patchPage,
+          )
+        : null;
+    this.shadowPatch = shadowPatch;
+
     this.trackBeforeUpdated(container, container);
 
     liveSocket.time("morphdom", () => {
+      shadowPatch?.start();
       streams.start();
 
       // clear stream items from the dead render if they are not inserted again
@@ -399,13 +456,20 @@ export default class DOMPatch {
             // it is important to filter the element before removing them, as
             // it may happen that streams are nested and the owner check fails if
             // a parent is removed before a child
-            .filter((el) => view.ownsElement(el)),
+            .filter((el) => view.ownsElement(el) && !shadowPatch?.isFrozen(el)),
         );
       }
 
-      patchSource.updates.forEach(({ el, source }) =>
-        morph(el, source, el !== container),
-      );
+      const componentInRegion =
+        this.targetCID && shadowPatch?.findComponentInRegion(targetContainer);
+      if (componentInRegion) {
+        shadowPatch!.updateShadow(componentInRegion, this.html as string);
+      } else {
+        patchPage(
+          this.source ||
+            new HTMLSource(targetContainer, this.html, isJoinPatch),
+        );
+      }
 
       // normal patch complete, teleport elements now
       // and handle nested teleportation up to depth 5
@@ -433,6 +497,11 @@ export default class DOMPatch {
           }
         }
       });
+
+      this.removedCIDs = shadowPatch?.finish() || [];
+      shadow
+        ?.pageUpdated(this.discarded)
+        .forEach((el) => this.onNodeDiscarded(el));
     });
 
     if (liveSocket.isDebugEnabled()) {
@@ -530,6 +599,7 @@ export default class DOMPatch {
     if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
       this.liveSocket.destroyViewByEl(el);
     }
+    if (el instanceof Element) this.discarded.push(el);
     this.trackAfterDiscarded(el);
   }
 
@@ -624,7 +694,7 @@ export default class DOMPatch {
     // element.
     const source = patchSource.copy(toTeleport);
     this.copyTeleportedAttrs(toTeleport, source);
-    morph(portalTarget, source, true);
+    morph(patchSource, portalTarget, source, true);
     toTeleport.removeAttribute(PHX_TELEPORTED_REF);
     toTeleport.removeAttribute(PHX_TELEPORTED_SRC);
     // store a reference to the teleported element in the view

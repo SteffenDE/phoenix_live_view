@@ -14,10 +14,7 @@ export default class Model {
 
   diff(html: string) {
     this.shadow = parse(html);
-    // a removed element loses its lock
-    this.locks.forEach((_ref, id) => {
-      if (!find(this.shadow, id)) this.locks.delete(id);
-    });
+    this.endLocksOfRemoved();
     this.update();
   }
 
@@ -30,7 +27,16 @@ export default class Model {
     this.locks.forEach((lockRef, id) => {
       if (lockRef <= ref) this.locks.delete(id);
     });
+    this.endLocksOfRemoved();
     this.update();
+  }
+
+  // An element can also be locked after the server removed it, if another lock keeps it
+  // visible.
+  private endLocksOfRemoved() {
+    this.locks.forEach((_ref, id) => {
+      if (!find(this.shadow, id)) this.locks.delete(id);
+    });
   }
 
   private update() {

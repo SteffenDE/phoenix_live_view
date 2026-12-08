@@ -245,7 +245,19 @@ const DOM = {
   findExistingParentCIDs(
     viewId,
     cids,
-    roots: Array<QueryableNode> = [document],
+    // can be replaced if some components are not up to date on the page
+    tree: {
+      findComponents: (cid: number) => Element[];
+      componentsWithin: (el: Element) => Element[];
+    } = {
+      findComponents: (cid) =>
+        DOM.all(
+          document,
+          `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`,
+        ),
+      componentsWithin: (el) =>
+        DOM.all(el, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`),
+    },
   ) {
     // we only want to find parents that exist on the page
     // if a cid is not on the page, the only way it can be added back to the page
@@ -256,15 +268,13 @@ const DOM = {
     const childrenCids = new Set();
 
     cids.forEach((cid) => {
-      const selector = `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`;
-      roots
-        .flatMap((root) => this.all(root, selector))
-        .forEach((parent) => {
-          parentCids.add(cid);
-          this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`)
-            .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!))
-            .forEach((childCID) => childrenCids.add(childCID));
-        });
+      tree.findComponents(cid).forEach((parent) => {
+        parentCids.add(cid);
+        tree
+          .componentsWithin(parent)
+          .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!))
+          .forEach((childCID) => childrenCids.add(childCID));
+      });
     });
 
     childrenCids.forEach((childCid) => parentCids.delete(childCid));

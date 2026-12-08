@@ -91,9 +91,10 @@ If laws conflict, the one with the lower number wins.
 - A focused input is frozen like everything else (laws 4 and 11). `main` merges attributes
   into it if the input itself is locked. This was added in 1.0.0-rc.4, because an ack could
   overwrite the focused input.
-
 - A locked element that the server moves into another locked element is hidden, and keeps
   its old content until its own ack (law 7). The client keeps it aside in the meantime.
+- A lock ends if the element is not part of the server page after a diff or an ack. If the
+  server adds the element back later, it is a new element.
 
 ## Proofs
 
@@ -117,10 +118,19 @@ theorem.
 
 ## Implementation and tests
 
-- `shadow.ts` is the copy of the page without locks.
-- `shadow_patch.ts` applies HTML from the server to the shadow.
-- `shadow_source.ts` decides what to update on the page, with the same steps as the model.
-  `dom_patch.ts` then updates the page.
+Outside of locks, the page already equals the server page. The client therefore only copies
+locked parts, and not the whole page like the model:
+
+- `shadow.ts` contains a copy without locks for each outermost locked element that the
+  server updated. Locks inside of it are part of the same copy.
+- `dom_patch.ts` applies HTML from the server to the page. At a locked element, it calls
+  `shadow_patch.ts`, which updates the copy instead. This file also handles elements that
+  move into or out of a lock.
+- `shadow_source.ts` updates the page from a copy when a lock is released, or when the
+  server moves an element out of a lock.
+
+The proofs say that the result of the model is correct. The random tests check that the
+client shows the same result.
 
 The tests are:
 
