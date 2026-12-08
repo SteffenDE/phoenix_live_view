@@ -33,6 +33,15 @@ export const ensureClone = (lockedEl: Element): Element => {
   DOM.all(clone, `[${PHX_STREAM_REF}]`, (item) =>
     DOM.putStreamRef(item, item.getAttribute(PHX_STREAM_REF)),
   );
+  // Elements inside of it can already have a clone. From now on, all updates go to the new
+  // clone, so it must contain theirs. Both trees still have the same structure.
+  const nestedLocks = DOM.all(clone, `[${PHX_REF_LOCK}]`);
+  DOM.all(lockedEl, `[${PHX_REF_LOCK}]`).forEach((el, index) => {
+    const nestedClone = cloneOf(el);
+    if (!nestedClone) return;
+    DOM.putPrivate(nestedLocks[index], PHX_REF_LOCK, nestedClone);
+    deleteClone(el);
+  });
   DOM.putPrivate(lockedEl, PHX_REF_LOCK, clone);
   return clone;
 };
@@ -73,6 +82,22 @@ export const transferNestedClone = (
     fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK)!);
     fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC)!);
   }
+  return true;
+};
+
+/**
+ * Must be called before the clone of an unlocked element is applied. If an element around it
+ * is still locked, the update must wait for that lock and becomes part of its clone. Returns
+ * false if there is none.
+ */
+export const deferToOuterLock = (
+  view: View,
+  el: Element,
+  undoRef: number,
+): boolean => {
+  const lock = outermostLock(view, el);
+  if (!lock || !isLocked(lock, undoRef)) return false;
+  ensureClone(lock);
   return true;
 };
 

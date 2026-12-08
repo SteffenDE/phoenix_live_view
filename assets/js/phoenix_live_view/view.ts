@@ -66,6 +66,7 @@ import Browser from "./browser";
 import DOM, { FormInputLike, QueryableNode } from "./dom";
 import ElementRef from "./element_ref";
 import DOMPatch from "./dom_patch";
+import { deferToOuterLock } from "./lock_clones";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
 import Rendered from "./rendered";
@@ -1621,6 +1622,7 @@ export default class View {
     const elRef = new ElementRef(el);
 
     elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
+      if (deferToOuterLock(this, el, ref)) return;
       // we need to perform a full patch on unlocked elements
       // to perform all the necessary logic (like calling updated for hooks, etc.)
       const patch = new DOMPatch(this, el, clonedTree, new Set(), null, {
