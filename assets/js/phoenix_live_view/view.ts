@@ -6,6 +6,7 @@ import {
   CONSECUTIVE_RELOADS,
   PHX_AUTO_RECOVER,
   PHX_COMPONENT,
+  PHX_MAGIC_ID,
   PHX_VIEW_REF,
   PHX_CONNECTED_CLASS,
   PHX_DISABLE_WITH,
@@ -107,6 +108,12 @@ export default class View {
   private parent: View | null;
   private ref: number;
   private lastAckRef: number | null;
+  // elements that the server moved into a locked element
+  readonly hidden = document.createElement("div");
+  // whether there are updates for locked elements that are not on the page
+  private hasSkipped = false;
+  // whether one of these elements was unlocked
+  private needsPatch = false;
   private childJoins: number;
   private loaderTimer: ReturnType<typeof setTimeout> | null;
   private disconnectedTimer: ReturnType<typeof setTimeout> | null;
@@ -509,8 +516,10 @@ export default class View {
         diff,
         () => this.liveSocket.RenderingBuffer,
       );
-      const [html, streams] = this.renderContainer(null, "join");
+      const [html, streams] = this.renderContainer("join");
       this.dropPendingRefs();
+      this.hidden.replaceChildren();
+      this.hasSkipped = this.needsPatch = false;
       this.joinCount++;
       this.joinAttempts = 0;
 
@@ -776,6 +785,9 @@ export default class View {
   afterElementsRemoved(elements, pruneCids) {
     const destroyedCIDs: Array<number> = [];
     elements.forEach((parent) => {
+      [parent, ...DOM.all(parent, `[${PHX_MAGIC_ID}]`)]
+        .filter((el) => !el.isConnected && !this.hidden.contains(el))
+        .forEach((el) => this.rendered!.revoke(el.getAttribute(PHX_MAGIC_ID)));
       const components = DOM.all(
         parent,
         `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`,
@@ -986,18 +998,29 @@ export default class View {
     }
 
     this.rendered!.mergeDiff(diff);
+    const { needsPatch } = this;
     let phxChildrenAdded = false;
+    const patchAll = () => {
+      this.liveSocket.time("full patch complete", () => {
+        this.needsPatch = this.hasSkipped = false;
+        const [html, streams] = this.renderContainer("update");
+        const patch = new DOMPatch(this, this.el, html, streams, null);
+        if (this.performPatch(patch, true)) phxChildrenAdded = true;
+      });
+    };
 
     // When the diff only contains component diffs, then walk components
     // and patch only the parent component containers found in the diff.
     // Otherwise, patch entire LV container.
-    if (this.rendered!.isComponentOnlyDiff(diff)) {
+    if (!needsPatch && this.rendered!.isComponentOnlyDiff(diff)) {
       this.liveSocket.time("component patch complete", () => {
-        const parentCids = DOM.findExistingParentCIDs(
-          this.id,
-          this.rendered!.componentCIDs(diff),
-        );
-        parentCids.forEach((parentCID) => {
+        const cids = this.rendered!.componentCIDs(diff);
+        if (this.hasSkipped) {
+          cids
+            .filter((cid) => !DOM.findComponent(this.id, cid))
+            .forEach((cid) => this.skipComponent(cid));
+        }
+        DOM.findExistingParentCIDs(this.id, cids).forEach((parentCID) => {
           if (
             this.componentPatch(
               this.rendered!.getComponent(diff, parentCID),
@@ -1009,11 +1032,12 @@ export default class View {
         });
       });
     } else if (!isEmpty(diff)) {
-      this.liveSocket.time("full patch complete", () => {
-        const [html, streams] = this.renderContainer(diff, "update");
-        const patch = new DOMPatch(this, this.el, html, streams, null);
-        phxChildrenAdded = this.performPatch(patch, true);
-      });
+      patchAll();
+    }
+    while (this.needsPatch) patchAll();
+    if (needsPatch || this.hasSkipped) {
+      // the server can remove components before they are on the page
+      this.maybePushComponentsDestroyed(this.rendered!.allCIDs());
     }
 
     this.liveSocket.dispatchEvents(events);
@@ -1024,23 +1048,65 @@ export default class View {
     return true;
   }
 
-  renderContainer(diff, kind) {
+  renderContainer(kind) {
     return this.liveSocket.time(`toString diff (${kind})`, () => {
       const tag = this.el.tagName;
-      // Don't skip any component in the diff nor any marked as pruned
-      // (as they may have been added back)
-      const cids = diff ? this.rendered!.componentCIDs(diff) : null;
-      const { buffer: html, streams } = this.rendered!.toString(cids);
+      const { buffer: html, streams } = this.rendered!.toString();
       return [`<${tag}>${html}</${tag}>`, streams];
     });
   }
 
   componentPatch(diff, cid) {
     if (isEmpty(diff)) return false;
+    const lock = this.closestLock(DOM.getComponent(this.id, cid).parentElement);
+    if (lock) {
+      this.markSkipped(lock);
+      this.skipComponent(cid);
+      return false;
+    }
     const { buffer: html, streams } = this.rendered!.componentToString(cid);
     const patch = new DOMPatch(this, this.el, html, streams, cid);
     const childrenAdded = this.performPatch(patch, true);
     return childrenAdded;
+  }
+
+  // The component is not on the page, or only in a locked element. The next diff can
+  // replace stream items, so they must be rendered once to be added to the buffer.
+  private skipComponent(cid) {
+    this.rendered!.componentToString(cid);
+    this.rendered!.discard();
+  }
+
+  /** The closest locked element, if it belongs to this view. */
+  private closestLock(el: Element | null): Element | null {
+    const lock = el && el.closest(`[${PHX_REF_LOCK}]`);
+    if (lock) return this.ownsElement(lock) ? lock : null;
+    // the content of a portal belongs to its template
+    const teleported = el && el.closest(`[${PHX_TELEPORTED_SRC}]`);
+    return teleported
+      ? this.closestLock(
+          document.getElementById(teleported.getAttribute(PHX_TELEPORTED_SRC)!),
+        )
+      : null;
+  }
+
+  /** Whether the element keeps its content until an ack. */
+  isFrozen(el: Element): boolean {
+    return this.hidden.contains(el) || this.closestLock(el) !== null;
+  }
+
+  /** Must be called if an update was not applied to a locked element. */
+  markSkipped(lock: Element) {
+    this.hasSkipped = true;
+    // another view can release the lock
+    DOM.putPrivate(lock, PHX_REF_LOCK, this);
+  }
+
+  acknowledgePatch(skippedIDs: Set<string>, streams: any[]) {
+    this.rendered?.acknowledge(skippedIDs);
+    streams.forEach(([ref]) => {
+      if (this.rendered?.acknowledgeStream(ref)) this.needsPatch = true;
+    });
   }
 
   getHook(el) {
@@ -1543,10 +1609,12 @@ export default class View {
           if (resp.diff) {
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
+                const update = () => this.update(diff, events);
                 if (ref !== null) {
-                  this.undoRefs(ref, payload.event);
+                  this.undoRefs(ref, payload.event, null, update);
+                } else {
+                  update();
                 }
-                this.update(diff, events);
                 finish(reply);
               });
             });
@@ -1594,46 +1662,39 @@ export default class View {
     });
   }
 
-  undoRefs(ref, phxEvent, onlyEls?) {
+  // The update contains the reply, so updates that were skipped before are applied with it.
+  undoRefs(
+    ref,
+    phxEvent,
+    onlyEls: Array<Element> | null = null,
+    update: () => void = () => {},
+  ) {
     if (!this.isConnected()) {
+      update();
       return;
     } // exit if external form triggered
     const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
+    const events: Array<() => void> = [];
+    const views = new Set<View>();
 
-    if (onlyEls) {
-      onlyEls = new Set(onlyEls);
-      DOM.all(document, selector, (parent) => {
-        if (onlyEls && !onlyEls.has(parent)) {
-          return;
+    DOM.all(document, selector)
+      .concat(DOM.all(this.hidden, selector))
+      .filter((el) => !onlyEls || onlyEls.some((only) => only.contains(el)))
+      .forEach((el) => {
+        events.push(...new ElementRef(el).maybeUndo(ref, phxEvent));
+        const view = DOM.private(el, PHX_REF_LOCK);
+        if (view && !DOM.isLocked(el)) {
+          DOM.deletePrivate(el, PHX_REF_LOCK);
+          view.needsPatch = true;
+          views.add(view);
         }
-        // undo any child refs within parent first
-        DOM.all(parent, selector, (child) =>
-          this.undoElRef(child, ref, phxEvent),
-        );
-        this.undoElRef(parent, ref, phxEvent);
       });
-    } else {
-      DOM.all(document, selector, (el) => this.undoElRef(el, ref, phxEvent));
-    }
-  }
 
-  undoElRef(el, ref, phxEvent) {
-    const elRef = new ElementRef(el);
-
-    elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
-      // we need to perform a full patch on unlocked elements
-      // to perform all the necessary logic (like calling updated for hooks, etc.)
-      const patch = new DOMPatch(this, el, clonedTree, new Set(), null, {
-        undoRef: ref,
-      });
-      const phxChildrenAdded = this.performPatch(patch, true);
-      DOM.all(el, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (child) =>
-        this.undoElRef(child, ref, phxEvent),
-      );
-      if (phxChildrenAdded) {
-        this.joinNewChildren();
-      }
+    update();
+    views.forEach((view) => {
+      if (view.needsPatch && !view.isDestroyed()) view.update({}, []);
     });
+    events.forEach((dispatch) => dispatch());
   }
 
   refSrc() {
@@ -2792,10 +2853,23 @@ export default class View {
       }, Object.create(null));
   }
 
+  // Components that are not on the page, and that the server didn't move into a locked
+  // element either.
+  private missingComponents(cids: number[]): number[] {
+    const missing = cids.filter(
+      (cid) =>
+        !DOM.findComponent(this.id, cid) &&
+        !DOM.findComponent(this.id, cid, this.hidden),
+    );
+    if (missing.length === 0) return missing;
+    const reachable = this.rendered!.reachableCIDs();
+    return missing.filter((cid) => !reachable.has(cid));
+  }
+
   maybePushComponentsDestroyed(destroyedCIDs) {
-    let willDestroyCIDs = destroyedCIDs.filter((cid) => {
-      return DOM.findComponent(this.id, cid) === null;
-    });
+    let willDestroyCIDs = this.missingComponents(destroyedCIDs).filter(
+      (cid) => !this.rendered!.isReported(cid),
+    );
 
     const onError = (result, cids) => {
       if (!this.isDestroyed()) {
@@ -2809,9 +2883,7 @@ export default class View {
     };
 
     if (willDestroyCIDs.length > 0) {
-      // we must reset the render change tracking for cids that
-      // could be added back from the server so we don't skip them
-      willDestroyCIDs.forEach((cid) => this.rendered!.resetRender(cid));
+      willDestroyCIDs.forEach((cid) => this.rendered!.markReported(cid));
 
       this.pushWithReply(null, "cids_will_destroy", {
         cids: willDestroyCIDs,
@@ -2822,9 +2894,7 @@ export default class View {
           this.liveSocket.requestDOMUpdate(() => {
             // See if any of the cids we wanted to destroy were added back,
             // if they were added back, we don't actually destroy them.
-            let completelyDestroyCIDs = willDestroyCIDs.filter((cid) => {
-              return DOM.findComponent(this.id, cid) === null;
-            });
+            let completelyDestroyCIDs = this.missingComponents(willDestroyCIDs);
 
             if (completelyDestroyCIDs.length > 0) {
               this.pushWithReply(null, "cids_destroyed", {
