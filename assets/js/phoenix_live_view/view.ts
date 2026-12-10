@@ -72,7 +72,7 @@ import Rendered from "./rendered";
 import { ViewHook } from "./view_hook";
 import JS from "./js";
 
-import morphdom from "morphdom";
+import morphdom from "./morph";
 import LiveSocket from "./live_socket";
 
 export const prependFormDataKey = (key, prefix) => {

@@ -25,15 +25,11 @@ import { detectDuplicateIds, detectInvalidStreamInserts } from "./utils";
 import ElementRef from "./element_ref";
 import DOM from "./dom";
 import DOMPostMorphRestorer from "./dom_post_morph_restorer";
-import morphdom from "morphdom";
+import morphdom, { MorphOptions } from "./morph";
 import View from "./view";
 import LiveSocket from "./live_socket";
 
 type Stream = Set<any>;
-type MorphdomOptions = Parameters<typeof morphdom>[2] & {
-  // morphdom's types are outdated
-  onBeforeElUpdated: (fromEl: Element, toEl: Element) => boolean | Element;
-};
 type BeforeUpdatedCallback = (fromEl: Element, toEl: Element) => void;
 type AfterAddedCallback = (el: Node) => void;
 type AfterUpdatedCallback = (el: Element) => void;
@@ -173,7 +169,7 @@ export default class DOMPatch {
       source,
       withChildren = this.withChildren,
     ) => {
-      const morphCallbacks: MorphdomOptions = {
+      const morphCallbacks: MorphOptions = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
         // does not include the LV attrs (data-phx-session, etc.)
         // when we are patching a live component, we do want to patch the root element as well;
