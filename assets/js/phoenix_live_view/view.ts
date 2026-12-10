@@ -25,6 +25,8 @@ import {
   PHX_REF_LOADING,
   PHX_REF_SRC,
   PHX_REF_LOCK,
+  PHX_RUNTIME_HOOK,
+  PHX_STREAM,
   PHX_ROOT_ID,
   PHX_SESSION,
   PHX_STATIC,
@@ -70,6 +72,7 @@ import DOMPatch from "./dom_patch";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
 import Rendered from "./rendered";
+import { RenderingBuffer } from "./rendered/buffer";
 import { ViewHook } from "./view_hook";
 import JS from "./js";
 
@@ -114,9 +117,10 @@ export default class View {
   readonly hidden = document.createElement("div");
   // whether there are updates for locked elements that are not on the page
   private hasSkipped = false;
-  // Set on release when a lock had skipped content, or after a patch consumes
-  // a stream operation and there is another operation ready for the same ref.
+  // A lock with skipped content was released. Reconcile the whole view.
   private needsPatch = false;
+  // Streams whose last patch consumed an operation and left another ready.
+  private streamFollowups = new Map<string, Element | null>();
   private childJoins: number;
   private loaderTimer: ReturnType<typeof setTimeout> | null;
   private disconnectedTimer: ReturnType<typeof setTimeout> | null;
@@ -522,6 +526,7 @@ export default class View {
       const [html, streams] = this.renderContainer("join");
       this.dropPendingRefs();
       this.hidden.replaceChildren();
+      this.streamFollowups.clear();
       this.hasSkipped = this.needsPatch = false;
       this.joinCount++;
       this.joinAttempts = 0;
@@ -1006,6 +1011,7 @@ export default class View {
     const patchAll = () => {
       this.liveSocket.time("full patch complete", () => {
         this.needsPatch = this.hasSkipped = false;
+        this.streamFollowups.clear();
         const [html, streams] = this.renderContainer("update");
         const patch = new DOMPatch(this, this.el, html, streams, null);
         if (this.performPatch(patch, true)) phxChildrenAdded = true;
@@ -1037,10 +1043,16 @@ export default class View {
     } else if (!isEmpty(diff)) {
       patchAll();
     }
-    // An empty reply can still release skipped content. Each full patch clears
-    // needsPatch. To request another stream pass it must consume a queue head;
-    // encountering a still-locked subtree only sets hasSkipped.
-    while (this.needsPatch) patchAll();
+    // A released lock can require a full patch even for an empty reply. A stream
+    // follow-up is ready only after the preceding patch consumed a queue head.
+    while (this.needsPatch || this.streamFollowups.size > 0) {
+      const patch = !this.needsPatch && this.nextStreamPatch();
+      if (patch) {
+        if (this.performPatch(patch, true)) phxChildrenAdded = true;
+      } else {
+        patchAll();
+      }
+    }
     if (needsPatch || this.hasSkipped) {
       // the server can remove components before they are on the page
       this.maybePushComponentsDestroyed(this.rendered!.allCIDs());
@@ -1052,6 +1064,63 @@ export default class View {
     }
 
     return true;
+  }
+
+  // The preceding patch located the stream from its rendered rows. With no
+  // rows (or several ready streams), let the ordinary patch resolve the target.
+  private nextStreamPatch(): DOMPatch | null {
+    if (
+      this.streamFollowups.size !== 1 ||
+      this.hidden.hasChildNodes() ||
+      this.liveSocket.RenderingBuffer !== RenderingBuffer
+    )
+      return null;
+    const [[ref, target]] = this.streamFollowups;
+    if (
+      !target?.isConnected ||
+      !this.ownsElement(target) ||
+      this.isFrozen(target) ||
+      target.getAttribute(this.binding(PHX_UPDATE)) !== PHX_STREAM
+    )
+      return null;
+
+    this.streamFollowups.delete(ref);
+    const { html, streams } = this.rendered!.streamToString(ref);
+    const source = target.cloneNode(false) as Element;
+    source.innerHTML = html;
+    // The full morph indexes the view's keyed nodes. A local morph cannot
+    // adopt an existing node from another lock or apply a delete outside the list.
+    const [[, , deletes, reset]] = streams;
+    const ids = [
+      ...deletes,
+      ...Array.from(source.querySelectorAll("[id]"), (el) => el.id),
+    ];
+    const crossesList = ids.some((id) => {
+      const existing = document.getElementById(id);
+      return existing && !target.contains(existing);
+    });
+    // A component or function component may be keyed only by its magic ID.
+    // If its node is missing here, only a wider morph can tell whether it moved.
+    const needsKeyLookup = Array.from(
+      source.querySelectorAll(`[${PHX_MAGIC_ID}]`),
+    ).some(
+      (el) =>
+        !target.querySelector(
+          `[${PHX_MAGIC_ID}="${CSS.escape(el.getAttribute(PHX_MAGIC_ID)!)}"]`,
+        ),
+    );
+    if (
+      streams.size > 1 ||
+      reset ||
+      crossesList ||
+      needsKeyLookup ||
+      source.querySelector(`template, [${PHX_RUNTIME_HOOK}]`)
+    ) {
+      this.rendered!.discard();
+      return null;
+    }
+    DOM.cleanChildNodes(source, this.binding(PHX_UPDATE));
+    return new DOMPatch(this, target, source, streams, null, true);
   }
 
   renderContainer(kind) {
@@ -1108,10 +1177,19 @@ export default class View {
     DOM.putPrivate(lock, PHX_REF_LOCK, this);
   }
 
-  acknowledgePatch(skippedIDs: Set<string>, streams: any[]) {
+  hasMoreStreamOperations(ref: string) {
+    return (this.rendered?.streams.get(ref)?.length ?? 0) > 1;
+  }
+
+  acknowledgePatch(
+    skippedIDs: Set<string>,
+    streams: any[],
+    targetForStream: (ref: string) => Element | null,
+  ) {
     this.rendered?.acknowledge(skippedIDs);
     streams.forEach(([ref]) => {
-      if (this.rendered?.acknowledgeStream(ref)) this.needsPatch = true;
+      if (this.rendered?.acknowledgeStream(ref))
+        this.streamFollowups.set(ref, targetForStream(ref));
     });
   }
 

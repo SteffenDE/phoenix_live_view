@@ -474,6 +474,89 @@ describe("locked elements", () => {
       expect(items()).toBe("d:2 b:4 c:1");
     });
 
+    test("follow-up operations patch only the stream container", () => {
+      start("");
+      update({
+        s: [
+          '<section id="outside" phx-hook="Hook"></section><div id="lock"><ul id="rows" phx-update="stream">',
+          "</ul></div>",
+        ],
+        0: { ...stream([["a", "0"]]), s: LI },
+      });
+      const ref = lock("#lock");
+      update({ 0: stream([["b", "1"]]) });
+      update({ 0: stream([], ["a"]) });
+      update({ 0: stream([["c", "2"]]) });
+      update({ 0: stream([], ["b"]) });
+      update({ 0: stream([["d", "3", 0]]) });
+      const patchEvents = jest.spyOn(socket, "triggerDOM");
+      const render = jest.spyOn(view, "renderContainer");
+      const outside = find("#outside");
+      const visited = jest.spyOn(view, "triggerBeforeUpdateHook");
+      calls.length = 0;
+      ack(ref);
+      const rows = find("#rows");
+      expect(Array.from(rows.children, (el) => el.id)).toEqual(["d", "c"]);
+      expect(
+        patchEvents.mock.calls
+          .filter(([kind]) => kind === "onPatchStart")
+          .map(([, args]) => args[0]),
+      ).toEqual([root, rows, rows]);
+      expect(render).toHaveBeenCalledTimes(1);
+      expect(visited.mock.calls.filter(([el]) => el === outside)).toHaveLength(
+        1,
+      );
+      expect(calls.filter((call) => call.endsWith(" outside"))).toEqual([]);
+    });
+
+    test("a delete-only first operation can empty the list before an insert", () => {
+      startList([["a", "0"]]);
+      const ref = lock("#lock");
+      update({ 0: stream([], ["a"]) });
+      update({ 0: stream([], ["b"]) });
+      update({ 0: stream([["c", "1"]]) });
+      ack(ref);
+      expect(items()).toBe("c:1");
+    });
+
+    test("a queued row can reuse a node from a different lock", () => {
+      start("");
+      const editorHTML = '<input id="editor" value="server">';
+      update({
+        s: [
+          '<div id="source">',
+          '</div><div id="lock"><ul id="items" phx-update="stream">',
+          "</ul></div>",
+        ],
+        0: editorHTML,
+        1: { ...stream([]), s: LI },
+      });
+      const editor = find<HTMLInputElement>("#editor");
+      editor.focus();
+      editor.value = "typed";
+      const listRef = lock("#lock");
+      const sourceRef = lock("#source");
+      update({ 0: "", 1: stream([["b", "first"]]) });
+      update({ 1: stream([["c", editorHTML]], ["b"]) });
+      ack(listRef);
+      expect(find("#c > #editor")).toBe(editor);
+      expect(document.querySelectorAll("#editor")).toHaveLength(1);
+      expect(editor.value).toBe("typed");
+      ack(sourceRef);
+      expect(find("#c > #editor")).toBe(editor);
+    });
+
+    test("hooks in a row can observe an insert followed by a delete during release", () => {
+      startList([]);
+      const ref = lock("#lock");
+      update({ 0: stream([["a", '<i id="transient" phx-hook="Hook"></i>']]) });
+      update({ 0: stream([], ["a"]) });
+      expect(calls).toEqual([]);
+      ack(ref);
+      expect(items()).toBe("");
+      expect(calls).toEqual(["mounted transient", "destroyed transient"]);
+    });
+
     test("apply limits after the ack", () => {
       startList([["a", "0"]]);
       const ref = lock("#lock");

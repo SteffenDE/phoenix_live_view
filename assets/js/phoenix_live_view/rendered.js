@@ -525,6 +525,22 @@ export default class Rendered {
       this.requiredRenderCount++;
     }
 
+    this.streamEntriesToBuffer(entries, output);
+  }
+
+  // Render just the next operation, including any components in its rows.
+  streamToString(ref) {
+    const [next] = this.streams.get(ref);
+    const Buffer = this.bufferClass();
+    const output = {
+      buffer: new Buffer(undefined, null),
+      streams: new Set([next.stream]),
+    };
+    this.streamEntriesToBuffer(next.entries, output);
+    return { html: output.buffer.toString(), streams: output.streams };
+  }
+
+  streamEntriesToBuffer(entries, output) {
     // Entries are not bracketed by enter/exit, so they are opened explicitly
     // for the buffer to descend into the right part of the diff.
     entries.forEach(({ item, statics, templates }, i) => {

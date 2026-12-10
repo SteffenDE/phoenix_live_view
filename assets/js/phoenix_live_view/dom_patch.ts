@@ -68,6 +68,7 @@ export default class DOMPatch {
     html: string | Node,
     streams: Set<Stream>,
     targetCID: number | null,
+    private streamOnly = false,
   ) {
     this.view = view;
     this.liveSocket = view.liveSocket;
@@ -151,6 +152,23 @@ export default class DOMPatch {
 
     let externalFormTriggered: Element | null = null;
 
+    const waiting = new Set(
+      [...this.streams]
+        .map(([ref]) => ref)
+        .filter((ref) => view.hasMoreStreamOperations(ref)),
+    );
+    const streamTargets = new Map<string, Element | null>();
+    const rememberStreamTarget = (fromEl: Element, toEl: Element) => {
+      if (!waiting.size || toEl.getAttribute(phxUpdate) !== PHX_STREAM) return;
+      for (const row of toEl.children) {
+        const { ref } = this.getStreamInsert(row);
+        if (!waiting.has(ref)) continue;
+        if (!streamTargets.has(ref)) streamTargets.set(ref, fromEl);
+        else if (streamTargets.get(ref) !== fromEl)
+          streamTargets.set(ref, null);
+      }
+    };
+
     const morph = (targetContainer, source, withChildren = false) => {
       const morphCallbacks: MorphdomOptions = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
@@ -158,7 +176,9 @@ export default class DOMPatch {
         // when we are patching a live component, we do want to patch the root element as well;
         // another case is the recursive patch of a stream item that was kept on reset (-> onBeforeNodeAdded)
         childrenOnly:
-          targetContainer.getAttribute(PHX_COMPONENT) === null && !withChildren,
+          !withChildren &&
+          (this.streamOnly ||
+            targetContainer.getAttribute(PHX_COMPONENT) === null),
         keyedRoot: targetContainer.getAttribute(PHX_COMPONENT) != null,
         getNodeKey: (node) => {
           if (!(node instanceof Element)) return null;
@@ -241,6 +261,7 @@ export default class DOMPatch {
             return;
           }
 
+          rememberStreamTarget(el, el);
           this.maybeReOrderStream(el, true);
 
           // phx-portal handling
@@ -342,6 +363,7 @@ export default class DOMPatch {
             phxViewportTop,
             phxViewportBottom,
           );
+          rememberStreamTarget(fromEl, toEl);
           DOM.cleanChildNodes(toEl, phxUpdate, reportError);
           const isFocusedFormEl =
             focused &&
@@ -508,6 +530,8 @@ export default class DOMPatch {
           });
       }
 
+      if (this.streamOnly && this.frozenStreams.length)
+        this.removeFrozenItems(targetContainer);
       morph(targetContainer, html);
       this.cleanHidden();
 
@@ -547,6 +571,7 @@ export default class DOMPatch {
           !this.frozenStreams.includes(stream) &&
           !stream[1].some(([id]) => this.skippedIDs.has(id)),
       ),
+      (ref) => (this.streamOnly ? container : (streamTargets.get(ref) ?? null)),
     );
 
     if (liveSocket.isDebugEnabled()) {
@@ -846,8 +871,8 @@ export default class DOMPatch {
   // Removes hidden elements that are not part of a locked element any more.
   private cleanHidden() {
     this.view.hidden.remove();
-    // a component patch doesn't know the content of other locked elements
-    if (this.targetCID !== null) return;
+    // A partial patch only knows the locked elements inside its target.
+    if (this.targetCID !== null || this.streamOnly) return;
     Array.from(this.view.hidden.children).forEach((el) => {
       if (!this.hideSkipped(el)) {
         el.remove();
