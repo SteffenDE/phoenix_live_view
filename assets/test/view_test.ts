@@ -3200,28 +3200,31 @@ describe("View + Component", function () {
       "nested clones reconcile once (parent %i, child %i, opt-in %s, focused %s)",
       (parentRef, childRef, patchFocused, focused) => {
         const liveSocket = new LiveSocket("/live", Socket);
-        const el = rootContainer(
-          '<form id="form"><input id="input" value="initial" phx-patch-focused /></form>',
-        );
-        const view = simulateJoinedView(el, liveSocket);
+        const el = rootContainer("");
+        const view: any = simulateJoinedView(el, liveSocket);
+        const html = (value: string) =>
+          `<form id="form"><input id="input" value="${value}"${patchFocused ? " phx-patch-focused" : ""} /></form>`;
+        view.update({ 0: html("initial"), s: ["", ""] }, []);
         const form = el.querySelector("form")!;
         const input = el.querySelector("input")!;
-        for (const [node, ref] of [
-          [form, parentRef],
-          [input, childRef],
-        ] as const) {
-          node.setAttribute("data-phx-ref-src", el.id);
-          node.setAttribute("data-phx-ref-lock", String(ref));
-          node.setAttribute("data-phx-ref-loading", String(ref));
+        // lock both elements in one event, or in the order of their refs
+        const locks = [
+          { el: form, ref: parentRef },
+          { el: input, ref: childRef },
+        ].sort((a, b) => a.ref - b.ref);
+        if (parentRef === childRef) {
+          view.putRef(
+            locks.map(({ el }) => ({ el, lock: true, loading: true })),
+            "q",
+            "click",
+          );
+        } else {
+          locks.forEach(({ el }) =>
+            view.putRef([{ el, lock: true, loading: true }], "q", "click"),
+          );
         }
         input.value = "si";
-        const formClone = form.cloneNode(true) as HTMLFormElement;
-        const outerInput = formClone.querySelector("input")!;
-        const nestedInput = outerInput.cloneNode(true) as HTMLInputElement;
-        nestedInput.value = "server";
-        if (!patchFocused) nestedInput.removeAttribute("phx-patch-focused");
-        DOM.putPrivate(outerInput, "data-phx-ref-lock", nestedInput);
-        DOM.putPrivate(form, "data-phx-ref-lock", formClone);
+        view.update({ 0: html("server") }, []);
         input.value = "silk";
         if (focused) input.focus();
         else input.blur();
@@ -3240,6 +3243,7 @@ describe("View + Component", function () {
         expect(values).not.toContain("si");
         expect(input.hasAttribute("phx-patch-focused")).toBe(patchFocused);
         expect(el.querySelector("[data-phx-ref-lock]")).toBeNull();
+        expect(DOM.private(form, "data-phx-ref-lock")).toBeUndefined();
         expect(DOM.private(input, "data-phx-ref-lock")).toBeUndefined();
       },
     );

@@ -1,9 +1,8 @@
 import { maybe } from "./utils";
 
-import DOM from "./dom";
-
 export default class DOMPostMorphRestorer {
-  private containerId: string;
+  // the container that is morphed, on the page or in the clone of a locked element
+  private container: Element;
   private updateType: "append" | "prepend";
   private elementsToModify: {
     elementId: string;
@@ -41,7 +40,7 @@ export default class DOMPostMorphRestorer {
       }
     });
 
-    this.containerId = containerAfter.id;
+    this.container = containerBefore;
     this.updateType = updateType;
     this.elementsToModify = elementsToModify;
     this.elementIdsToAdd = [...idsAfter].filter((id) => !idsBefore.has(id));
@@ -54,31 +53,24 @@ export default class DOMPostMorphRestorer {
   //   3) New elements are going to be put in the right place by morphdom during append.
   //      For prepend, we move them to the first position in the container
   perform() {
-    const container = DOM.byId(this.containerId);
-    if (!container) {
-      return;
-    }
+    const container = this.container;
+    const byId = (id: string) =>
+      Array.from(container.children).find((child) => child.id === id) ?? null;
     this.elementsToModify.forEach((elementToModify) => {
       if (elementToModify.previousElementId) {
-        maybe(
-          document.getElementById(elementToModify.previousElementId),
-          (previousElem) => {
-            maybe(
-              document.getElementById(elementToModify.elementId),
-              (elem) => {
-                const isInRightPlace =
-                  elem.previousElementSibling &&
-                  elem.previousElementSibling.id == previousElem.id;
-                if (!isInRightPlace) {
-                  previousElem.insertAdjacentElement("afterend", elem);
-                }
-              },
-            );
-          },
-        );
+        maybe(byId(elementToModify.previousElementId), (previousElem) => {
+          maybe(byId(elementToModify.elementId), (elem) => {
+            const isInRightPlace =
+              elem.previousElementSibling &&
+              elem.previousElementSibling.id == previousElem.id;
+            if (!isInRightPlace) {
+              previousElem.insertAdjacentElement("afterend", elem);
+            }
+          });
+        });
       } else {
         // This is the first element in the container
-        maybe(document.getElementById(elementToModify.elementId), (elem) => {
+        maybe(byId(elementToModify.elementId), (elem) => {
           const isInRightPlace = elem.previousElementSibling == null;
           if (!isInRightPlace) {
             container.insertAdjacentElement("afterbegin", elem);
@@ -89,7 +81,7 @@ export default class DOMPostMorphRestorer {
 
     if (this.updateType == "prepend") {
       this.elementIdsToAdd.reverse().forEach((elemId) => {
-        maybe(document.getElementById(elemId), (elem) =>
+        maybe(byId(elemId), (elem) =>
           container.insertAdjacentElement("afterbegin", elem),
         );
       });

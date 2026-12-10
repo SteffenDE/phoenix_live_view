@@ -65,7 +65,12 @@ import {
 import Browser from "./browser";
 import DOM, { FormInputLike, QueryableNode } from "./dom";
 import ElementRef from "./element_ref";
-import DOMPatch from "./dom_patch";
+import DOMPatch, {
+  componentRoots,
+  deferToLockedAncestor,
+  findComponent,
+  parkedElements,
+} from "./dom_patch";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
 import Rendered from "./rendered";
@@ -695,7 +700,10 @@ export default class View {
 
     this.liveSocket.triggerDOM("onPatchStart", [patch.targetContainer]);
 
+    // elements in the clone of a locked element are not on the page, so user code doesn't
+    // see them; they are added or updated when the clone is applied
     patch.afterAdded((el) => {
+      if (!el.isConnected) return;
       this.liveSocket.triggerDOM("onNodeAdded", [el]);
       const phxViewportTop = this.binding(PHX_VIEWPORT_TOP);
       const phxViewportBottom = this.binding(PHX_VIEWPORT_BOTTOM);
@@ -719,6 +727,10 @@ export default class View {
     const privateHookAttr = `data-phx-${PHX_HOOK}`;
 
     patch.beforeUpdated((fromEl, toEl) => {
+      if (!fromEl.isConnected) {
+        JS.onBeforeElUpdated(fromEl, toEl);
+        return;
+      }
       const hook = this.triggerBeforeUpdateHook(fromEl, toEl);
       if (hook) {
         if (
@@ -749,6 +761,7 @@ export default class View {
     });
 
     patch.afterUpdated((el) => {
+      if (!el.isConnected) return;
       if (updatedHookIds.has(el.id)) {
         const hook = this.getHook(el);
         hook && hook.__updated();
@@ -993,9 +1006,11 @@ export default class View {
     // Otherwise, patch entire LV container.
     if (this.rendered!.isComponentOnlyDiff(diff)) {
       this.liveSocket.time("component patch complete", () => {
+        // a component can be only in the clone of a locked element
         const parentCids = DOM.findExistingParentCIDs(
           this.id,
           this.rendered!.componentCIDs(diff),
+          componentRoots(this),
         );
         parentCids.forEach((parentCID) => {
           if (
@@ -1543,10 +1558,12 @@ export default class View {
           if (resp.diff) {
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
+                const update = () => this.update(diff, events);
                 if (ref !== null) {
-                  this.undoRefs(ref, payload.event);
+                  this.undoRefs(ref, payload.event, null, update);
+                } else {
+                  update();
                 }
-                this.update(diff, events);
                 finish(reply);
               });
             });
@@ -1594,7 +1611,10 @@ export default class View {
     });
   }
 
-  undoRefs(ref, phxEvent, onlyEls?) {
+  // `update` applies the reply. Locked elements receive it in their clone, so the ack shows
+  // the updates and the reply in one step.
+  undoRefs(ref, phxEvent, onlyEls?, update: () => void = () => {}) {
+    update();
     if (!this.isConnected()) {
       return;
     } // exit if external form triggered
@@ -1614,6 +1634,11 @@ export default class View {
       });
     } else {
       DOM.all(document, selector, (el) => this.undoElRef(el, ref, phxEvent));
+      // their own locks end even while they are not on the page
+      parkedElements(this.el)
+        .flatMap((el) => [el, ...DOM.all(el, selector)])
+        .filter((el) => el.matches(selector))
+        .forEach((el) => this.undoElRef(el, ref, phxEvent));
     }
   }
 
@@ -1621,6 +1646,13 @@ export default class View {
     const elRef = new ElementRef(el);
 
     elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
+      // a locked ancestor keeps the element unchanged until its own ack
+      if (deferToLockedAncestor(this, el, ref)) {
+        DOM.all(el, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (child) =>
+          this.undoElRef(child, ref, phxEvent),
+        );
+        return;
+      }
       // we need to perform a full patch on unlocked elements
       // to perform all the necessary logic (like calling updated for hooks, etc.)
       const patch = new DOMPatch(this, el, clonedTree, new Set(), null, {
@@ -2793,8 +2825,9 @@ export default class View {
   }
 
   maybePushComponentsDestroyed(destroyedCIDs) {
+    // a component in the clone of a locked element is still there
     let willDestroyCIDs = destroyedCIDs.filter((cid) => {
-      return DOM.findComponent(this.id, cid) === null;
+      return findComponent(this, cid) === null;
     });
 
     const onError = (result, cids) => {

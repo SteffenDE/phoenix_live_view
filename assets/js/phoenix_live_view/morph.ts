@@ -46,6 +46,17 @@ export type MorphOptions = {
   /** Return true if the children of the element are not matched by position. */
   skipFromChildren?: (fromEl: Element, toEl: Element) => boolean;
   addChild?: (parent: Element, child: Node) => void;
+  /**
+   * Returns the existing node that takes the place of `toNode` in `parent`, or null to add
+   * `toNode` as a new node. `indexed` is the node with the key in the original tree, which is
+   * used if this returns undefined.
+   */
+  resolveKeyedNode?: (
+    key: string,
+    toNode: Node,
+    parent: Node,
+    indexed: Node | undefined,
+  ) => Node | null | undefined;
   childrenOnly?: boolean;
   keyedRoot?: boolean;
 };
@@ -249,6 +260,7 @@ export default function morph(
   const addChild =
     options.addChild ||
     ((parent: Element, child: Node) => parent.appendChild(child));
+  const resolveKeyedNode = options.resolveKeyedNode || (() => undefined);
   const childrenOnly = options.childrenOnly === true;
   const keyedRoot = options.keyedRoot === true;
 
@@ -303,13 +315,19 @@ export default function morph(
 
   indexTree(fromNode);
 
+  const findKeyedNode = (key: string, toNode: Node, parent: Node) => {
+    const indexed = fromNodesLookup[key];
+    const resolved = resolveKeyedNode(key, toNode, parent, indexed);
+    return resolved === undefined ? indexed : resolved || undefined;
+  };
+
   const handleNodeAdded = (el: Node) => {
     onNodeAdded(el);
     let child = el.firstChild;
     while (child) {
       const next = child.nextSibling;
       const key = getNodeKey(child);
-      const unmatchedFromEl = key ? fromNodesLookup[key] : undefined;
+      const unmatchedFromEl = key ? findKeyedNode(key, child, el) : undefined;
       // an element with the same key exists, so it takes the place of the new one
       if (unmatchedFromEl && compareNodeNames(child, unmatchedFromEl)) {
         child.parentNode!.replaceChild(unmatchedFromEl, child);
@@ -375,6 +393,14 @@ export default function morph(
     outer: while (curToNodeChild) {
       const toNextSibling = curToNodeChild.nextSibling;
       const curToNodeKey = getNodeKey(curToNodeChild);
+      // looked up once, as resolveKeyedNode can move nodes
+      let keyedNode: Node | null | undefined = null;
+      const findMatching = () => {
+        if (keyedNode === null) {
+          keyedNode = findKeyedNode(curToNodeKey!, curToNodeChild!, fromEl);
+        }
+        return keyedNode;
+      };
 
       while (!skipFrom && curFromNodeChild) {
         fromNextSibling = curFromNodeChild.nextSibling;
@@ -395,7 +421,7 @@ export default function morph(
           if (curFromNodeType === ELEMENT_NODE) {
             if (curToNodeKey) {
               if (curToNodeKey !== curFromNodeKey) {
-                const matchingFromEl = fromNodesLookup[curToNodeKey];
+                const matchingFromEl = findMatching();
                 if (matchingFromEl) {
                   if (fromNextSibling === matchingFromEl) {
                     // A single removal: discard the current node and match the next one in
@@ -462,9 +488,7 @@ export default function morph(
       }
 
       // no match among the remaining children, so the node is added at the end
-      const matchingFromEl = curToNodeKey
-        ? fromNodesLookup[curToNodeKey]
-        : undefined;
+      const matchingFromEl = curToNodeKey ? findMatching() : undefined;
       if (matchingFromEl && compareNodeNames(matchingFromEl, curToNodeChild)) {
         if (!skipFrom) addChild(fromEl, matchingFromEl);
         morphEl(matchingFromEl as Element, curToNodeChild as Element);

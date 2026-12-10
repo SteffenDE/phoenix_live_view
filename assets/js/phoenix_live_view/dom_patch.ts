@@ -9,7 +9,6 @@ import {
   PHX_TRIGGER_ACTION,
   PHX_UPDATE,
   PHX_PATCH_FOCUSED,
-  PHX_REF_SRC,
   PHX_REF_LOCK,
   PHX_STREAM,
   PHX_STREAM_REF,
@@ -19,6 +18,9 @@ import {
   PHX_TELEPORTED_REF,
   PHX_TELEPORTED_SRC,
   PHX_RUNTIME_HOOK,
+  PHX_VIEW_REF,
+  PHX_PENDING_ATTRS,
+  PHX_EVENT_CLASSES,
 } from "./constants";
 
 import { detectDuplicateIds, detectInvalidStreamInserts } from "./utils";
@@ -30,6 +32,152 @@ import View from "./view";
 import LiveSocket from "./live_socket";
 
 type Stream = Set<any>;
+// A locked element keeps its content until the ack. Patches change a copy of it, the clone,
+// and the ack morphs the clone into the element. Only the outermost locked element on the
+// page has a clone.
+//
+// A clone contains copies and new elements, but never an element of the page. If the server
+// moves an element into a clone, the element is parked: a copy takes its place, and the
+// element leaves the page until the ack or until it leaves the lock again. Elements are only
+// patched while they are on the page, so hooks never see an element that is not connected.
+const clones = new WeakSet<Node>();
+// elements of the page and parked elements, by their copy, and the other way around
+const originals = new WeakMap<Element, Element>();
+const copies = new WeakMap<Element, Element>();
+// copies that a patch updated, see onBeforeElUpdated
+const patchedCopies = new WeakSet<Element>();
+// new elements that the server added to a clone
+const newInClone = new WeakSet<Element>();
+
+const inClone = (el: Node) => clones.has(el.getRootNode());
+const isCopy = (el: Element) => originals.has(el) && inClone(el);
+const isParked = (el: Element) => !el.isConnected && !inClone(el);
+
+// The element that a copy stands for, if it is the latest copy of it.
+const originalOf = (copy: Element): Element | null => {
+  const original = originals.get(copy);
+  return original && copies.get(original) === copy ? original : null;
+};
+
+// Whether the element is inside the locked element that has the clone.
+const inLockWithClone = (el: Element, clone: Node): boolean => {
+  for (
+    let lock = el.closest(`[${PHX_REF_LOCK}]`);
+    lock;
+    lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`)
+  ) {
+    if (DOM.private(lock, PHX_REF_LOCK) === clone) return true;
+  }
+  return false;
+};
+
+const parkedOriginal = (copy: Element): Element | null => {
+  const original = originalOf(copy);
+  return original && isParked(original) ? original : null;
+};
+
+// Copies the element. A locked element inside has its own clone if it was locked first; that
+// clone has its updates, so it takes the place of its copy.
+const copyTree = (el: Element): Element => {
+  const own = DOM.private(el, PHX_REF_LOCK);
+  if (own) {
+    DOM.deletePrivate(el, PHX_REF_LOCK);
+    clones.delete(own);
+    return own;
+  }
+  const copy = el.cloneNode(true) as Element;
+  const walk = (original: Element, elCopy: Element) => {
+    originals.set(elCopy, original);
+    copies.set(original, elCopy);
+    for (let i = 0; i < original.children.length; i++) {
+      walk(original.children[i], elCopy.children[i]);
+    }
+  };
+  walk(el, copy);
+  DOM.all(el, `[${PHX_REF_LOCK}]`, (inner) => {
+    const innerClone = DOM.private(inner, PHX_REF_LOCK);
+    if (!innerClone) return;
+    DOM.deletePrivate(inner, PHX_REF_LOCK);
+    clones.delete(innerClone);
+    copies.get(inner)?.replaceWith(innerClone);
+    [innerClone, ...DOM.all(innerClone, "*")].forEach((innerCopy) => {
+      const original = originals.get(innerCopy);
+      if (original) copies.set(original, innerCopy);
+    });
+  });
+  return copy;
+};
+
+const clonesIn = (root: Element): Element[] =>
+  DOM.all(root, `[${PHX_REF_LOCK}]`)
+    .map((lock) => DOM.private(lock, PHX_REF_LOCK))
+    .filter(Boolean);
+
+/** The page and the clones of the view, where components can be. */
+export const componentRoots = (view: View): Array<Document | Element> => [
+  document,
+  ...clonesIn(view.el),
+];
+
+/** The component on the page, or in a clone if it is only there. */
+export const findComponent = (view: View, cid: number): Element | null => {
+  for (const root of componentRoots(view)) {
+    const el =
+      root instanceof Element &&
+      root.getAttribute(PHX_COMPONENT) === String(cid) &&
+      root.getAttribute(PHX_VIEW_REF) === view.id
+        ? root
+        : DOM.findComponent(view.id, cid, root);
+    // a frozen component that moved into another lock is updated there
+    const copy = el && copies.get(el);
+    if (copy && inClone(copy)) return copy;
+    if (el) return el;
+  }
+  return null;
+};
+
+/**
+ * Moves the clone of a locked element whose lock ends into the clone of a locked ancestor.
+ * The ancestor shows the element unchanged until its own ack. Returns false if no ancestor is
+ * locked.
+ */
+export const deferToLockedAncestor = (
+  view: View,
+  el: Element,
+  ref: number,
+): boolean => {
+  let ancestor: Element | null = null;
+  for (
+    let lock = el.parentElement?.closest(`[${PHX_REF_LOCK}]`);
+    lock;
+    lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`)
+  ) {
+    if (view.ownsElement(lock) && !new ElementRef(lock).isLockUndoneBy(ref)) {
+      ancestor = lock;
+    }
+  }
+  if (!ancestor) return false;
+  if (!DOM.private(ancestor, PHX_REF_LOCK)) {
+    DOM.applyStickyOperations(ancestor);
+    const clone = copyTree(ancestor);
+    clones.add(clone);
+    DOM.putPrivate(ancestor, PHX_REF_LOCK, clone);
+  }
+  return true;
+};
+
+/** Parked elements whose copies are in clones of locked elements in `root`. */
+export const parkedElements = (root: Element): Element[] => {
+  const parked: Element[] = [];
+  clonesIn(root).forEach((clone) => {
+    [clone, ...DOM.all(clone, "*")].forEach((copy) => {
+      const original = parkedOriginal(copy);
+      if (original) parked.push(original);
+    });
+  });
+  return parked;
+};
+
 type BeforeUpdatedCallback = (fromEl: Element, toEl: Element) => void;
 type AfterAddedCallback = (el: Node) => void;
 type AfterUpdatedCallback = (el: Element) => void;
@@ -58,6 +206,9 @@ export default class DOMPatch {
   private afterTransitionsDiscardedCallbacks: AfterTransitionsDiscardedCallback[];
   private withChildren: boolean;
   private undoRef: number | null;
+  private copying = 0;
+  // new elements from a clone that are shown now
+  private revealing = new WeakSet<Element>();
 
   constructor(
     view: View,
@@ -80,7 +231,7 @@ export default class DOMPatch {
     this.phxRemove = this.liveSocket.binding("remove");
     // If we patch a component, we always pass a string
     this.targetContainer = targetCID
-      ? DOM.getComponent(this.view.id, targetCID)
+      ? findComponent(this.view, targetCID)!
       : container;
     this.beforeUpdatedCallbacks = [];
     this.afterAddedCallbacks = [];
@@ -139,9 +290,12 @@ export default class DOMPatch {
 
     if (this.targetCID) {
       const componentTarget = this.componentPatchTarget(targetContainer);
-      // A deferred ancestor may already have removed this component. Don't
-      // apply its diff to the visible subtree that is waiting to be removed.
-      if (!componentTarget) return;
+      // An earlier patch removed the component from the clone of a locked element,
+      // so the component on the page is only waiting for the ack to be removed.
+      if (!componentTarget) {
+        this.forgetRender(targetContainer);
+        return;
+      }
       targetContainer = componentTarget;
     }
 
@@ -196,9 +350,13 @@ export default class DOMPatch {
 
           return node.id || node.getAttribute(PHX_MAGIC_ID);
         },
+        resolveKeyedNode: (key, toEl, parent, indexed) =>
+          this.resolveKeyedNode(key, toEl, parent as Element, indexed, morph),
         // skip indexing from children when container is stream
         skipFromChildren: (from) => {
-          return from.getAttribute(phxUpdate) === PHX_STREAM;
+          return (
+            !this.isCopying() && from.getAttribute(phxUpdate) === PHX_STREAM
+          );
         },
         // tell morphdom how to add a child
         addChild: (parent: Element, child: Element) => {
@@ -258,10 +416,17 @@ export default class DOMPatch {
             return;
           }
 
+          if (inClone(el)) {
+            newInClone.add(el);
+          } else {
+            newInClone.delete(el);
+            originals.delete(el);
+          }
+
           this.maybeReOrderStream(el, true);
 
-          // phx-portal handling
-          if (DOM.isPortalTemplate(el)) {
+          // phx-portal handling; a portal in a clone is teleported at the ack
+          if (DOM.isPortalTemplate(el) && !inClone(el)) {
             portalCallbacks.push(() => this.teleport(el, morph));
           }
 
@@ -297,11 +462,23 @@ export default class DOMPatch {
           if (!(el instanceof Element)) {
             return true;
           }
+          // it moved into another lock: it is parked until that ack
+          const copy = copies.get(el);
+          if (
+            copy &&
+            inClone(copy) &&
+            !inClone(el) &&
+            !inLockWithClone(el, copy.getRootNode())
+          ) {
+            el.remove();
+            return false;
+          }
 
           if (el.getAttribute(PHX_PRUNE) !== null) {
             return true;
           }
           if (
+            !this.isCopying() &&
             el.parentElement !== null &&
             el.id &&
             DOM.isPhxUpdate(el.parentElement, phxUpdate, [
@@ -346,6 +523,39 @@ export default class DOMPatch {
           this.maybeReOrderStream(el, false);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
+          if (
+            inClone(fromEl) &&
+            !originals.has(fromEl) &&
+            !newInClone.has(fromEl)
+          ) {
+            // morphdom moved an element of the page into a clone: it is parked
+            const copy = copyTree(fromEl);
+            fromEl.replaceWith(copy);
+            fromEl = copy;
+          }
+          if (this.revealing.has(fromEl)) {
+            this.revealing.delete(fromEl);
+            this.reveal(fromEl, morphCallbacks, added);
+          }
+          if (this.isCopying()) {
+            // a copy has the refs from when it was made, the element has the current ones
+            PHX_PENDING_ATTRS.forEach(
+              (attr) => fromEl.hasAttribute(attr) || toEl.removeAttribute(attr),
+            );
+            PHX_EVENT_CLASSES.forEach(
+              (name) =>
+                fromEl.classList.contains(name) || toEl.classList.remove(name),
+            );
+          }
+          // the server didn't send the input while it was locked, so it keeps what was typed
+          if (
+            this.undoRef !== null &&
+            originals.has(toEl) &&
+            !patchedCopies.has(toEl) &&
+            DOM.isEditableInput(fromEl)
+          ) {
+            return false;
+          }
           DOM.syncPendingAttrs(fromEl, toEl);
           DOM.maintainPrivateHooks(
             fromEl,
@@ -361,11 +571,6 @@ export default class DOMPatch {
           const focusedSelectChanged =
             isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
           if (this.skipCIDSibling(toEl)) {
-            // A skipped update returns before the normal update path below, so
-            // it must still perform the lock bookkeeping that keeps private
-            // cloned trees in sync.
-            this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
-            this.copyNestedPrivateLock(fromEl, toEl);
             // if this is a live component used in a stream, we may need to reorder it
             this.maybeReOrderStream(fromEl);
             return false;
@@ -404,21 +609,9 @@ export default class DOMPatch {
           ) {
             return false;
           }
-          // Transfer nested deferred updates before checking the live lock, so
-          // a still-locked child doesn't acquire another intermediate clone.
-          if (
-            !DOM.isPhxChild(toEl) &&
-            this.copyNestedPrivateLock(fromEl, toEl)
-          ) {
-            return false;
-          }
-          // If the element has PHX_REF_SRC, it is loading or locked and awaiting an ack.
-          // If it's locked, we clone the fromEl tree and instruct morphdom to use
-          // the cloned tree as the source of the morph for this branch from here on out.
-          // We keep a reference to the cloned tree in the element's private data, and
-          // on ack (view.undoRefs), we morph the cloned tree with the true fromEl in the DOM to
-          // apply any changes that happened while the element was locked.
-          fromEl = this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
+          // a locked element is patched in its clone, see the comment on clones
+          fromEl = this.maybeCloneLockedElement(fromEl);
+          if (inClone(fromEl)) patchedCopies.add(fromEl);
 
           // nested view handling
           if (DOM.isPhxChild(toEl)) {
@@ -437,7 +630,9 @@ export default class DOMPatch {
 
           // phx-portal handling
           if (DOM.isPortalTemplate(toEl)) {
-            portalCallbacks.push(() => this.teleport(toEl, morph));
+            if (!inClone(fromEl)) {
+              portalCallbacks.push(() => this.teleport(toEl, morph));
+            }
             // for the magicId optimization we need to ensure that the template contents
             // are properly updated as they are used when restoring a cloned tree
             // Note: we can't write fromEl.innerHTML = toEl.innerHTML because in Chrome
@@ -466,7 +661,10 @@ export default class DOMPatch {
             if (focusedSelectChanged) {
               fromEl.blur();
             }
-            if (DOM.isPhxUpdate(toEl, phxUpdate, ["append", "prepend"])) {
+            if (
+              !this.isCopying() &&
+              DOM.isPhxUpdate(toEl, phxUpdate, ["append", "prepend"])
+            ) {
               appendPrependUpdates.push(
                 new DOMPostMorphRestorer(
                   fromEl,
@@ -495,12 +693,12 @@ export default class DOMPatch {
           this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
         });
         if (reset !== undefined) {
-          DOM.all(document, `[${PHX_STREAM_REF}="${ref}"]`, (child) => {
-            this.removeStreamChildElement(child);
-          });
+          this.streamItems(`[${PHX_STREAM_REF}="${CSS.escape(ref)}"]`).forEach(
+            (child) => this.removeStreamChildElement(child),
+          );
         }
         deleteIds.forEach((id) => {
-          const child = document.getElementById(id);
+          const [child] = this.streamItems(`[id="${CSS.escape(id)}"]`);
           if (child) {
             this.removeStreamChildElement(child);
           }
@@ -578,6 +776,9 @@ export default class DOMPatch {
       });
     }
 
+    // the clone is applied; its remaining copies are not copies of anything any more
+    if (this.undoRef !== null && html instanceof Node) clones.delete(html);
+
     liveSocket.silenceEvents(() =>
       DOM.restoreFocus(focused, selectionStart, selectionEnd),
     );
@@ -637,7 +838,48 @@ export default class DOMPatch {
     this.afterTransitionsDiscardedCallbacks.forEach((cb) => cb(els));
   }
 
+  // The client doesn't have the latest render of the components in the element, so the next
+  // render must not skip them, or the components around them.
+  private forgetRender(el: Element) {
+    const around: Element[] = [];
+    for (
+      let parent = el.parentElement?.closest(`[${PHX_COMPONENT}]`);
+      parent;
+      parent = parent.parentElement?.closest(`[${PHX_COMPONENT}]`)
+    ) {
+      around.push(parent);
+    }
+    [el, ...around, ...DOM.all(el, `[${PHX_COMPONENT}]`)].forEach(
+      (componentEl) => {
+        const cid = componentEl.getAttribute(PHX_COMPONENT);
+        if (cid) (this.view as any).rendered.resetRender(parseInt(cid));
+      },
+    );
+  }
+
   private onNodeDiscarded(el) {
+    // a copy with updates from the server goes, while its element stays on the page
+    if (el instanceof Element && patchedCopies.has(el)) this.forgetRender(el);
+    const parked = el instanceof Element && parkedOriginal(el);
+    if (parked) {
+      copies.delete(parked);
+      parked.remove();
+      this.onNodeDiscarded(parked);
+    }
+    // the content of its clone goes too
+    const clone = el instanceof Element && DOM.private(el, PHX_REF_LOCK);
+    if (clone && clones.has(clone)) {
+      clones.delete(clone);
+      DOM.deletePrivate(el, PHX_REF_LOCK);
+      DOM.all(clone, "*", (copy) => {
+        const original = parkedOriginal(copy);
+        if (original) {
+          copies.delete(original);
+          this.onNodeDiscarded(original);
+        }
+      });
+      this.trackAfterDiscarded(clone);
+    }
     // nested view handling
     if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
       this.liveSocket.destroyViewByEl(el);
@@ -658,7 +900,7 @@ export default class DOMPatch {
     // make sure to only remove elements owned by the current view
     // see https://github.com/phoenixframework/phoenix_live_view/issues/3047
     // and https://github.com/phoenixframework/phoenix_live_view/issues/3681
-    if (!force && !this.view.ownsElement(child)) {
+    if (!force && !inClone(child) && !this.view.ownsElement(child)) {
       return;
     }
 
@@ -674,6 +916,51 @@ export default class DOMPatch {
         this.onNodeDiscarded(child);
       }
     }
+  }
+
+  // Elements on the page, and in clones instead of the page for locked elements.
+  private streamItems(selector: string): Element[] {
+    const items = DOM.all(document, selector).filter((el) => {
+      const lock = this.outermostLock(el);
+      if (lock) this.maybeCloneLockedElement(lock);
+      return !lock;
+    });
+    DOM.all(this.container, `[${PHX_REF_LOCK}]`).forEach((lock) => {
+      const clone = DOM.private(lock, PHX_REF_LOCK);
+      if (!clone) return;
+      if (clone.matches(selector)) items.push(clone);
+      items.push(...DOM.all(clone, selector));
+    });
+    return items;
+  }
+
+  // A copy or new element with the ID in a clone, other than `except`.
+  private findInClones(id: string, except: Node): Element | null {
+    for (const clone of clonesIn(this.container)) {
+      const found = [clone, ...DOM.all(clone, `[id="${CSS.escape(id)}"]`)].find(
+        (el) => el.id === id && el !== except,
+      );
+      if (found) return found;
+    }
+    return null;
+  }
+
+  // Locks that this patch releases don't count.
+  private outermostLock(el: Element): Element | null {
+    let outermost: Element | null = null;
+    for (
+      let lock: Element | null = el.closest(`[${PHX_REF_LOCK}]`);
+      lock && this.view.ownsElement(lock);
+      lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`) ?? null
+    ) {
+      if (
+        this.undoRef === null ||
+        !new ElementRef(lock).isLockUndoneBy(this.undoRef)
+      ) {
+        outermost = lock;
+      }
+    }
+    return outermost;
   }
 
   private getStreamInsert(el) {
@@ -808,73 +1095,162 @@ export default class DOMPatch {
     return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
   }
 
-  private componentPatchTarget(
-    target: Element,
-    boundary: Element | null = null,
-  ): Element | null {
-    let outermostLock: Element | null = null;
-    for (
-      let lock = target.parentElement?.closest(`[${PHX_REF_LOCK}]`);
-      lock && lock !== boundary;
-      lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`)
-    ) {
-      // Locks owned by a parent LiveView must not capture this view's patches:
-      // ancestor unlocks don't morph nested LiveViews (#4444).
-      if (boundary === null && !this.view.ownsElement(lock)) break;
-      outermostLock = lock;
+  // The element leaves a lock. With `sync`, it gets the updates of its copy first. Its
+  // children that stay in the clone are parked.
+  private leaveLock(original: Element, copy: Element, morph, sync: boolean) {
+    DOM.all(original, "*", (child) => {
+      const childCopy = copies.get(child);
+      // a child of a parked element stays in it
+      if (
+        childCopy &&
+        inClone(childCopy) &&
+        !copy.contains(childCopy) &&
+        original.contains(child)
+      ) {
+        child.remove();
+      }
+    });
+    copies.delete(original);
+    // without sync, morphdom morphs the element from the copy
+    if (!sync) return;
+    copy.remove();
+    this.copying++;
+    try {
+      morph(original, copy, true);
+    } finally {
+      this.copying--;
     }
-    if (!outermostLock) return target;
-
-    // Start at the outermost lock, then descend through the corresponding
-    // clones. The nearest live lock may have no clone because its deferred
-    // updates live inside an ancestor's clone instead. Create missing clones
-    // too, so component-only diffs can't bypass a lock before a full patch.
-    const clone = this.maybeCloneLockedElement(outermostLock, false);
-    const component = DOM.findComponent(this.view.id, this.targetCID!, clone);
-    return component ? this.componentPatchTarget(component, clone) : null;
   }
 
-  private maybeCloneLockedElement(fromEl, isFocusedFormEl) {
-    if (!fromEl.hasAttribute(PHX_REF_SRC)) return fromEl;
+  // The existing element that morphdom moves to the place of `toEl` in `parent`, see the
+  // comment on clones. Returns null for a new element.
+  private resolveKeyedNode(
+    key: string,
+    toEl: Node,
+    parent: Element,
+    indexed: Node | undefined,
+    morph,
+  ): Node | null {
+    // The lookup of morphdom has the elements of the page, also outside of the view, such as
+    // in portals, and elements that morphdom took out of the page in this patch. It can also
+    // have a copy or new element that this patch took out of a clone.
+    const isPageNode = (el: Node | undefined): el is Element =>
+      el instanceof Element &&
+      !inClone(el) &&
+      !originals.has(el) &&
+      !newInClone.has(el);
+    // keys that are not IDs, such as magic IDs, don't cross the border of a lock
+    if (!(toEl instanceof Element) || toEl.id !== key) {
+      if (!(indexed instanceof Element)) return null;
+      if (inClone(parent)) return isPageNode(indexed) ? null : indexed;
+      const frozen = indexed.parentElement
+        ? this.outermostLock(indexed.parentElement)
+        : null;
+      return isPageNode(indexed) && !frozen ? indexed : null;
+    }
+    const found = isPageNode(indexed)
+      ? indexed
+      : this.container.querySelector(`[id="${CSS.escape(key)}"]`);
+    // morphdom looks up the children of a new element after adding it
+    const pageEl = found === toEl ? null : found;
+    // a lock around the element freezes its place, its own lock only its content
+    const frozenBy = pageEl?.parentElement
+      ? this.outermostLock(pageEl.parentElement)
+      : null;
+    const isShown = pageEl && !frozenBy;
+    // the copy or new element in a lock
+    const inLock =
+      this.findInClones(key, toEl) ??
+      (indexed instanceof Element && indexed !== toEl && !isPageNode(indexed)
+        ? indexed
+        : null);
 
-    const ref = new ElementRef(fromEl);
-    // Only perform the clone step while the element remains locked. lockRef and
-    // undoRef can be 0 for the first event, so compare against null explicitly.
+    if (inClone(parent)) {
+      const clone = parent.getRootNode() as Element;
+      if (inLock && inLock.getRootNode() === clone) return inLock;
+      // a shown element is parked when it arrives in the clone, see onBeforeElUpdated
+      if (isShown) return pageEl;
+      // a frozen or parked element stays where it is
+      if (inLock) return inLock;
+      if (!pageEl) return null;
+      // a frozen element without a copy: its lock gets a clone, or a new copy
+      this.maybeCloneLockedElement(frozenBy!);
+      const copy = copies.get(pageEl);
+      return copy && inClone(copy) ? copy : copyTree(pageEl);
+    }
+
+    // a copy that is shown, such as at the ack, is shown as its element
+    const original = this.isCopying() && originalOf(toEl as Element);
+    if (original) {
+      this.leaveLock(original, toEl as Element, morph, false);
+      return original;
+    }
+    if (isShown) return pageEl;
+    // the server moves the element out of a lock
+    const lockedEl = inLock && originalOf(inLock);
+    if (inLock && lockedEl) {
+      this.leaveLock(lockedEl, inLock, morph, true);
+      return lockedEl;
+    }
+    if (inLock && newInClone.has(inLock)) {
+      inLock.remove();
+      this.revealing.add(inLock);
+      return inLock;
+    }
+    // frozen without a copy, as the server removed it from the lock earlier
+    return pageEl;
+  }
+
+  // Calls onNodeAdded for a new element from a clone and its new children.
+  private reveal(el: Element, morphCallbacks: MorphOptions, added: Node[]) {
+    DOM.all(el, "*")
+      .filter((child) => newInClone.has(child))
+      .forEach((child) => {
+        newInClone.delete(child);
+        added.push(child);
+      });
+    newInClone.delete(el);
+    morphCallbacks.onNodeAdded!(el);
+  }
+
+  // Whether a morph makes the element an exact copy of the source, also with the children
+  // of streams. This is the case for the ack, see the comment on clones.
+  private isCopying(): boolean {
+    return this.undoRef !== null || this.copying > 0;
+  }
+
+  // A component in a locked element is patched in the clone. Returns null if an earlier
+  // patch removed it from there.
+  private componentPatchTarget(target: Element): Element | null {
+    if (inClone(target)) return target;
+    // Locks owned by a parent LiveView must not capture this view's patches:
+    // ancestor unlocks don't morph nested LiveViews (#4444).
+    const outermostLock =
+      target.parentElement && this.outermostLock(target.parentElement);
+    if (!outermostLock) return target;
+    const clone = this.maybeCloneLockedElement(outermostLock);
+    return DOM.findComponent(this.view.id, this.targetCID!, clone) ?? null;
+  }
+
+  private maybeCloneLockedElement(fromEl: Element): Element {
+    if (isCopy(fromEl) || !fromEl.hasAttribute(PHX_REF_LOCK)) {
+      return fromEl;
+    }
+    // lockRef and undoRef can be 0 for the first event, so compare against null explicitly
     if (
-      !fromEl.hasAttribute(PHX_REF_LOCK) ||
-      (this.undoRef !== null && ref.isLockUndoneBy(this.undoRef))
+      this.undoRef !== null &&
+      new ElementRef(fromEl).isLockUndoneBy(this.undoRef)
     ) {
       return fromEl;
     }
-
     DOM.applyStickyOperations(fromEl);
-    const clone = fromEl.hasAttribute(PHX_REF_LOCK)
-      ? DOM.private(fromEl, PHX_REF_LOCK) || fromEl.cloneNode(true)
-      : null;
-    if (!clone) return fromEl;
-
-    DOM.putPrivate(fromEl, PHX_REF_LOCK, clone);
-    return isFocusedFormEl ? fromEl : clone;
-  }
-
-  private copyNestedPrivateLock(fromEl, toEl) {
-    // During unlock morphs, toEl may contain a nested element with its own
-    // private clone. Transfer it, but don't morph the intermediate snapshot:
-    // stale attributes (such as phx-patch-focused) could overwrite client state
-    // before undoElRef applies the nested clone. If its lock is still pending,
-    // the live subtree must remain unchanged until its own ack instead.
-    // undoRef can be 0, so presence is checked against null.
-    if (this.undoRef === null || !DOM.private(toEl, PHX_REF_LOCK)) return false;
-
-    DOM.putPrivate(fromEl, PHX_REF_LOCK, DOM.private(toEl, PHX_REF_LOCK));
-    // The child may already have been unlocked in the live DOM while its
-    // ancestor remained locked. Restore only the clone's lock bookkeeping so
-    // undoElRef still visits it and reconciles its deferred subtree.
-    if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
-      fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
-      fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
+    let clone = DOM.private(fromEl, PHX_REF_LOCK);
+    if (!clone) {
+      clone = copyTree(fromEl);
+      clones.add(clone);
+      DOM.putPrivate(fromEl, PHX_REF_LOCK, clone);
     }
-    return true;
+    return clone;
   }
 
   private teleport(el, morph) {
