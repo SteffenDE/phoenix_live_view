@@ -157,7 +157,7 @@ export default class DOMPatch {
     const phxViewportBottom = liveSocket.binding(PHX_VIEWPORT_BOTTOM);
     const phxTriggerExternal = liveSocket.binding(PHX_TRIGGER_ACTION);
     const phxPatchFocused = liveSocket.binding(PHX_PATCH_FOCUSED);
-    const added: Array<Node> = [];
+    const added = new Set<Node>();
     const updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
 
@@ -257,8 +257,13 @@ export default class DOMPatch {
           return morphedEl;
         },
         onNodeAdded: (el) => {
+          // When morphdom adds a new stream container, it visits one child after
+          // the other. Below, we may move a child behind the next one, so morphdom
+          // visits it again. Moving it again would lead to an endless loop.
+          if (added.has(el)) return;
+
           if (!(el instanceof Element)) {
-            added.push(el);
+            added.add(el);
             return;
           }
 
@@ -293,7 +298,7 @@ export default class DOMPatch {
             el = this.handleRuntimeHook(el as HTMLScriptElement, source);
           }
 
-          added.push(el);
+          added.add(el);
         },
         onNodeDiscarded: (el) => this.onNodeDiscarded(el),
         onBeforeNodeDiscarded: (el) => {
