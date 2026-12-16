@@ -108,8 +108,8 @@ describe("applied roots", () => {
     expect(root.querySelector("#inside")?.textContent).toBe("hello");
   });
 
-  // The server omits an unchanged component from the diff. The patch of the new
-  // parent can't find its element, as it is still inside of the old parent.
+  // The server can omit an unchanged component from the diff while its
+  // element is still inside the old parent.
   describe.each([
     ["first", "a", "b"],
     ["last", "b", "a"],
@@ -130,7 +130,7 @@ describe("applied roots", () => {
         {
           0: 1,
           1: 2,
-          s: ["<main>", "", "</main>"],
+          s: ['<main><input id="draft" value="">', "", "</main>"],
           c: {
             1: parent("a"),
             2: parent("b"),
@@ -209,6 +209,56 @@ describe("applied roots", () => {
       expect(text(to)).toBe("new function nested");
     });
 
+    test.each([false, true])(
+      "the old parent rerenders before removing the card (card locked=%s)",
+      (locked) => {
+        const push = jest.spyOn(view, "pushWithReply");
+        const original = root.querySelector("#card")!;
+        const ref = view.ref;
+        if (locked) {
+          view.putRef(
+            [{ el: original, lock: true, loading: true }],
+            "event",
+            "click",
+          );
+        }
+        add();
+        // Both parents still render the card. The old parent must not take
+        // the new parent's copy when it renders again.
+        expect(root.querySelector(`#${from} #card`)).toBe(original);
+        const destination = root.querySelector(`#${to} #card`);
+        expect(destination).not.toBeNull();
+        view.update({ c: { [cids[from]]: { 0: card() } } }, []);
+        remove();
+        if (locked) view.undoRefs(ref, "event");
+        expect(push).not.toHaveBeenCalledWith(
+          null,
+          "cids_will_destroy",
+          expect.anything(),
+        );
+        expect(text(from)).toBe("");
+        expect(root.querySelector(`#${to} #card`)).toBe(destination);
+        view.update({ c: { 3: { 0: "new" } } }, []);
+        expect(text(to)).toBe("new function nested");
+      },
+    );
+
+    test("keep edits when the card moves out of a locked parent", () => {
+      const ref = view.ref;
+      const el = root.querySelector(`#${from}`)!;
+      view.putRef([{ el, lock: true, loading: true }], "event", "click");
+      add();
+      const draft = root.querySelector<HTMLInputElement>("#draft")!;
+      draft.value = "unsent";
+      view.update({ c: { 3: { 0: "edited" }, 4: { 0: " child" } } }, []);
+      remove();
+      view.undoRefs(ref, "event");
+      expect(root.querySelectorAll("#card")).toHaveLength(1);
+      expect(text(from)).toBe("");
+      expect(text(to)).toBe("edited function child");
+      expect(draft.value).toBe("unsent");
+    });
+
     test("if the old parent updates first", () => {
       remove();
       add();
@@ -230,7 +280,7 @@ describe("applied roots", () => {
     });
   });
 
-  test("run callbacks of a moved component once its content is there", () => {
+  test("mount the new copy's hook before destroying the old copy's hook", () => {
     const calls: string[] = [];
     const log = (event: string) =>
       function (this: any) {
@@ -267,5 +317,10 @@ describe("applied roots", () => {
     expect(calls).toEqual(["mounted text", "mounted text"]);
     view.update({ c: { 2: { 0: "" } } }, []);
     expect(calls).toEqual(["mounted text", "mounted text", "destroyed text"]);
+    calls.length = 0;
+    view.update({ c: { 3: { 0: "new" } } }, []);
+    expect(calls).toEqual(["updated new"]);
+    view.update({ c: { 1: { 0: "" } } }, []);
+    expect(calls).toEqual(["updated new", "destroyed new"]);
   });
 });

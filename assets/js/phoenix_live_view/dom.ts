@@ -242,30 +242,28 @@ const DOM = {
     return this.all(el, `${PHX_VIEW_SELECTOR}[${PHX_PARENT_ID}="${parentId}"]`);
   },
 
-  findExistingParentCIDs(viewId, cids) {
-    // we only want to find parents that exist on the page
-    // if a cid is not on the page, the only way it can be added back to the page
-    // is if a parent adds it back, therefore if a cid does not exist on the page,
-    // we should not try to render it by itself (because it would be rendered twice,
-    // one by the parent, and a second time by itself)
-    const parentCids = new Set();
-    const childrenCids = new Set();
-
-    cids.forEach((cid) => {
-      this.all(
+  // Patch the outermost components in a diff. Keep their elements so the
+  // patch can check for locks and morph them without looking them up again.
+  findParentComponents(viewId: string, cids: number[]) {
+    const parents = new Map<number, Element | null>();
+    const children = new Set<number>();
+    for (const cid of cids) {
+      const roots = this.all(
         document,
         `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`,
-      ).forEach((parent) => {
-        parentCids.add(cid);
-        this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`)
-          .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!))
-          .forEach((childCID) => childrenCids.add(childCID));
-      });
-    });
-
-    childrenCids.forEach((childCid) => parentCids.delete(childCid));
-
-    return parentCids;
+      );
+      // A missing component may still need to record deferred stream changes.
+      parents.set(cid, roots[0] ?? null);
+      for (const root of roots) {
+        this.all(
+          root,
+          `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`,
+          (el) => children.add(parseInt(el.getAttribute(PHX_COMPONENT)!)),
+        );
+      }
+    }
+    children.forEach((cid) => parents.delete(cid));
+    return parents;
   },
 
   private(el, key) {

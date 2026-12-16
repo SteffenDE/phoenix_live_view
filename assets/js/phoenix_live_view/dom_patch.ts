@@ -76,7 +76,7 @@ export default class DOMPatch {
 
   constructor(
     view: View,
-    container: Element,
+    targetContainer: Element,
     html: string | Node,
     streams: Set<Stream>,
     targetCID: number | null,
@@ -84,17 +84,14 @@ export default class DOMPatch {
   ) {
     this.view = view;
     this.liveSocket = view.liveSocket;
-    this.container = container;
+    this.container = targetCID === null ? targetContainer : view.el;
     this.rootID = view.root.id;
     this.html = html;
     this.targetCID = targetCID;
     this.retry = retry;
     this.pendingRemoves = [];
     this.phxRemove = this.liveSocket.binding("remove");
-    // If we patch a component, we always pass a string
-    this.targetContainer = targetCID
-      ? DOM.getComponent(this.view.id, targetCID)
-      : container;
+    this.targetContainer = targetContainer;
     this.beforeUpdatedCallbacks = [];
     this.afterAddedCallbacks = [];
     this.afterUpdatedCallbacks = [];
@@ -244,13 +241,13 @@ export default class DOMPatch {
             return;
           }
 
-          // A component patch only indexes its own subtree. Reuse a component
-          // moving from behind a lock, as a full patch would. Two nodes with
-          // the same key would confuse the next full patch.
-          const firstMount = view.componentMounted(el);
+          // A component patch only indexes its own subtree. Reuse an element
+          // from a frozen parent. An unlocked parent can still render the
+          // component again before removing it, so it needs its own copy.
+          const mounted = view.componentMounted(el);
           if (
             this.targetCID !== null &&
-            !firstMount &&
+            !mounted &&
             el.hasAttribute(PHX_COMPONENT)
           ) {
             const existing = this.findInLocks(el);
@@ -280,10 +277,8 @@ export default class DOMPatch {
               return;
             }
             // The page shows this root, but not where this patch can find it.
-            // For example, a component moves to another parent component, and
-            // the new parent updates first. The old parent may still render
-            // the root, so we can't move it. Keep the empty element as a
-            // placeholder, and let the view render the root in full.
+            // Keep the empty element as a placeholder and let the view
+            // render the root in full.
             this.missingRoots.add(el.getAttribute(PHX_MAGIC_ID)!);
             if (el.hasAttribute(PHX_STREAM_REF)) this.streamPatch.deferItem(el);
             this.deferAncestors(el.parentElement!);
@@ -895,9 +890,11 @@ export default class DOMPatch {
       const roots = (this.lockedComponents = new Map<string, Element>());
       const selector = `[${PHX_REF_LOCK}] [${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
       DOM.all(document, selector, (root) => {
+        const lock = root.parentElement!.closest(`[${PHX_REF_LOCK}]`)!;
         if (
           !this.targetContainer.contains(root) &&
-          this.view.ownsElement(root.closest(`[${PHX_REF_LOCK}]`)!)
+          !DOM.isPhxDestroyed(root) &&
+          this.view.ownsElement(lock)
         ) {
           roots.set(root.getAttribute(PHX_MAGIC_ID)!, root);
         }

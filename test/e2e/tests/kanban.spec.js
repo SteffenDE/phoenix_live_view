@@ -1,5 +1,46 @@
 import { test, expect } from "../test-fixtures";
-import { syncLV } from "../utils";
+import { evalLV, syncLV } from "../utils";
+
+test("the old column can rerender before it removes the card", async ({
+  page,
+}) => {
+  await page.goto("/kanban");
+  await syncLV(page);
+  const cid = await page.locator("#card-1").getAttribute("data-phx-component");
+
+  // Both columns still render the card when another card arrives on the left.
+  await evalLV(
+    page,
+    `
+      alias Phoenix.LiveViewTest.E2E.KanbanLive.Column
+      card = socket.assigns.card
+      other = %{id: 2, title: "Other"}
+      Phoenix.LiveView.send_update(Column, id: "right", move: {:insert, card})
+      Phoenix.LiveView.send_update(Column, id: "left", move: {:insert, other})
+      Phoenix.LiveView.send_update(Column, id: "left", move: {:delete, card})
+      nil
+    `,
+  );
+  await expect(page.locator("#left-cards")).toHaveText("Other badge");
+  await expect(page.locator("#right-cards #card-1")).toHaveAttribute(
+    "data-phx-component",
+    cid,
+  );
+
+  // A subsequent render references the same CID and fails if it was pruned.
+  await evalLV(
+    page,
+    `
+      Phoenix.LiveView.send_update(Phoenix.LiveViewTest.E2E.KanbanLive.Column,
+        id: "right", move: {:insert, %{id: 3, title: "Next"}})
+      nil
+    `,
+  );
+  await expect(page.locator("#right-cards article")).toHaveText([
+    "Card badge",
+    "Next badge",
+  ]);
+});
 
 for (const first of ["new", "old"]) {
   test(`moves a card between components if the ${first} column updates first`, async ({

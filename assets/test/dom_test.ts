@@ -202,8 +202,8 @@ describe("DOM", () => {
     });
   });
 
-  describe("findExistingParentCIDs", () => {
-    test("returns only parent cids", () => {
+  describe("findParentComponents", () => {
+    test("returns the outermost components and marks missing ones", () => {
       const view = tag(
         "div",
         {},
@@ -227,7 +227,7 @@ describe("DOM", () => {
       `,
         ),
       );
-      expect(DOM.findExistingParentCIDs("foo", [1, 2])).toEqual(new Set([1]));
+      expect([...DOM.findParentComponents("foo", [1, 2]).keys()]).toEqual([1]);
 
       view.appendChild(
         tag(
@@ -240,9 +240,12 @@ describe("DOM", () => {
       `,
         ),
       );
-      expect(DOM.findExistingParentCIDs("foo", [1, 2, 3])).toEqual(
-        new Set([1]),
+      const parents = DOM.findParentComponents("foo", [1, 2, 3, 4]);
+      expect([...parents.keys()]).toEqual([1, 4]);
+      expect(parents.get(1)).toBe(
+        view.querySelector('[data-phx-component="1"]'),
       );
+      expect(parents.get(4)).toBeNull();
     });
 
     test("ignores elements in child LiveViews #3626", () => {
@@ -272,7 +275,7 @@ describe("DOM", () => {
       `,
         ),
       );
-      expect(DOM.findExistingParentCIDs("phx-123", [1])).toEqual(new Set([1]));
+      expect([...DOM.findParentComponents("phx-123", [1]).keys()]).toEqual([1]);
     });
   });
 

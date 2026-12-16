@@ -157,11 +157,8 @@ import { logError } from "./diagnostics";
 // When a component leaves the DOM, resetRender() clears its flags in case
 // the server reuses the component before it is pruned.
 //
-// A patch may not find the element of a skipped root. For example, a component
-// moves to another parent component, and the new parent updates first. The patch
-// of the new parent only looks for the element inside of the new parent. DOMPatch
-// reports these roots, resetMissing() clears their flags, and the view patches
-// again.
+// A patch may not find the element of a skipped root. DOMPatch reports these
+// roots, resetMissing() clears their flags, and the view patches again.
 //
 // A full render does not reach a component inside a stream item that is already
 // on the page, because the tree no longer contains the item. After a lock clears,

@@ -1013,7 +1013,7 @@ export default class View {
     let phxChildrenAdded = false;
     const patchAll = (retry?: Set<Element>) => {
       this.liveSocket.time("full patch complete", () => {
-        if (this.renderAndPatch(null, retry)) phxChildrenAdded = true;
+        if (this.renderAndPatch(null, this.el, retry)) phxChildrenAdded = true;
       });
     };
 
@@ -1043,7 +1043,7 @@ export default class View {
           : undefined;
       this.deferred.clear();
       if (retryComponent) {
-        phxChildrenAdded = this.patchComponent(cid, retry);
+        phxChildrenAdded = this.patchComponent(cid, retryComponent, retry);
       } else {
         patchAll(retry);
         if (this.patchUnappliedComponents(retry)) phxChildrenAdded = true;
@@ -1054,22 +1054,17 @@ export default class View {
       // Otherwise, patch entire LV container.
       this.liveSocket.time("component patch complete", () => {
         const cids = this.rendered!.componentCIDs(diff);
-        // Deferred components may have no DOM element to patch yet. Render them
-        // now to store their stream changes.
+        const parents = DOM.findParentComponents(this.id, cids);
+        // Render missing components to store their deferred stream changes.
         if (this.hasDeferred) {
-          cids
-            .filter((cid) => !DOM.findComponent(this.id, cid))
-            .forEach((cid) => this.deferComponent(cid));
+          parents.forEach((target, cid) => {
+            if (!target) this.deferComponent(cid);
+          });
         }
-        DOM.findExistingParentCIDs(this.id, cids).forEach((parentCID) => {
-          if (
-            this.componentPatch(
-              this.rendered!.getComponent(diff, parentCID),
-              parentCID,
-            )
-          ) {
-            phxChildrenAdded = true;
-          }
+        parents.forEach((target, cid) => {
+          if (!target || isEmpty(this.rendered!.getComponent(diff, cid)))
+            return;
+          if (this.patchComponent(cid, target)) phxChildrenAdded = true;
         });
       });
       // A component patch can bring back the target of a portal whose source is
@@ -1120,11 +1115,6 @@ export default class View {
     });
   }
 
-  componentPatch(diff, cid) {
-    if (isEmpty(diff)) return false;
-    return this.patchComponent(cid);
-  }
-
   /**
    * Patch the components on the page that a full render did not bring up to
    * date. The rendered tree drops stream items once they are on the page, so a
@@ -1141,40 +1131,46 @@ export default class View {
       const cid = this.componentID(el);
       if (!el.isConnected || cid === null || this.rendered!.isApplied(cid))
         return;
-      if (this.patchComponent(cid, retry)) childrenAdded = true;
+      if (this.patchComponent(cid, el, retry)) childrenAdded = true;
     });
     return childrenAdded;
   }
 
-  private patchComponent(cid, retry?: Set<Element>) {
-    const lock = this.closestLock(DOM.getComponent(this.id, cid).parentElement);
+  private patchComponent(cid: number, target: Element, retry?: Set<Element>) {
+    if (!target.isConnected) target = DOM.getComponent(this.id, cid);
+    const lock = this.closestLock(target.parentElement);
     if (lock) {
       this.markDeferred(lock, cid);
       this.deferComponent(cid);
       return false;
     }
-    return this.renderAndPatch(cid, retry);
+    return this.renderAndPatch(cid, target, retry);
   }
 
   /** Render and patch one component, or the whole view if `cid` is null. */
-  private renderAndPatch(cid: number | null, retry?: Set<Element>): boolean {
-    const perform = () => {
+  private renderAndPatch(
+    cid: number | null,
+    target: Element,
+    retry?: Set<Element>,
+  ): boolean {
+    const perform = (el: Element) => {
       let html, streams;
       if (cid === null) {
         [html, streams] = this.renderContainer("update");
       } else {
         ({ buffer: html, streams } = this.rendered!.componentToString(cid));
       }
-      const patch = new DOMPatch(this, this.el, html, streams, cid, retry);
+      const patch = new DOMPatch(this, el, html, streams, cid, retry);
       return { patch, childrenAdded: this.performPatch(patch, true) };
     };
-    const { patch, childrenAdded } = perform();
+    const { patch, childrenAdded } = perform(target);
     if (patch.missingRoots.size === 0) return childrenAdded;
     // The patch skipped roots that it could not find. Render them in full. They
     // can be inside of a component that this render does not reach.
     this.rendered!.resetMissing(patch.missingRoots);
     const results = [
-      perform().childrenAdded,
+      perform(cid === null ? this.el : DOM.getComponent(this.id, cid))
+        .childrenAdded,
       this.patchUnappliedComponents(retry),
     ];
     return childrenAdded || results.includes(true);
