@@ -65,7 +65,10 @@ defmodule Phoenix.LiveViewTest.E2E.KanbanLive do
   @card %{id: 1, title: "Card"}
 
   def mount(_params, _session, socket) do
-    {:ok, assign(socket, card: @card, backlog: [], revision: 0)}
+    {:ok,
+     socket
+     |> assign(card: @card, backlog: [], revision: 0)
+     |> stream(:lanes, [%{id: 1}])}
   end
 
   def render(assigns) do
@@ -85,6 +88,11 @@ defmodule Phoenix.LiveViewTest.E2E.KanbanLive do
     </div>
     <.live_component module={Column} id="left" cards={[@card]} />
     <.live_component module={Column} id="right" cards={[]} />
+    <ul id="lanes" phx-update="stream">
+      <li :for={{id, _lane} <- @streams.lanes} id={id}>
+        <.live_component module={Column} id="lane" cards={[]} />
+      </li>
+    </ul>
     """
   end
 

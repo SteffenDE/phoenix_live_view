@@ -435,35 +435,21 @@ export default class Rendered {
     /** @type {Set<number>} */
     const destinations = new Set();
     let restoreView = false;
-    if (this.moves.size) {
-      // A view patch can remove a whole parent without changing its template.
-      let live;
-      if (!this.isComponentOnlyDiff(diff)) {
-        live = new Set([null]);
-        this.collectCIDs(this.rendered, live);
-      }
-      this.moves.forEach((previous, cid) => {
-        if (!live && !previous.some((parent) => changed[parent])) return;
-        const current = previous.filter(
-          (parent) =>
-            (!live || live.has(parent)) && childrenOf(parent).has(cid),
-        );
-        if (current.length < 2) this.moves.delete(cid);
-        else this.moves.set(cid, current);
-        // The destination withdrew first. Restore the last remaining parent.
-        const owner = current[current.length - 1];
-        if (owner !== undefined && owner !== this.parentByCID.get(cid)) {
-          this.parentByCID.set(cid, owner);
-          this.resetRender(cid);
-          if (owner === null) {
-            restoreView = true;
-          } else {
-            this.resetRender(owner);
-            destinations.add(owner);
-          }
-        }
-      });
-    }
+    const viewChanged = !this.isComponentOnlyDiff(diff);
+    this.moves.forEach((previous, cid) => {
+      if (
+        !previous.some((parent) =>
+          parent === null ? viewChanged : changed?.[parent],
+        )
+      )
+        return;
+      // The destination withdrew first. Restore the last remaining parent.
+      const owner = this.keepParents(cid, (parent) =>
+        childrenOf(parent).has(cid),
+      );
+      if (owner === null) restoreView = true;
+      else if (owner !== undefined) destinations.add(owner);
+    });
     // Only a new reference can take ownership from the current parent.
     for (const parent of candidates) {
       for (const cid of childrenOf(parent)) {
@@ -481,6 +467,36 @@ export default class Rendered {
       }
     }
     return restoreView ? null : destinations;
+  }
+
+  // Drop the parents that no longer render a moving child. Return the parent
+  // that gets the child back, or undefined if the owner stays the same.
+  keepParents(cid, keep) {
+    const current = this.moves.get(cid).filter(keep);
+    if (current.length < 2) this.moves.delete(cid);
+    else this.moves.set(cid, current);
+    const owner = current[current.length - 1];
+    if (owner === undefined || owner === this.parentByCID.get(cid)) return;
+    this.parentByCID.set(cid, owner);
+    this.resetRender(cid);
+    this.resetRender(owner);
+    return owner;
+  }
+
+  // Components left the page, for example with their stream item. The tree
+  // can't tell, as it does not contain stream items. Return the children that
+  // another parent still renders.
+  releaseChildren(removed) {
+    const restored = new Set();
+    this.moves.forEach((parents, cid) => {
+      if (!parents.some((parent) => removed.includes(parent))) return;
+      const owner = this.keepParents(
+        cid,
+        (parent) => !removed.includes(parent),
+      );
+      if (owner !== undefined) restored.add(cid);
+    });
+    return restored;
   }
 
   mergeDiff(diff) {

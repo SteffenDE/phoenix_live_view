@@ -31,6 +31,46 @@ test("the LiveView can rerender while a column takes a backlog card", async ({
   ).toBe(true);
 });
 
+test("a column in a stream item keeps a card when the LiveView rerenders", async ({
+  page,
+}) => {
+  const messages = [];
+  page.on("websocket", (ws) =>
+    ws.on("framesent", ({ payload }) => messages.push(String(payload))),
+  );
+  await page.goto("/kanban");
+  await syncLV(page);
+  await evalLV(
+    page,
+    'Phoenix.Component.assign(socket, :backlog, [%{id: 2, title: "Backlog"}])',
+  );
+  const move = (card) =>
+    evalLV(
+      page,
+      `
+        Phoenix.LiveView.send_update(Phoenix.LiveViewTest.E2E.KanbanLive.Column,
+          id: "lane", move: {:insert, ${card}})
+        nil
+      `,
+    );
+  await move("hd(socket.assigns.backlog)");
+  await expect(page.locator("#lane-cards")).toHaveText("Backlog badge");
+  await evalLV(page, "Phoenix.Component.assign(socket, :revision, 1)");
+  await expect(page.locator("#backlog")).toHaveAttribute("data-revision", "1");
+  await evalLV(page, "Phoenix.Component.assign(socket, :backlog, [])");
+  await evalLV(page, "Phoenix.Component.assign(socket, :revision, 2)");
+  await expect(page.locator("#backlog")).toHaveAttribute("data-revision", "2");
+  await expect(page.locator("#lane-cards")).toHaveText("Backlog badge");
+
+  // A subsequent render references the same CID and fails if it was pruned.
+  await move('%{id: 3, title: "Next"}');
+  await expect(page.locator("#lane-cards article")).toHaveText([
+    "Backlog badge",
+    "Next badge",
+  ]);
+  expect(messages.filter((message) => message.includes("cids_"))).toEqual([]);
+});
+
 test("the old column can rerender before it removes the card", async ({
   page,
 }) => {

@@ -168,6 +168,126 @@ describe("applied roots", () => {
     });
   });
 
+  // The rendered tree doesn't contain stream items that are on the page, so it
+  // can't tell if a column in one of them still exists.
+  describe("a card moves and a column is in a stream item", () => {
+    const toRow = { c: { 1: { 0: 9 } } };
+    const toColumn = { c: { 2: { 0: 9 } } };
+    const toNested = { c: { 3: { 0: 9 } } };
+    const toList = { 0: 9 };
+    const tick = { 1: "1" };
+    const rows = (deletes: string[], ...rest: boolean[]) => ({
+      2: { k: { kc: 0 }, stream: ["rows", [], deletes, ...rest] },
+    });
+    const limit = {
+      2: {
+        k: { 0: { 0: "other", 1: "" }, kc: 1 },
+        stream: ["rows", [["other", -1, -1, false]], []],
+      },
+    };
+
+    test.each<[string, string, object[], string]>([
+      ["the view updates", "list", [toRow, tick, { 0: "" }], "row"],
+      ["the view cancels", "row", [toList, tick, { 0: "" }], "row"],
+      [
+        "another column removes the card",
+        "column",
+        [toRow, tick, { c: { 2: { 0: "" } } }],
+        "row",
+      ],
+      [
+        "the item cancels",
+        "list",
+        [toRow, tick, { c: { 1: { 0: "" } } }],
+        "list",
+      ],
+      [
+        "the item is deleted",
+        "list",
+        [toRow, tick, rows(["row-item"])],
+        "list",
+      ],
+      ["the items are reset", "list", [toRow, tick, rows([], true)], "list"],
+      ["a limit removes the item", "list", [toRow, limit], "list"],
+      [
+        "the item is deleted, from another column",
+        "column",
+        [toRow, rows(["row-item"])],
+        "column",
+      ],
+      // the same, without a stream
+      [
+        "a component removes the nested column",
+        "list",
+        [toNested, { c: { 4: { 0: "" } } }],
+        "list",
+      ],
+      [
+        "a component removes the nested column, from another column",
+        "column",
+        [toNested, tick, { c: { 4: { 0: "" } } }],
+        "column",
+      ],
+      [
+        "the view removes the new column",
+        "row",
+        [toColumn, tick, { 3: "" }],
+        "row",
+      ],
+    ])("%s", (_name, from, diffs, to) => {
+      const column = (id: string) => ({
+        0: from === id ? 9 : "",
+        s: [`<div id="${id}">`, "</div>"],
+        r: 1,
+      });
+      view.update(
+        {
+          0: from === "list" ? 9 : "",
+          1: "0",
+          2: {
+            k: { 0: { 0: "row-item", 1: 1 }, kc: 1 },
+            s: ['<li id="', '">', "</li>"],
+            stream: ["rows", [["row-item", -1, null, false]], []],
+          },
+          3: 2,
+          4: 4,
+          s: [
+            '<div id="list">',
+            "</div><p>",
+            '</p><ul id="rows" phx-update="stream">',
+            "</ul>",
+            "",
+            "",
+          ],
+          c: {
+            1: column("row"),
+            2: column("column"),
+            3: column("nested"),
+            4: { 0: 3, s: ["<main>", "</main>"], r: 1 },
+            9: name("card", 'id="card"'),
+          },
+        },
+        [],
+      );
+      const reported: number[] = [];
+      jest
+        .spyOn(view, "pushWithReply")
+        .mockImplementation((_ref, _event, payload: any) => {
+          reported.push(...payload.cids);
+          return new Promise(() => {});
+        });
+      // The messages reuse the diffs above, and the client modifies them.
+      const update = (diff: object) =>
+        view.update(JSON.parse(JSON.stringify(diff)), []);
+      diffs.forEach(update);
+      expect(root.querySelectorAll("#card")).toHaveLength(1);
+      expect(root.querySelector(`#${to} > #card`)).not.toBeNull();
+      expect(reported).not.toContain(9);
+      update({ c: { 9: { 0: "edited" } } });
+      expect(root.querySelector("#card")!.textContent).toBe("edited");
+    });
+  });
+
   test("a component in a stream item returns a card and updates its own content", () => {
     const column = (text: string, hasCard: boolean) => ({
       0: text,

@@ -122,6 +122,8 @@ export default class View {
   private deferred = new Map<Element, number | null>();
   // Request a patch when a lock clears.
   private needsPatch = false;
+  // A removed component gave children back that another parent still renders.
+  private hasReleased = false;
   private childJoins: number;
   private loaderTimer: ReturnType<typeof setTimeout> | null;
   private disconnectedTimer: ReturnType<typeof setTimeout> | null;
@@ -782,9 +784,10 @@ export default class View {
       }
     });
 
-    patch.afterTransitionsDiscarded((els) =>
-      this.afterElementsRemoved(els, pruneCids),
-    );
+    patch.afterTransitionsDiscarded((els) => {
+      this.afterElementsRemoved(els, pruneCids);
+      if (this.restoreReleased()) this.joinNewChildren();
+    });
     patch.perform(isJoinPatch);
     this.afterElementsRemoved(removedEls, pruneCids);
 
@@ -1086,6 +1089,12 @@ export default class View {
         if (this.patchUnappliedComponents()) phxChildrenAdded = true;
       }
     } else if (!isEmpty(diff)) {
+      // A component in a stream item can get a child back from the LiveView.
+      // Patch it first to move the element. The full patch can't reach it.
+      destinations?.forEach((cid) => {
+        const target = DOM.findComponent(this.id, cid);
+        if (target && this.patchComponent(cid, target)) phxChildrenAdded = true;
+      });
       const queued =
         hadDeferred &&
         !this.parked.hasChildNodes() &&
@@ -1112,6 +1121,7 @@ export default class View {
     if (unmountedCIDs.size && (needsPatch || hadDeferred || this.hasDeferred)) {
       this.maybePushComponentsDestroyed([...unmountedCIDs], true);
     }
+    if (this.restoreReleased()) phxChildrenAdded = true;
 
     this.liveSocket.dispatchEvents(events);
     if (phxChildrenAdded) {
@@ -1147,6 +1157,17 @@ export default class View {
         return;
       if (this.patchComponent(cid, el, retry)) childrenAdded = true;
     });
+    return childrenAdded;
+  }
+
+  // Render the children of removed components in their previous parents.
+  private restoreReleased(): boolean {
+    let childrenAdded = false;
+    while (this.hasReleased) {
+      this.hasReleased = false;
+      if (this.renderAndPatch(null, this.el)) childrenAdded = true;
+      if (this.patchUnappliedComponents()) childrenAdded = true;
+    }
     return childrenAdded;
   }
 
@@ -3055,6 +3076,11 @@ export default class View {
       destroyedCIDs.filter((cid) => !this.rendered!.isReported(cid)),
       deferred,
     );
+    const released = this.rendered!.releaseChildren(willDestroyCIDs);
+    if (released.size) {
+      this.hasReleased = true;
+      willDestroyCIDs = willDestroyCIDs.filter((cid) => !released.has(cid));
+    }
 
     const onError = (result, cids) => {
       if (!this.isDestroyed()) {
