@@ -1,0 +1,396 @@
+import { Socket } from "phoenix";
+import LiveSocket from "phoenix_live_view/live_socket";
+import { rootContainer, simulateJoinedView } from "../test_helpers";
+
+// Random sessions with cards that move between columns.
+//
+// Cards and columns are LiveComponents. Each message from the server changes one
+// place, so several places can list the same card until a later message removes it.
+// The places are the pool in the LiveView's own template, two normal columns, a
+// column nested in another component, and columns inside of stream items. Columns
+// can disappear while they hold a card. Elements can be locked.
+//
+// When all messages have arrived, the page must show each listed card once, in a
+// place that lists it, with its latest text. The client must ask the server to
+// destroy exactly the cards that no place lists.
+//
+// The seeds are fixed. To run other sessions, or to see the steps of one:
+//
+//     FUZZ_RUNS=20000 npx jest component_ownership
+//     FUZZ_SEED=42 npx jest component_ownership
+const RUNS = Number(process.env.FUZZ_RUNS || 1000);
+const STEPS = 16;
+
+type Diff = Record<string | number, any>;
+type Column = { cid: number; cards: number[]; text: number; row?: string };
+type Place = Column | { cid: null; cards: number[] };
+
+const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+
+// mulberry32
+const random = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+/** The state of the server and the diffs that it sends. */
+class Server {
+  pool: Place = { cid: null, cards: [] };
+  left: Column | null = { cid: 1, cards: [], text: 0 };
+  right: Column = { cid: 2, cards: [], text: 0 };
+  // The component with CID 3 renders this column.
+  nested: Column | null = { cid: 4, cards: [], text: 0 };
+  rows: Column[] = [];
+  texts = new Map<number, string>();
+  destroyed = new Set<number>();
+  // Components that the client reported. They render in full when used again.
+  private marked = new Set<number>();
+  private ticks = 0;
+  private nextCID = 10;
+
+  constructor(private rand: () => number) {}
+
+  pick<T>(values: readonly T[]): T {
+    return values[Math.floor(this.rand() * values.length)];
+  }
+
+  columns(): Column[] {
+    const { left, right, nested, rows } = this;
+    return [left, right, nested, ...rows].filter((column) => column !== null);
+  }
+
+  places(): Place[] {
+    return [this.pool, ...this.columns()];
+  }
+
+  placesOf(card: number): Place[] {
+    return this.places().filter(({ cards }) => cards.includes(card));
+  }
+
+  join(): Diff {
+    this.addRow();
+    this.addRow();
+    const c: Diff = {
+      3: {
+        0: "0",
+        1: this.nested!.cid,
+        s: ['<div id="parent"><i>', "</i>", "</div>"],
+        r: 1,
+      },
+    };
+    this.columns().forEach((column) => (c[column.cid] = this.column(column)));
+    return {
+      0: { ...this.cards(this.pool, c), s: ["", ""] },
+      1: "0",
+      2: { ...this.stream(this.rows), s: ['<li id="', '">', "</li>"] },
+      3: this.left!.cid,
+      4: this.right.cid,
+      5: 3,
+      s: [
+        '<div id="pool">',
+        "</div><p>",
+        '</p><ul id="rows" phx-update="stream">',
+        "</ul>",
+        "",
+        "",
+        "",
+      ],
+      c,
+    };
+  }
+
+  willDestroy(cids: number[]) {
+    cids.forEach((cid) => this.marked.add(cid));
+  }
+
+  // Like Diff.delete_component/2, ignore components that rendered since.
+  destroy(cids: number[]): number[] {
+    const deleted = cids.filter((cid) => this.marked.has(cid));
+    deleted.forEach((cid) => this.destroyed.add(cid));
+    return deleted;
+  }
+
+  /** Change something. Return a description and the diff. */
+  next(): [string, Diff] {
+    const listed = [...new Set(this.places().flatMap(({ cards }) => cards))];
+    const place = this.pick(this.places());
+    const column = this.pick(this.columns());
+    const row = this.pick(this.rows);
+    const card = this.pick(listed);
+
+    switch (this.pick(Server.actions)) {
+      case "create": {
+        const cid = this.nextCID++;
+        this.texts.set(cid, `text ${cid}`);
+        this.marked.add(cid);
+        place.cards.push(cid);
+        return [`create ${cid} in ${name(place)}`, this.render(place)];
+      }
+      case "add":
+        if (!card || place.cards.includes(card)) break;
+        place.cards.push(card);
+        return [`add ${card} to ${name(place)}`, this.render(place)];
+      case "remove": {
+        if (!place.cards.length) break;
+        const removed = this.pick(place.cards);
+        place.cards.splice(place.cards.indexOf(removed), 1);
+        return [`remove ${removed} from ${name(place)}`, this.render(place)];
+      }
+      case "render":
+        return [`render ${name(place)} again`, this.render(place)];
+      case "edit card": {
+        if (!card) break;
+        this.texts.set(card, `${this.texts.get(card)}!`);
+        const full = this.marked.has(card);
+        const diff = full ? this.card(card) : { 1: this.texts.get(card) };
+        return [`edit ${card}`, { c: { [card]: diff } }];
+      }
+      case "edit column":
+        column.text++;
+        return [
+          `edit ${name(column)}`,
+          { c: { [column.cid]: { 0: String(column.text) } } },
+        ];
+      case "edit parent":
+        return ["edit parent", { c: { 3: { 0: String(++this.ticks) } } }];
+      case "edit view":
+        return ["edit view", { 1: String(++this.ticks) }];
+      case "remove left":
+        if (!this.left || this.rand() < 0.5) break;
+        this.left = null;
+        return ["remove left column", { 3: "" }];
+      case "remove nested":
+        if (!this.nested || this.rand() < 0.5) break;
+        this.nested = null;
+        return ["remove nested column", { c: { 3: { 1: "" } } }];
+      case "insert row": {
+        const added = this.addRow();
+        return [`insert ${name(added)}`, this.renderRow(added)];
+      }
+      case "insert row with limit": {
+        const added = this.addRow();
+        const limit = this.pick([-1, -2]);
+        this.rows = this.rows.slice(limit);
+        return [
+          `insert ${name(added)}, limit ${limit}`,
+          this.renderRow(added, limit),
+        ];
+      }
+      case "insert row again": {
+        if (!row) break;
+        const c: Diff = {};
+        if (this.marked.has(row.cid)) c[row.cid] = this.column(row, c);
+        const diff = { 2: this.stream([row]) };
+        return [`insert ${name(row)} again`, withComponents(diff, c)];
+      }
+      case "delete row":
+        if (!row) break;
+        this.rows = this.rows.filter((other) => other !== row);
+        return [`delete ${name(row)}`, { 2: this.stream([], [row.row!]) }];
+      case "reset rows":
+        this.rows = this.rows.filter(() => this.rand() < 0.6);
+        return [
+          `reset rows to ${this.rows.map(name)}`,
+          { 2: this.stream(this.rows, [], true) },
+        ];
+    }
+    return this.next();
+  }
+
+  private static actions = [
+    "create",
+    "add",
+    "add",
+    "add",
+    "remove",
+    "remove",
+    "remove",
+    "render",
+    "edit card",
+    "edit column",
+    "edit parent",
+    "edit view",
+    "remove left",
+    "remove nested",
+    "insert row",
+    "insert row with limit",
+    "insert row again",
+    "delete row",
+    "reset rows",
+  ] as const;
+
+  private addRow(): Column {
+    const cid = this.nextCID++;
+    const row = { cid, cards: [], text: 0, row: `row-${cid}` };
+    this.rows.push(row);
+    return row;
+  }
+
+  private render(place: Place): Diff {
+    const c: Diff = {};
+    const cards = this.cards(place, c);
+    if (place.cid === null) return withComponents({ 0: cards }, c);
+    c[place.cid] = { 1: cards };
+    return { c };
+  }
+
+  private renderRow(row: Column, limit: number | null = null): Diff {
+    const c: Diff = {};
+    c[row.cid] = this.column(row, c);
+    return { 2: this.stream([row], [], false, limit), c };
+  }
+
+  private stream(
+    rows: Column[],
+    deletes: string[] = [],
+    reset = false,
+    limit: number | null = null,
+  ): Diff {
+    const inserts = rows.map(({ row }) => [row, -1, limit, false]).reverse();
+    return {
+      k: {
+        ...rows.map(({ row, cid }) => ({ 0: row, 1: cid })),
+        kc: rows.length,
+      },
+      stream: ["rows", inserts, deletes, ...(reset ? [true] : [])],
+    };
+  }
+
+  private column(column: Column, c: Diff = {}): Diff {
+    this.marked.delete(column.cid);
+    return {
+      0: String(column.text),
+      1: { ...this.cards(column, c), s: ["", ""] },
+      s: [`<section id="column-${column.cid}"><i>`, "</i>", "</section>"],
+      r: 1,
+    };
+  }
+
+  // The server omits unchanged components from the diff.
+  private cards({ cards }: Place, c: Diff): Diff {
+    cards.forEach((cid) => {
+      if (this.marked.has(cid)) c[cid] = this.card(cid);
+    });
+    return { k: { ...cards.map((cid) => ({ 0: cid })), kc: cards.length } };
+  }
+
+  private card(cid: number): Diff {
+    this.marked.delete(cid);
+    return {
+      0: String(cid),
+      1: this.texts.get(cid),
+      s: ['<b id="card-', '">', "</b>"],
+      r: 1,
+    };
+  }
+}
+
+// The server only sends the key for components if one changed.
+const withComponents = (diff: Diff, c: Diff): Diff =>
+  Object.keys(c).length ? { ...diff, c } : diff;
+
+const name = ({ cid }: Place) => (cid === null ? "pool" : `column-${cid}`);
+
+const run = async (seed: number) => {
+  const server = new Server(random(seed));
+  const problems: string[] = [];
+  const log: string[] = [];
+  const queue: [string, () => void][] = [];
+
+  const socket = new LiveSocket("/live", Socket);
+  const root = rootContainer("");
+  root.setAttribute("data-phx-session", "session");
+  const view: any = simulateJoinedView(root, socket);
+  view.pushWithReply = (_ref, event: string, { cids }: { cids: number[] }) => {
+    let deleted: number[] = [];
+    if (event === "cids_will_destroy") {
+      server.willDestroy(cids);
+    } else {
+      deleted = server.destroy(cids);
+      deleted
+        .filter((cid) => server.placesOf(cid).length)
+        .forEach((cid) => problems.push(`card ${cid} was destroyed`));
+    }
+    return new Promise((resolve) => {
+      const reply = { type: "ok", resp: { cids: deleted } };
+      queue.push([`reply to ${event} ${cids}`, () => resolve(reply)]);
+    });
+  };
+
+  const deliver = async () => {
+    const [label, message] = queue.shift()!;
+    log.push(`client: ${label}`);
+    message();
+    // The client handles replies in several promise callbacks.
+    for (let i = 0; i < 40; i++) await Promise.resolve();
+  };
+  const change = (): [string, Diff] => {
+    const [label, diff] = server.next();
+    log.push(`server: ${label}`);
+    return [label, clone(diff)];
+  };
+
+  view.update(clone(server.join()), []);
+  for (let i = 0; i < STEPS; i++) {
+    const action = server.pick([
+      "change",
+      "change",
+      "deliver",
+      "deliver",
+      "lock",
+    ]);
+    if (action === "change") {
+      const [label, diff] = change();
+      queue.push([label, () => view.update(diff, [])]);
+    } else if (action === "lock") {
+      const els = root.querySelectorAll(
+        "section, b, li, #pool, #rows, #parent",
+      );
+      const el = server.pick([...els]);
+      const target = [{ el, lock: true, loading: true }];
+      const [ref] = view.putRef(target, "event", "click");
+      log.push(`client: lock ${el.id}`);
+      const diff = server.pick([true, false]) ? change()[1] : null;
+      const reply = () => diff && view.update(diff, []);
+      queue.push([
+        `ack ${el.id}`,
+        () => view.undoRefs(ref, "event", null, reply),
+      ]);
+    } else if (queue.length) {
+      await deliver();
+    }
+  }
+  while (queue.length) await deliver();
+
+  server.texts.forEach((text, cid) => {
+    const places = server.placesOf(cid).map(name);
+    const shown = [...root.querySelectorAll(`[id="card-${cid}"]`)].map(
+      (el) => `${el.closest("section, #pool")?.id}: ${el.textContent}`,
+    );
+    const valid = places.map((place) => `${place}: ${text}`);
+    if (places.length === 0) {
+      if (shown.length) problems.push(`card ${cid} is still in ${shown}`);
+      if (!server.destroyed.has(cid)) problems.push(`card ${cid} leaked`);
+    } else if (shown.length !== 1 || !valid.includes(shown[0])) {
+      problems.push(`card ${cid} is in [${shown}], not in one of [${valid}]`);
+    }
+  });
+  socket.destroyAllViews();
+  document.body.innerHTML = "";
+  return { problems, log };
+};
+
+test("random sessions with cards that move between components", async () => {
+  if (process.env.FUZZ_SEED) {
+    const { problems, log } = await run(Number(process.env.FUZZ_SEED));
+    throw new Error([...log, "", ...problems].join("\n"));
+  }
+  const failures: string[] = [];
+  for (let seed = 0; seed < RUNS; seed++) {
+    const { problems } = await run(seed);
+    if (problems.length) failures.push(`seed ${seed}: ${problems.join(", ")}`);
+  }
+  expect(failures).toEqual([]);
+}, 600_000);
