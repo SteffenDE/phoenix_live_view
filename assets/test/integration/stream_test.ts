@@ -314,6 +314,7 @@ describe("streams", () => {
       expect(ids("#one")).toBe("a d");
       expect(ids("#two")).toBe("b x y");
       update({ 0: { 0: stream("0", [["e"]]) } });
+      expect(ids("#one")).toBe("a d e");
       view.undoRefs(ref, "event");
       expect(ids("#one")).toBe("a d e");
       expect(ids("#two")).toBe("x y");

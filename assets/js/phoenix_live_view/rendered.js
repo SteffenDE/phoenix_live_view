@@ -753,36 +753,29 @@ export default class Rendered {
     return local;
   }
 
-  // A diff that only inserts plain rows in a still blocked list cannot
-  // change any visible content. Store its operations without rendering all
-  // the previous inserts again. Structural changes, nested templates and
-  // debug buffers still take the regular patch path.
+  // Follow a single changed path to a blocked stream. Only plain inserts
+  // can go straight into its queue without rendering the pending rows.
   queueBlockedInserts(diff) {
     if (!this.streams.size || this.bufferClass() !== RenderingBuffer)
       return false;
     let node = this.rendered;
     while (isObject(diff) && !diff[STREAM]) {
-      const keys = Object.keys(diff);
-      if (keys.length !== 1 || !/^\d+$/.test(keys[0])) return false;
-      node = node[keys[0]];
-      diff = diff[keys[0]];
+      const [key, other] = Object.keys(diff);
+      if (other !== undefined || !/^\d+$/.test(key)) return false;
+      node = node[key];
+      diff = diff[key];
     }
     if (!diff?.[STREAM] || !diff[KEYED] || Object.keys(diff).length !== 2)
       return false;
     const [ref, inserts, deletes, reset] = diff[STREAM];
-    if (
-      node.sourceRef !== ref ||
-      !this.streams.get(node.streamRef)?.blocked ||
-      deletes.length ||
-      reset ||
-      !inserts.length ||
-      inserts.length !== node[KEYED][KEYED_COUNT]
-    )
-      return false;
+    if (reset || deletes.length || !inserts.length) return false;
+    const stream = this.streams.get(node.streamRef);
+    if (node.sourceRef !== ref || !stream?.hasPendingInserts()) return false;
+
+    const rows = node[KEYED];
+    if (inserts.length !== rows[KEYED_COUNT]) return false;
     for (let i = 0; i < inserts.length; i++) {
-      if (
-        Object.values(node[KEYED][i]).some((value) => typeof value !== "string")
-      )
+      if (Object.values(rows[i]).some((value) => typeof value !== "string"))
         return false;
     }
     this.takeEntries(node, null, { cid: null });

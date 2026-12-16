@@ -87,9 +87,6 @@ export class Stream {
   // The component that renders the stream, or null for the LiveView itself.
   readonly cid: number | null;
   operations: Operation[] = [];
-  // The last patch could not reach the container. A lock on an individual
-  // item doesn't block operations on the list.
-  blocked = false;
   // The latest content of the inserted items by DOM ID.
   readonly items = new Map<string, any>();
 
@@ -133,6 +130,12 @@ export class Stream {
       this.items.delete(id);
       this.items.set(id, entries[i]);
     });
+  }
+
+  // Only a blocked container keeps insert operations. Once the patch
+  // reaches it, acknowledge() may retain individual rows or deletions.
+  hasPendingInserts(): boolean {
+    return this.operations.some(({ inserts }) => inserts.length > 0);
   }
 
   /**
@@ -415,10 +418,9 @@ export class StreamPatch {
    * operations are applied.
    */
   finish(): Stream[] {
-    const applied = [...this.streams].filter((stream) => {
-      stream.blocked = !this.isApplied(stream);
-      return !stream.blocked;
-    });
+    const applied = [...this.streams].filter((stream) =>
+      this.isApplied(stream),
+    );
     // No stream took over these items. Keep them if a lock delays the other
     // stream.
     this.movedItems.forEach((el) => {
