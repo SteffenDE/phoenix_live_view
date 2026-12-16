@@ -168,6 +168,43 @@ describe("applied roots", () => {
     });
   });
 
+  test("a component in a stream item returns a card and updates its own content", () => {
+    const column = (text: string, hasCard: boolean) => ({
+      0: text,
+      1: hasCard ? 2 : "",
+    });
+    view.update(
+      {
+        0: 2,
+        1: {
+          k: { 0: { 0: "row", 1: 1 }, kc: 1 },
+          s: ['<li id="', '">', "</li>"],
+          stream: ["0", [["row", -1, null, false]], []],
+        },
+        s: [
+          '<div id="list">',
+          '</div><ul id="rows" phx-update="stream">',
+          "</ul>",
+        ],
+        c: {
+          1: {
+            ...column("0 cards", false),
+            s: ['<div id="column"><p>', "</p>", "</div>"],
+            r: 1,
+          },
+          2: name("card", 'id="card"'),
+        },
+      },
+      [],
+    );
+    const card = root.querySelector("#card");
+    view.update({ c: { 1: column("1 card", true) } }, []);
+    expect(root.querySelector("#column #card")).toBe(card);
+    view.update({ c: { 1: column("0 cards", false) } }, []);
+    expect(root.querySelector("#list #card")).toBe(card);
+    expect(root.querySelector("#column")!.textContent).toBe("0 cards");
+  });
+
   // The server can omit an unchanged component from the diff while its
   // element is still inside the old parent.
   describe.each([

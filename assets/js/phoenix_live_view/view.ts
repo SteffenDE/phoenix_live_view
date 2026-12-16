@@ -1091,7 +1091,12 @@ export default class View {
         !this.parked.hasChildNodes() &&
         this.rendered!.queueBlockedInserts(diff);
       if (!queued) patchAll();
-      if (targetReturned() && this.patchUnappliedComponents()) {
+      // When a component gives a child back to the LiveView, the full patch
+      // does not reach the component if it is inside of a stream item.
+      if (
+        (destinations === null || targetReturned()) &&
+        this.patchUnappliedComponents()
+      ) {
         phxChildrenAdded = true;
       }
     }
