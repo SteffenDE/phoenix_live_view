@@ -2168,6 +2168,26 @@ defmodule Phoenix.LiveView do
       |> stream_insert(:songs, song, at: -1)
 
   See `stream_delete/3` for more information on deleting items.
+
+  ## Moving Items Between Streams
+
+  To move an item to another stream, delete it from the old stream and insert it
+  into the new one in the same callback:
+
+      socket
+      |> stream_delete(:todo, task)
+      |> stream_insert(:done, task)
+
+  If the streams belong to different LiveComponents, each component sends its own
+  update. Update the component with the old stream first:
+
+      send_update(ColumnComponent, id: "todo", delete: task)
+      send_update(ColumnComponent, id: "done", insert: task)
+
+  The order matters if both streams use the same DOM id for the item, or if the item
+  contains a LiveComponent. If the new stream inserts the item first, and the old
+  stream inserts it again before it deletes it, the client can remove the item or
+  its LiveComponent from the new stream.
   """
   @spec stream_insert(
           socket :: Socket.t(),
