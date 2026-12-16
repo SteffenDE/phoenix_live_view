@@ -65,7 +65,7 @@ defmodule Phoenix.LiveViewTest.E2E.KanbanLive do
   @card %{id: 1, title: "Card"}
 
   def mount(_params, _session, socket) do
-    {:ok, assign(socket, card: @card)}
+    {:ok, assign(socket, card: @card, backlog: [], revision: 0)}
   end
 
   def render(assigns) do
@@ -75,6 +75,14 @@ defmodule Phoenix.LiveViewTest.E2E.KanbanLive do
         {from} to {to}, {first} column first
       </button>
     <% end %>
+    <div id="backlog" data-revision={@revision}>
+      <.live_component
+        :for={card <- @backlog}
+        module={Card}
+        id={"card-#{card.id}"}
+        title={card.title}
+      />
+    </div>
     <.live_component module={Column} id="left" cards={[@card]} />
     <.live_component module={Column} id="right" cards={[]} />
     """

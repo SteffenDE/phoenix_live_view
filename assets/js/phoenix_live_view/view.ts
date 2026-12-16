@@ -1048,10 +1048,13 @@ export default class View {
         patchAll(retry);
         if (this.patchUnappliedComponents(retry)) phxChildrenAdded = true;
       }
-    } else if (this.rendered!.isComponentOnlyDiff(diff)) {
+    } else if (
+      destinations !== null &&
+      this.rendered!.isComponentOnlyDiff(diff)
+    ) {
       // When the diff only contains component diffs, then walk components
       // and patch only the parent component containers found in the diff.
-      // Otherwise, patch entire LV container.
+      // Cancelling a move back to the LiveView needs a full patch instead.
       this.liveSocket.time("component patch complete", () => {
         const cids = this.rendered!.componentCIDs(diff);
         // Patch a move's destination first so it can reuse the child's

@@ -1,6 +1,36 @@
 import { test, expect } from "../test-fixtures";
 import { evalLV, syncLV } from "../utils";
 
+test("the LiveView can rerender while a column takes a backlog card", async ({
+  page,
+}) => {
+  await page.goto("/kanban");
+  await syncLV(page);
+  await evalLV(
+    page,
+    'Phoenix.Component.assign(socket, :backlog, [%{id: 2, title: "Backlog"}])',
+  );
+  const original = await page.locator("#backlog #card-2").elementHandle();
+  await evalLV(
+    page,
+    `
+      Phoenix.LiveView.send_update(Phoenix.LiveViewTest.E2E.KanbanLive.Column,
+        id: "right", move: {:insert, hd(socket.assigns.backlog)})
+      nil
+    `,
+  );
+  await expect(page.locator("#right-cards #card-2")).toBeVisible();
+  await evalLV(page, "Phoenix.Component.assign(socket, :revision, 1)");
+  await expect(page.locator("#backlog")).toHaveAttribute("data-revision", "1");
+  await evalLV(page, "Phoenix.Component.assign(socket, :backlog, [])");
+  await expect(page.locator("#right-cards")).toHaveText("Backlog badge");
+  expect(
+    await page
+      .locator("#right-cards #card-2")
+      .evaluate((el, old) => el === old, original),
+  ).toBe(true);
+});
+
 test("the old column can rerender before it removes the card", async ({
   page,
 }) => {

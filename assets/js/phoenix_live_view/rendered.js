@@ -191,12 +191,13 @@ export default class Rendered {
      * @type {Set<number>}
      */
     this.unmountedCIDs = new Set();
-    // The parent component currently responsible for each child.
-    /** @type {Map<number, number>} */
+    // The parent responsible for each child. As in the renderer, null is
+    // the LiveView's own template. An unknown parent is undefined.
+    /** @type {Map<number, number | null>} */
     this.parentByCID = new Map();
     // While multiple parents reference a child, keep them in the order
     // they acquired it. The last parent renders the child.
-    /** @type {Map<number, number[]>} */
+    /** @type {Map<number, (number | null)[]>} */
     this.moves = new Map();
     // Pending changes by local stream ref, see reserveStreamRef().
     this.streams = new Map();
@@ -416,7 +417,7 @@ export default class Rendered {
 
   // Both parents can reference a child between independent updates. Resolve
   // its owner before rendering either parent, keeping both templates intact.
-  // Return the parents to patch before their children leave the old parent.
+  // Return the parents to patch first, or null to restore a child to the view.
   updateParents(diff, candidates) {
     const changed = diff[COMPONENTS];
     // Several children may move together. Visit each parent at most once.
@@ -424,18 +425,21 @@ export default class Rendered {
     const childrenOf = (parent) => {
       if (!children.has(parent)) {
         const ids = new Set();
-        this.collectCIDs(this.rendered[COMPONENTS][parent], ids, false);
+        const template =
+          parent === null ? this.rendered : this.rendered[COMPONENTS][parent];
+        this.collectCIDs(template, ids, false);
         children.set(parent, ids);
       }
       return children.get(parent);
     };
     /** @type {Set<number>} */
     const destinations = new Set();
+    let restoreView = false;
     if (this.moves.size) {
       // A view patch can remove a whole parent without changing its template.
       let live;
       if (!this.isComponentOnlyDiff(diff)) {
-        live = new Set();
+        live = new Set([null]);
         this.collectCIDs(this.rendered, live);
       }
       this.moves.forEach((previous, cid) => {
@@ -450,9 +454,13 @@ export default class Rendered {
         const owner = current[current.length - 1];
         if (owner !== undefined && owner !== this.parentByCID.get(cid)) {
           this.parentByCID.set(cid, owner);
-          this.resetRender(owner);
           this.resetRender(cid);
-          destinations.add(owner);
+          if (owner === null) {
+            restoreView = true;
+          } else {
+            this.resetRender(owner);
+            destinations.add(owner);
+          }
         }
       });
     }
@@ -467,12 +475,12 @@ export default class Rendered {
           if (childrenOf(owner).has(cid)) {
             this.moves.set(cid, [...(parents || [owner]), parent]);
           }
-          if (changed[owner]) destinations.add(parent);
+          if (parent !== null && changed?.[owner]) destinations.add(parent);
         }
         this.parentByCID.set(cid, parent);
       }
     }
-    return destinations;
+    return restoreView ? null : destinations;
   }
 
   mergeDiff(diff) {
@@ -497,20 +505,22 @@ export default class Rendered {
       this.parentByCID.clear();
       this.moves.clear();
     }
+    // A text-only diff cannot add a child. Check before merging, while
+    // the diff still omits unchanged subtrees.
+    const mayAddChild = (changes) =>
+      Object.values(changes).some((value) => typeof value !== "string");
+    const candidates = [];
+    if ((newc || this.parentByCID.size) && mayAddChild(diff))
+      candidates.push(null);
     this.rendered = this.mutableMerge(this.rendered, diff);
     this.rendered[COMPONENTS] = this.rendered[COMPONENTS] || {};
 
-    const candidates = [];
     if (newc) {
       const oldc = this.rendered[COMPONENTS];
 
       for (const cid in newc) {
         const changes = newc[cid];
-        // A text-only diff cannot add a child. Check before merging, while
-        // the diff still omits unchanged subtrees.
-        if (Object.values(changes).some((value) => typeof value !== "string")) {
-          candidates.push(Number(cid));
-        }
+        if (mayAddChild(changes)) candidates.push(Number(cid));
         newc[cid] = this.cachedFindComponent(cid, changes, oldc, newc, cache);
       }
 

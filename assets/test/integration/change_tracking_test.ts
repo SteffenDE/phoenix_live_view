@@ -108,6 +108,66 @@ describe("applied roots", () => {
     expect(root.querySelector("#inside")?.textContent).toBe("hello");
   });
 
+  describe.each([true, false])("LiveView list first=%s", (first) => {
+    const list = (hasCard: boolean) => ({
+      s: ['<section id="list">', "</section>"],
+      0: hasCard ? 2 : "",
+      r: 1,
+    });
+    const updateList = (hasCard: boolean) =>
+      view.update({ [first ? 0 : 1]: list(hasCard) }, []);
+    const updateColumn = (hasCard: boolean) =>
+      view.update({ c: { 1: { 0: hasCard ? 2 : "" } } }, []);
+
+    beforeEach(() => {
+      view.update(
+        {
+          [first ? 0 : 1]: list(true),
+          [first ? 1 : 0]: 1,
+          2: "0",
+          s: ["", "", "<p>", "</p>"],
+          c: {
+            1: { 0: "", s: ['<section id="column">', "</section>"], r: 1 },
+            2: name("card", 'id="card"'),
+          },
+        },
+        [],
+      );
+    });
+
+    test("move between a LiveView and a component across intervening updates", () => {
+      const card = root.querySelector("#card");
+      const push = jest.spyOn(view, "pushWithReply");
+      updateColumn(true);
+      view.update({ 2: "1" }, []);
+      expect(root.querySelectorAll("#card")).toHaveLength(1);
+      expect(root.querySelector("#column #card")).toBe(card);
+      updateList(false);
+      expect(root.querySelector("#column #card")).toBe(card);
+
+      updateList(true);
+      updateColumn(true);
+      expect(root.querySelectorAll("#card")).toHaveLength(1);
+      expect(root.querySelector("#list #card")).toBe(card);
+      updateColumn(false);
+      view.update({ c: { 2: { 0: "edited" } } }, []);
+      expect(root.querySelector("#list #card")?.textContent).toBe("edited");
+      expect(push).not.toHaveBeenCalledWith(
+        null,
+        "cids_will_destroy",
+        expect.anything(),
+      );
+    });
+
+    test("a component can return a card to the unchanged LiveView list", () => {
+      const card = root.querySelector("#card");
+      updateColumn(true);
+      expect(root.querySelector("#column #card")).toBe(card);
+      updateColumn(false);
+      expect(root.querySelector("#list #card")).toBe(card);
+    });
+  });
+
   // The server can omit an unchanged component from the diff while its
   // element is still inside the old parent.
   describe.each([
