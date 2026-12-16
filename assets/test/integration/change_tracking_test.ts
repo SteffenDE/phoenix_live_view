@@ -430,6 +430,39 @@ describe("applied roots", () => {
       expect(root.querySelector("#b > #card-12")).toBe(cards[1]);
     });
 
+    // A full patch removes both cards from the new column. It does not reach the
+    // column in the stream item, which gets one of them back.
+    test.each([
+      [9, 11],
+      [11, 9],
+    ])("cards %i and %i return to the view and to a stream item", (...cids) => {
+      start("row");
+      update({
+        0: { 0: 11, s: ["", ""] },
+        c: { 11: name("other", 'id="other"') },
+      });
+      const other = root.querySelector("#other");
+      const both = {
+        0: { 0: cids[0], 1: cids[1], s: ["", "", ""] },
+      };
+      update({ c: { 2: both } });
+      expect(root.querySelector("#column")!.children).toHaveLength(2);
+      update(move(2, false));
+      expectKept("row");
+      expect(root.querySelector("#list > #other")).toBe(other);
+    });
+
+    test("returns to a stream item with the reply that releases a lock", () => {
+      start("row");
+      update(move(2));
+      const ref = view.ref;
+      const el = root.querySelector("#column")!;
+      view.putRef([{ el, lock: true, loading: true }], "event", "click");
+      update(move(2));
+      view.undoRefs(ref, "event", null, () => update(move(2, false)));
+      expectKept("row");
+    });
+
     test("only patches the component that gets the card back", () => {
       start("origin");
       update(move(3));
@@ -467,6 +500,75 @@ describe("applied roots", () => {
       expect(view.parked.children).toHaveLength(0);
     });
   });
+
+  // The parent still lists the component, but the old element must not be kept.
+  describe.each(["nothing", "a lock", "a move"])(
+    "a component gets a new root while %s is pending",
+    (pending) => {
+      test.each([
+        ["view", {}],
+        ["component", { 2: "1" }],
+        ["view", { 2: "1" }],
+        ["component", {}],
+      ])("in a %s, with the diff %j", (parent, diff) => {
+        const calls: string[] = [];
+        const log = (event: string) =>
+          function (this: any) {
+            calls.push(`${event} ${this.el.id}`);
+          };
+        (socket as any).hooks = {
+          Hook: { mounted: log("mounted"), destroyed: log("destroyed") },
+        };
+        const inView = parent === "view";
+        const isMoving = pending === "a move";
+        const column = (id: string, hasCard: boolean) => ({
+          0: hasCard ? 9 : "",
+          s: [`<div id="${id}">`, "</div>"],
+          r: 1,
+        });
+        view.update(
+          {
+            0: inView && !isMoving ? 9 : "",
+            1: 1,
+            2: "0",
+            3: "0",
+            4: 2,
+            s: ["", "", "<p>", '</p><button id="lock">', "</button>", ""],
+            c: {
+              1: column("column", !inView && !isMoving),
+              2: column("other", isMoving),
+              9: {
+                0: "old",
+                s: ['<div id="', '" phx-hook="Hook"></div>'],
+                r: 1,
+              },
+            },
+          },
+          [],
+        );
+        const ref = view.ref;
+        if (pending === "a lock") {
+          const el = root.querySelector("#lock")!;
+          view.putRef([{ el, lock: true, loading: true }], "event", "click");
+          view.update({ 3: "1" }, []);
+        }
+        if (isMoving) {
+          view.update(inView ? { 0: 9 } : { c: { 1: { 0: 9 } } }, []);
+        }
+        view.update({ ...diff, c: { 9: { 0: "new" } } }, []);
+        if (pending === "a lock") view.undoRefs(ref, "event");
+        if (isMoving) view.update({ c: { 2: { 0: "" } } }, []);
+        expect(root.querySelector("#old")).toBeNull();
+        expect(root.querySelectorAll("#new")).toHaveLength(1);
+        expect(calls.sort()).toEqual([
+          "destroyed old",
+          "mounted new",
+          "mounted old",
+        ]);
+        expect(view.parked.children).toHaveLength(0);
+      });
+    },
+  );
 
   test("a component in a stream item returns a card and updates its own content", () => {
     const column = (text: string, hasCard: boolean) => ({

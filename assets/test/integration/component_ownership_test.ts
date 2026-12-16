@@ -5,14 +5,15 @@ import { rootContainer, simulateJoinedView } from "../test_helpers";
 // Random sessions with cards that move between columns.
 //
 // Cards and columns are LiveComponents. Each message from the server changes one
-// place, so several places can list the same card until a later message removes it.
+// place, but can add or remove several cards. Several places can list the same card
+// until a later message removes it.
 // The places are the pool in the LiveView's own template, two normal columns, a
 // column nested in another component, and columns inside of stream items. Columns
 // can disappear while they hold a card. Elements can be locked.
 //
 // Each card streams its comments, so they only exist in the DOM. They may only get
-// lost if the card was not on the page for a moment. The client reports this with
-// cids_will_destroy.
+// lost if no place listed the card for a moment. The client then reports it with
+// cids_will_destroy. It must not report a card that a place lists.
 //
 // When all messages have arrived, the page must show each listed card once, in a
 // place that lists it, with its latest text and its comments. The client must ask
@@ -71,6 +72,10 @@ class Server {
     return [this.pool, ...this.columns()];
   }
 
+  listed(): Set<number> {
+    return new Set(this.places().flatMap(({ cards }) => cards));
+  }
+
   placesOf(card: number): Place[] {
     return this.places().filter(({ cards }) => cards.includes(card));
   }
@@ -86,6 +91,13 @@ class Server {
         r: 1,
       },
     };
+    // Start with a card in each place, so that several cards can move together.
+    this.places().forEach((place) => {
+      const cid = this.createCard(place);
+      const id = `comment-${this.nextCID++}`;
+      this.comments.get(cid)!.push(id);
+      c[cid] = this.card(cid, id);
+    });
     this.columns().forEach((column) => (c[column.cid] = this.column(column)));
     return {
       0: { ...this.cards(this.pool, c), s: ["", ""] },
@@ -123,7 +135,7 @@ class Server {
 
   /** Change something. Return a description and the diff. */
   next(): [string, Diff] {
-    const listed = [...new Set(this.places().flatMap(({ cards }) => cards))];
+    const listed = [...this.listed()];
     const place = this.pick(this.places());
     const column = this.pick(this.columns());
     const row = this.pick(this.rows);
@@ -131,11 +143,7 @@ class Server {
 
     switch (this.pick(Server.actions)) {
       case "create": {
-        const cid = this.nextCID++;
-        this.texts.set(cid, `text ${cid}`);
-        this.comments.set(cid, []);
-        this.marked.add(cid);
-        place.cards.push(cid);
+        const cid = this.createCard(place);
         return [`create ${cid} in ${name(place)}`, this.render(place)];
       }
       case "add":
@@ -147,6 +155,20 @@ class Server {
         const removed = this.pick(place.cards);
         place.cards.splice(place.cards.indexOf(removed), 1);
         return [`remove ${removed} from ${name(place)}`, this.render(place)];
+      }
+      case "add several": {
+        const cards = listed.filter(
+          (cid) => !place.cards.includes(cid) && this.rand() < 0.7,
+        );
+        if (!cards.length) break;
+        place.cards.push(...cards);
+        return [`add ${cards} to ${name(place)}`, this.render(place)];
+      }
+      case "remove several": {
+        const cards = place.cards.filter(() => this.rand() < 0.7);
+        if (!cards.length) break;
+        place.cards = place.cards.filter((cid) => !cards.includes(cid));
+        return [`remove ${cards} from ${name(place)}`, this.render(place)];
       }
       case "render":
         return [`render ${name(place)} again`, this.render(place)];
@@ -161,8 +183,8 @@ class Server {
         if (!card) break;
         const id = `comment-${this.nextCID++}`;
         this.comments.get(card)?.push(id);
-        const diff = this.marked.has(card) ? this.card(card) : {};
-        diff[2] = { ...diff[2], ...comments(card, id) };
+        const full = this.marked.has(card);
+        const diff = full ? this.card(card, id) : { 2: comments(card, id) };
         return [`add ${id} to ${card}`, { c: { [card]: diff } }];
       }
       case "edit column":
@@ -225,6 +247,10 @@ class Server {
     "remove",
     "remove",
     "remove",
+    "add several",
+    "add several",
+    "remove several",
+    "remove several",
     "render",
     "edit card",
     "comment",
@@ -296,12 +322,21 @@ class Server {
     return { k: { ...cards.map((cid) => ({ 0: cid })), kc: cards.length } };
   }
 
-  private card(cid: number): Diff {
+  private createCard(place: Place): number {
+    const cid = this.nextCID++;
+    this.texts.set(cid, `text ${cid}`);
+    this.comments.set(cid, []);
+    this.marked.add(cid);
+    place.cards.push(cid);
+    return cid;
+  }
+
+  private card(cid: number, comment?: string): Diff {
     this.marked.delete(cid);
     return {
       0: String(cid),
       1: this.texts.get(cid),
-      2: { ...comments(cid), s: ['<li id="', '"></li>'] },
+      2: { ...comments(cid, comment), s: ['<li id="', '"></li>'] },
       s: [
         '<div id="card-',
         '"><b>',
@@ -329,6 +364,8 @@ const run = async (seed: number) => {
   const problems: string[] = [];
   const log: string[] = [];
   const queue: [string, () => void][] = [];
+  // The cards that are listed after the last message that the client received.
+  let listed = new Set<number>();
 
   const socket = new LiveSocket("/live", Socket);
   const root = rootContainer("");
@@ -338,6 +375,9 @@ const run = async (seed: number) => {
     let deleted: number[] = [];
     if (event === "cids_will_destroy") {
       server.willDestroy(cids);
+      cids
+        .filter((cid) => listed.has(cid))
+        .forEach((cid) => problems.push(`card ${cid} was reported`));
     } else {
       deleted = server.destroy(cids);
       deleted
@@ -357,10 +397,18 @@ const run = async (seed: number) => {
     // The client handles replies in several promise callbacks.
     for (let i = 0; i < 40; i++) await Promise.resolve();
   };
-  const change = (): [string, Diff] => {
-    const [label, diff] = server.next();
+  const change = (): [string, () => void] => {
+    const [label, next] = server.next();
     log.push(`server: ${label}`);
-    return [label, clone(diff)];
+    const diff = clone(next);
+    const cards = server.listed();
+    return [
+      label,
+      () => {
+        listed = cards;
+        view.update(diff, []);
+      },
+    ];
   };
 
   view.update(clone(server.join()), []);
@@ -373,16 +421,14 @@ const run = async (seed: number) => {
       "lock",
     ]);
     if (action === "change") {
-      const [label, diff] = change();
-      queue.push([label, () => view.update(diff, [])]);
+      queue.push(change());
     } else if (action === "lock") {
       const els = root.querySelectorAll("section, b, ul, li, div");
       const el = server.pick([...els]);
       const target = [{ el, lock: true, loading: true }];
       const [ref] = view.putRef(target, "event", "click");
       log.push(`client: lock ${el.id}`);
-      const diff = server.pick([true, false]) ? change()[1] : null;
-      const reply = () => diff && view.update(diff, []);
+      const reply = server.pick([true, false]) ? change()[1] : () => {};
       queue.push([
         `ack ${el.id}`,
         () => view.undoRefs(ref, "event", null, reply),

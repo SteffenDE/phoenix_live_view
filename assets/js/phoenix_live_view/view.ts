@@ -1178,9 +1178,11 @@ export default class View {
       }
       if (this.patchUnappliedComponents()) childrenAdded = true;
     }
-    // The parent may be gone by now.
+    // The parent may be gone by now, or it shows the component with a new root.
     const unused = [...this.waiting].filter((el) => {
-      if (this.parked.contains(el) && this.parkIfWaiting(el)) return false;
+      const isShown = DOM.findComponent(this.id, this.componentID(el)!);
+      if (!isShown && this.parked.contains(el) && this.parkIfWaiting(el))
+        return false;
       this.waiting.delete(el);
       return this.parked.contains(el);
     });
@@ -1189,13 +1191,6 @@ export default class View {
       this.afterElementsRemoved(unused, true);
     }
     return childrenAdded;
-  }
-
-  /** Whether parents can wait for a child. If not, we don't need to search. */
-  mayHaveWaiting(): boolean {
-    return (
-      !!this.rendered && (this.rendered.moves.size > 0 || this.hasDeferred)
-    );
   }
 
   /**
@@ -1207,15 +1202,19 @@ export default class View {
   parkIfWaiting(el: Element): boolean {
     const cid = this.componentID(el);
     if (cid === null || el.getAttribute(PHX_VIEW_REF) !== this.id) return false;
-    if (!this.rendered!.moves.has(cid)) {
-      const owner = this.rendered!.ownerOf(cid);
+    if (!this.rendered) return false;
+    if (!this.rendered.moves.has(cid)) {
+      const owner = this.rendered.ownerOf(cid);
       if (owner === undefined) return false;
-      if (owner !== null) {
-        // The owner can be removed together with the child.
-        const parent = el.parentElement?.closest(`[${PHX_COMPONENT}]`);
-        if (parent && this.componentID(parent) === owner) return false;
-        if (!DOM.findComponent(this.id, owner)) return false;
-      }
+      // Either the owner itself replaces the element, or both are removed.
+      const parent = el.parentElement?.closest(
+        `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`,
+      );
+      const isInOwner = parent
+        ? this.componentID(parent) === owner
+        : owner === null && el.isConnected;
+      if (isInOwner) return false;
+      if (owner !== null && !DOM.findComponent(this.id, owner)) return false;
     }
     if (!this.parked.contains(el)) this.parked.appendChild(el);
     this.waiting.add(el);

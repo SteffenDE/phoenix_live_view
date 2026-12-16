@@ -345,10 +345,7 @@ export default class DOMPatch {
           if (el.getAttribute(PHX_TELEPORTED_REF)) {
             return false;
           }
-          if (
-            this.park(el, portalComponents) ||
-            (view.mayHaveWaiting() && view.parkIfWaiting(el))
-          ) {
+          if (this.park(el, portalComponents) || view.parkIfWaiting(el)) {
             return false;
           }
           if (this.maybePendingRemove(el)) {
@@ -675,7 +672,7 @@ export default class DOMPatch {
 
   // Keep components in a removed element that another parent still has to show.
   private parkWaiting(el: Element) {
-    if (!this.view.mayHaveWaiting() || !el.firstElementChild) return;
+    if (!el.firstElementChild) return;
     const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
     DOM.all(el, selector, (child) => {
       // The child can be inside of another one that we already parked.
