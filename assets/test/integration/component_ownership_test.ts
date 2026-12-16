@@ -10,9 +10,13 @@ import { rootContainer, simulateJoinedView } from "../test_helpers";
 // column nested in another component, and columns inside of stream items. Columns
 // can disappear while they hold a card. Elements can be locked.
 //
+// Each card streams its comments, so they only exist in the DOM. They may only get
+// lost if the card was not on the page for a moment. The client reports this with
+// cids_will_destroy.
+//
 // When all messages have arrived, the page must show each listed card once, in a
-// place that lists it, with its latest text. The client must ask the server to
-// destroy exactly the cards that no place lists.
+// place that lists it, with its latest text and its comments. The client must ask
+// the server to destroy exactly the cards that no place lists.
 //
 // The seeds are fixed. To run other sessions, or to see the steps of one:
 //
@@ -44,6 +48,8 @@ class Server {
   nested: Column | null = { cid: 4, cards: [], text: 0 };
   rows: Column[] = [];
   texts = new Map<number, string>();
+  // The comments that must be on the page. Unknown after the card was reported.
+  comments = new Map<number, string[]>();
   destroyed = new Set<number>();
   // Components that the client reported. They render in full when used again.
   private marked = new Set<number>();
@@ -102,7 +108,10 @@ class Server {
   }
 
   willDestroy(cids: number[]) {
-    cids.forEach((cid) => this.marked.add(cid));
+    cids.forEach((cid) => {
+      this.marked.add(cid);
+      this.comments.delete(cid);
+    });
   }
 
   // Like Diff.delete_component/2, ignore components that rendered since.
@@ -124,6 +133,7 @@ class Server {
       case "create": {
         const cid = this.nextCID++;
         this.texts.set(cid, `text ${cid}`);
+        this.comments.set(cid, []);
         this.marked.add(cid);
         place.cards.push(cid);
         return [`create ${cid} in ${name(place)}`, this.render(place)];
@@ -146,6 +156,14 @@ class Server {
         const full = this.marked.has(card);
         const diff = full ? this.card(card) : { 1: this.texts.get(card) };
         return [`edit ${card}`, { c: { [card]: diff } }];
+      }
+      case "comment": {
+        if (!card) break;
+        const id = `comment-${this.nextCID++}`;
+        this.comments.get(card)?.push(id);
+        const diff = this.marked.has(card) ? this.card(card) : {};
+        diff[2] = { ...diff[2], ...comments(card, id) };
+        return [`add ${id} to ${card}`, { c: { [card]: diff } }];
       }
       case "edit column":
         column.text++;
@@ -209,6 +227,8 @@ class Server {
     "remove",
     "render",
     "edit card",
+    "comment",
+    "comment",
     "edit column",
     "edit parent",
     "edit view",
@@ -281,11 +301,22 @@ class Server {
     return {
       0: String(cid),
       1: this.texts.get(cid),
-      s: ['<b id="card-', '">', "</b>"],
+      2: { ...comments(cid), s: ['<li id="', '"></li>'] },
+      s: [
+        '<div id="card-',
+        '"><b>',
+        `</b><ul id="comments-${cid}" phx-update="stream">`,
+        "</ul></div>",
+      ],
       r: 1,
     };
   }
 }
+
+const comments = (card: number, id?: string): Diff => ({
+  k: id ? { 0: { 0: id }, kc: 1 } : { kc: 0 },
+  stream: [`${card}-0`, id ? [[id, -1, null, false]] : [], []],
+});
 
 // The server only sends the key for components if one changed.
 const withComponents = (diff: Diff, c: Diff): Diff =>
@@ -345,9 +376,7 @@ const run = async (seed: number) => {
       const [label, diff] = change();
       queue.push([label, () => view.update(diff, [])]);
     } else if (action === "lock") {
-      const els = root.querySelectorAll(
-        "section, b, li, #pool, #rows, #parent",
-      );
+      const els = root.querySelectorAll("section, b, ul, li, div");
       const el = server.pick([...els]);
       const target = [{ el, lock: true, loading: true }];
       const [ref] = view.putRef(target, "event", "click");
@@ -369,6 +398,12 @@ const run = async (seed: number) => {
     const shown = [...root.querySelectorAll(`[id="card-${cid}"]`)].map(
       (el) => `${el.closest("section, #pool")?.id}: ${el.textContent}`,
     );
+    const list = root.querySelectorAll(`#comments-${cid} > li`);
+    const found = [...list].map(({ id }) => id).join(", ");
+    const expected = server.comments.get(cid)?.join(", ");
+    if (places.length && expected !== undefined && found !== expected) {
+      problems.push(`card ${cid} has comments [${found}], not [${expected}]`);
+    }
     const valid = places.map((place) => `${place}: ${text}`);
     if (places.length === 0) {
       if (shown.length) problems.push(`card ${cid} is still in ${shown}`);

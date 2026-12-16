@@ -122,8 +122,10 @@ export default class View {
   private deferred = new Map<Element, number | null>();
   // Request a patch when a lock clears.
   private needsPatch = false;
-  // A removed component gave children back that another parent still renders.
-  private hasReleased = false;
+  // Parents that get children of removed components back. The LiveView is null.
+  private released = new Set<number | null>();
+  // Parked components that another parent has to show, see parkIfWaiting().
+  private waiting = new Set<Element>();
   private childJoins: number;
   private loaderTimer: ReturnType<typeof setTimeout> | null;
   private disconnectedTimer: ReturnType<typeof setTimeout> | null;
@@ -531,6 +533,8 @@ export default class View {
         this.parked.replaceChildren();
       }
       this.deferred.clear();
+      this.released.clear();
+      this.waiting.clear();
       this.needsPatch = false;
       this.joinCount++;
       this.joinAttempts = 0;
@@ -1160,15 +1164,62 @@ export default class View {
     return childrenAdded;
   }
 
-  // Render the children of removed components in their previous parents.
+  // Removed components gave children back to other parents that list them. Add
+  // them there. Their elements are parked, see parkIfWaiting().
   private restoreReleased(): boolean {
     let childrenAdded = false;
-    while (this.hasReleased) {
-      this.hasReleased = false;
-      if (this.renderAndPatch(null, this.el)) childrenAdded = true;
+    while (this.released.size) {
+      const restoreView = this.released.has(null);
+      this.released.clear();
+      // Only patch the LiveView if its own template lists a child. A full patch
+      // resets inputs that the update didn't touch.
+      if (restoreView && this.renderAndPatch(null, this.el)) {
+        childrenAdded = true;
+      }
       if (this.patchUnappliedComponents()) childrenAdded = true;
     }
+    // The parent may be gone by now.
+    const unused = [...this.waiting].filter((el) => {
+      if (this.parked.contains(el) && this.parkIfWaiting(el)) return false;
+      this.waiting.delete(el);
+      return this.parked.contains(el);
+    });
+    if (unused.length) {
+      unused.forEach((el) => el.remove());
+      this.afterElementsRemoved(unused, true);
+    }
     return childrenAdded;
+  }
+
+  /** Whether parents can wait for a child. If not, we don't need to search. */
+  mayHaveWaiting(): boolean {
+    return (
+      !!this.rendered && (this.rendered.moves.size > 0 || this.hasDeferred)
+    );
+  }
+
+  /**
+   * A component leaves its place on the page, but another parent lists it and can't
+   * show it yet, because it is locked or patched later. Park the element until
+   * then, as stream items and typed text only exist in the DOM. Return false if no
+   * parent waits for the component.
+   */
+  parkIfWaiting(el: Element): boolean {
+    const cid = this.componentID(el);
+    if (cid === null || el.getAttribute(PHX_VIEW_REF) !== this.id) return false;
+    if (!this.rendered!.moves.has(cid)) {
+      const owner = this.rendered!.ownerOf(cid);
+      if (owner === undefined) return false;
+      if (owner !== null) {
+        // The owner can be removed together with the child.
+        const parent = el.parentElement?.closest(`[${PHX_COMPONENT}]`);
+        if (parent && this.componentID(parent) === owner) return false;
+        if (!DOM.findComponent(this.id, owner)) return false;
+      }
+    }
+    if (!this.parked.contains(el)) this.parked.appendChild(el);
+    this.waiting.add(el);
+    return true;
   }
 
   private patchComponent(cid: number, target: Element, retry?: Set<Element>) {
@@ -3076,11 +3127,9 @@ export default class View {
       destroyedCIDs.filter((cid) => !this.rendered!.isReported(cid)),
       deferred,
     );
-    const released = this.rendered!.releaseChildren(willDestroyCIDs);
-    if (released.size) {
-      this.hasReleased = true;
-      willDestroyCIDs = willDestroyCIDs.filter((cid) => !released.has(cid));
-    }
+    this.rendered!.releaseChildren(willDestroyCIDs).forEach((owner) =>
+      this.released.add(owner),
+    );
 
     const onError = (result, cids) => {
       if (!this.isDestroyed()) {

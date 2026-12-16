@@ -345,7 +345,10 @@ export default class DOMPatch {
           if (el.getAttribute(PHX_TELEPORTED_REF)) {
             return false;
           }
-          if (this.park(el, portalComponents)) {
+          if (
+            this.park(el, portalComponents) ||
+            (view.mayHaveWaiting() && view.parkIfWaiting(el))
+          ) {
             return false;
           }
           if (this.maybePendingRemove(el)) {
@@ -670,13 +673,25 @@ export default class DOMPatch {
     );
   }
 
+  // Keep components in a removed element that another parent still has to show.
+  private parkWaiting(el: Element) {
+    if (!this.view.mayHaveWaiting() || !el.firstElementChild) return;
+    const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
+    DOM.all(el, selector, (child) => {
+      // The child can be inside of another one that we already parked.
+      if (el.contains(child)) this.view.parkIfWaiting(child);
+    });
+  }
+
   private onNodeDiscarded(el) {
     // Morphdom reports a replaced component root before detaching it.
     if (
       el instanceof Element &&
       (!el.parentNode || el === this.targetContainer)
-    )
+    ) {
       this.parkPortals(el);
+      this.parkWaiting(el);
+    }
     // nested view handling
     if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
       this.liveSocket.destroyViewByEl(el);
@@ -708,6 +723,7 @@ export default class DOMPatch {
       liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
         pendingRemoves.forEach((el) => {
           this.parkPortals(el);
+          this.parkWaiting(el);
           const child = DOM.firstPhxChild(el);
           if (child) {
             liveSocket.destroyViewByEl(child);
@@ -840,7 +856,7 @@ export default class DOMPatch {
     if (this.targetCID !== null) return;
     Array.from(this.view.parked.children).forEach((el) => {
       if (el.hasAttribute(PHX_TELEPORTED_SRC)) return;
-      if (!this.park(el)) {
+      if (!this.view.parkIfWaiting(el) && !this.park(el)) {
         el.remove();
         this.onNodeDiscarded(el);
       }

@@ -199,6 +199,9 @@ export default class Rendered {
     // they acquired it. The last parent renders the child.
     /** @type {Map<number, (number | null)[]>} */
     this.moves = new Map();
+    // The result of childrenOf() since the last diff.
+    /** @type {Map<number | null, Set<number>>} */
+    this.children = new Map();
     // Pending changes by local stream ref, see reserveStreamRef().
     this.streams = new Map();
     // Preserve the order of deferred operations across streams in the same container.
@@ -420,18 +423,6 @@ export default class Rendered {
   // Return the parents to patch first, or null to restore a child to the view.
   updateParents(diff, candidates) {
     const changed = diff[COMPONENTS];
-    // Several children may move together. Visit each parent at most once.
-    const children = new Map();
-    const childrenOf = (parent) => {
-      if (!children.has(parent)) {
-        const ids = new Set();
-        const template =
-          parent === null ? this.rendered : this.rendered[COMPONENTS][parent];
-        this.collectCIDs(template, ids, false);
-        children.set(parent, ids);
-      }
-      return children.get(parent);
-    };
     /** @type {Set<number>} */
     const destinations = new Set();
     let restoreView = false;
@@ -445,20 +436,20 @@ export default class Rendered {
         return;
       // The destination withdrew first. Restore the last remaining parent.
       const owner = this.keepParents(cid, (parent) =>
-        childrenOf(parent).has(cid),
+        this.childrenOf(parent).has(cid),
       );
       if (owner === null) restoreView = true;
       else if (owner !== undefined) destinations.add(owner);
     });
     // Only a new reference can take ownership from the current parent.
     for (const parent of candidates) {
-      for (const cid of childrenOf(parent)) {
+      for (const cid of this.childrenOf(parent)) {
         const owner = this.parentByCID.get(cid);
         if (owner === parent) continue;
         const parents = this.moves.get(cid);
         if (parents?.includes(parent)) continue;
         if (owner !== undefined) {
-          if (childrenOf(owner).has(cid)) {
+          if (this.childrenOf(owner).has(cid)) {
             this.moves.set(cid, [...(parents || [owner]), parent]);
           }
           if (parent !== null && changed?.[owner]) destinations.add(parent);
@@ -478,25 +469,63 @@ export default class Rendered {
     const owner = current[current.length - 1];
     if (owner === undefined || owner === this.parentByCID.get(cid)) return;
     this.parentByCID.set(cid, owner);
-    this.resetRender(cid);
-    this.resetRender(owner);
+    this.resetAround(
+      owner === null ? this.rendered : this.rendered[COMPONENTS][owner],
+      cid,
+    );
     return owner;
   }
 
+  // Render the roots around a child in full, so that the next patch adds the
+  // child. The child itself can still be skipped. Return whether it is there.
+  resetAround(rendered, cid) {
+    if (rendered === cid) return true;
+    if (!isObject(rendered)) return false;
+    let found = false;
+    for (const key in rendered) {
+      if (key === KEYED || /^\d+$/.test(key)) {
+        if (this.resetAround(rendered[key], cid)) found = true;
+      }
+    }
+    if (found && rendered.applied) rendered.applied = false;
+    return found;
+  }
+
   // Components left the page, for example with their stream item. The tree
-  // can't tell, as it does not contain stream items. Return the children that
-  // another parent still renders.
+  // can't tell, as it does not contain stream items. Return the parents that get
+  // a child back.
   releaseChildren(removed) {
-    const restored = new Set();
+    const owners = [];
     this.moves.forEach((parents, cid) => {
       if (!parents.some((parent) => removed.includes(parent))) return;
       const owner = this.keepParents(
         cid,
         (parent) => !removed.includes(parent),
       );
-      if (owner !== undefined) restored.add(cid);
+      if (owner !== undefined) owners.push(owner);
     });
-    return restored;
+    return owners;
+  }
+
+  // Return the parent that must render the component, or undefined if its
+  // template doesn't list it.
+  ownerOf(cid) {
+    const owner = this.parentByCID.get(cid);
+    if (owner === undefined || !this.childrenOf(owner).has(cid)) return;
+    return owner;
+  }
+
+  // Return the components that a template lists. Visit each template at most once
+  // per diff, as many children can move or leave the page together.
+  childrenOf(parent) {
+    if (!this.children.has(parent)) {
+      const cids = new Set();
+      const template =
+        parent === null ? this.rendered : this.rendered[COMPONENTS][parent];
+      this.collectCIDs(template, cids, false);
+      this.children.set(parent, cids);
+    }
+    return this.children.get(parent);
   }
 
   mergeDiff(diff) {
@@ -506,6 +535,7 @@ export default class Rendered {
     // installed afterwards is never handed the previous one's data. The join
     // is skipped: there is no previous render to compare against.
     this.mergeCount++;
+    this.children.clear();
     const bufferClass = this.bufferClass();
     this.bufferPreMerge = [
       bufferClass,

@@ -288,6 +288,186 @@ describe("applied roots", () => {
     });
   });
 
+  // Stream items and typed text only exist in the DOM. A card must keep its
+  // element, unless no parent lists it for a moment.
+  describe("a card with a stream", () => {
+    const deleteRow = {
+      4: { k: { kc: 0 }, stream: ["rows", [], ["row-item"]] },
+    };
+    const move = (cid: number, hasCard = true) => ({
+      c: { [cid]: { 0: hasCard ? 9 : "" } },
+    });
+    let card: Element;
+    let calls: string[];
+    let reported: number[];
+
+    const update = (diff: object) =>
+      view.update(JSON.parse(JSON.stringify(diff)), []);
+    const input = (id: string) =>
+      root.querySelector<HTMLInputElement>(`#${id}`)!;
+    const start = (from: string) => {
+      calls = [];
+      reported = [];
+      const log = (event: string) => () => calls.push(event);
+      (socket as any).hooks = {
+        Hook: { mounted: log("mounted"), destroyed: log("destroyed") },
+      };
+      const column = (id: string) => ({
+        0: from === id ? 9 : "",
+        s: [`<div id="${id}">`, "</div>"],
+        r: 1,
+      });
+      const items = (id: string, entries: object[], ids: string[]) => ({
+        k: { ...entries, kc: entries.length },
+        s: ['<li id="', '">', "</li>"],
+        stream: [id, ids.map((id) => [id, -1, null, false]).reverse(), []],
+      });
+      update({
+        0: from === "list" ? 9 : "",
+        1: 5,
+        2: 2,
+        3: 4,
+        4: items("rows", [{ 0: "row-item", 1: 1 }], ["row-item"]),
+        s: [
+          '<input id="draft"><div id="list">',
+          "</div>",
+          "",
+          "",
+          '<ul id="rows" phx-update="stream">',
+          "</ul>",
+        ],
+        c: {
+          1: column("row"),
+          2: column("column"),
+          3: column("nested"),
+          4: { 0: 3, s: ["<main>", "</main>"], r: 1 },
+          5: column("origin"),
+          9: {
+            0: items(
+              "9-0",
+              [
+                { 0: "a", 1: "a" },
+                { 0: "b", 1: 10 },
+              ],
+              ["a", "b"],
+            ),
+            s: [
+              '<div id="card" phx-hook="Hook"><input id="text"><ul id="comments" phx-update="stream">',
+              "</ul></div>",
+            ],
+            r: 1,
+          },
+          10: name("b", ""),
+        },
+      });
+      card = root.querySelector("#card")!;
+      calls.length = 0;
+      input("text").value = "typed";
+      jest
+        .spyOn(view, "pushWithReply")
+        .mockImplementation((_ref, _event, payload: any) => {
+          reported.push(...payload.cids);
+          return new Promise(() => {});
+        });
+    };
+    const expectKept = (parent: string) => {
+      expect(root.querySelector(`#${parent} > #card`)).toBe(card);
+      expect(root.querySelectorAll("#card")).toHaveLength(1);
+      expect(root.querySelector("#comments")!.textContent).toBe("ab");
+      expect(input("text").value).toBe("typed");
+      expect(calls).toEqual([]);
+      expect(reported).not.toContain(9);
+      expect(reported).not.toContain(10);
+      expect(view.parked.children).toHaveLength(0);
+    };
+
+    describe.each(["origin", "list"])("returns to the %s", (from) => {
+      test.each<[string, number, object]>([
+        ["new column removes it", 2, move(2, false)],
+        ["view removes the new column", 2, { 2: "" }],
+        ["stream item with the new column is deleted", 1, deleteRow],
+        ["component removes the new column", 3, { c: { 4: { 0: "" } } }],
+      ])("if the %s", (_name, to, remove) => {
+        start(from);
+        update(move(to));
+        update(remove);
+        expectKept(from);
+      });
+    });
+
+    test("several cards return to different parents at once", () => {
+      const columns = ["a", "b", "new"];
+      update({
+        0: 1,
+        1: 2,
+        2: 3,
+        s: ["", "", "", ""],
+        c: {
+          ...Object.fromEntries(
+            columns.map((id, i) => [
+              i + 1,
+              {
+                0: {
+                  k: i < 2 ? { 0: { 0: i + 11 }, kc: 1 } : { kc: 0 },
+                  s: ["", ""],
+                },
+                s: [`<div id="${id}">`, "</div>"],
+                r: 1,
+              },
+            ]),
+          ),
+          11: name("11", 'id="card-11"'),
+          12: name("12", 'id="card-12"'),
+        },
+      });
+      const cards = ["#card-11", "#card-12"].map((id) =>
+        root.querySelector(id),
+      );
+      update({ c: { 3: { 0: { k: { 0: { 0: 11 }, 1: { 0: 12 }, kc: 2 } } } } });
+      expect(root.querySelector("#new")!.children).toHaveLength(2);
+      update({ 2: "" });
+      expect(root.querySelector("#a > #card-11")).toBe(cards[0]);
+      expect(root.querySelector("#b > #card-12")).toBe(cards[1]);
+    });
+
+    test("only patches the component that gets the card back", () => {
+      start("origin");
+      update(move(3));
+      input("draft").value = "unsent";
+      update({ c: { 4: { 0: "" } } });
+      expectKept("origin");
+      expect(input("draft").value).toBe("unsent");
+    });
+
+    test.each([
+      ["column", 2],
+      ["row", 1],
+    ])("moves to a locked %s, and the old one removes it", (to, cid) => {
+      start("origin");
+      const ref = view.ref;
+      const el = root.querySelector(`#${to}`)!;
+      view.putRef([{ el, lock: true, loading: true }], "event", "click");
+      update(move(cid));
+      update(move(5, false));
+      expect(root.querySelector("#card")).toBeNull();
+      view.undoRefs(ref, "event");
+      expectKept(to);
+    });
+
+    test("is destroyed if the locked column disappears as well", () => {
+      start("origin");
+      const el = root.querySelector("#column")!;
+      view.putRef([{ el, lock: true, loading: true }], "event", "click");
+      update(move(2));
+      update(move(5, false));
+      expect(reported).not.toContain(9);
+      update({ 2: "" });
+      expect(reported).toEqual(expect.arrayContaining([2, 9, 10]));
+      expect(calls).toEqual(["destroyed"]);
+      expect(view.parked.children).toHaveLength(0);
+    });
+  });
+
   test("a component in a stream item returns a card and updates its own content", () => {
     const column = (text: string, hasCard: boolean) => ({
       0: text,
