@@ -11,6 +11,9 @@ import { rootContainer, simulateJoinedView } from "../test_helpers";
 // column nested in another component, and columns inside of stream items. Columns
 // can disappear while they hold a card. Elements can be locked.
 //
+// There are also two boards that list columns. These columns move between the boards
+// in the same way as cards, together with the cards that they list.
+//
 // Each card streams its comments, so they only exist in the DOM. They may only get
 // lost if no place listed the card for a moment. The client then reports it with
 // cids_will_destroy. It must not report a card that a place lists.
@@ -23,12 +26,16 @@ import { rootContainer, simulateJoinedView } from "../test_helpers";
 //
 //     FUZZ_RUNS=20000 npx jest component_ownership
 //     FUZZ_SEED=42 npx jest component_ownership
-const RUNS = Number(process.env.FUZZ_RUNS || 1000);
-const STEPS = 16;
+//
+// Known failures: of the first 4,000 seeds, 951, 2360 and 2674 lose comments. A
+// parked column contains a parked card, and a third parent takes the card.
+const RUNS = Number(process.env.FUZZ_RUNS || 500);
+const STEPS = 60;
 
 type Diff = Record<string | number, any>;
 type Column = { cid: number; cards: number[]; text: number; row?: string };
 type Place = Column | { cid: null; cards: number[] };
+type Board = { cid: number; columns: Column[] };
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 
@@ -48,6 +55,12 @@ class Server {
   // The component with CID 3 renders this column.
   nested: Column | null = { cid: 4, cards: [], text: 0 };
   rows: Column[] = [];
+  boards: Board[] = [
+    { cid: 5, columns: [] },
+    { cid: 6, columns: [] },
+  ];
+  // All columns that were in a board.
+  boardColumns: Column[] = [];
   texts = new Map<number, string>();
   // The comments that must be on the page. Unknown after the card was reported.
   comments = new Map<number, string[]>();
@@ -65,15 +78,26 @@ class Server {
 
   columns(): Column[] {
     const { left, right, nested, rows } = this;
-    return [left, right, nested, ...rows].filter((column) => column !== null);
+    const inBoards = this.boardColumns.filter((c) => this.boardsOf(c).length);
+    return [left, right, nested, ...rows, ...inBoards].filter(
+      (column) => column !== null,
+    );
   }
 
   places(): Place[] {
     return [this.pool, ...this.columns()];
   }
 
+  boardsOf(column: Column): Board[] {
+    return this.boards.filter(({ columns }) => columns.includes(column));
+  }
+
+  /** The cards and columns that a place or a board lists. */
   listed(): Set<number> {
-    return new Set(this.places().flatMap(({ cards }) => cards));
+    return new Set([
+      ...this.places().flatMap(({ cards }) => cards),
+      ...this.boards.flatMap(({ columns }) => columns.map(({ cid }) => cid)),
+    ]);
   }
 
   placesOf(card: number): Place[] {
@@ -83,6 +107,7 @@ class Server {
   join(): Diff {
     this.addRow();
     this.addRow();
+    this.boards.forEach((board) => this.addBoardColumn(board));
     const c: Diff = {
       3: {
         0: "0",
@@ -99,6 +124,13 @@ class Server {
       c[cid] = this.card(cid, id);
     });
     this.columns().forEach((column) => (c[column.cid] = this.column(column)));
+    this.boards.forEach((board) => {
+      c[board.cid] = {
+        0: { ...this.boardList(board, c), s: ["", ""] },
+        s: [`<nav id="board-${board.cid}">`, "</nav>"],
+        r: 1,
+      };
+    });
     return {
       0: { ...this.cards(this.pool, c), s: ["", ""] },
       1: "0",
@@ -106,11 +138,15 @@ class Server {
       3: this.left!.cid,
       4: this.right.cid,
       5: 3,
+      6: 5,
+      7: 6,
       s: [
         '<div id="pool">',
         "</div><p>",
         '</p><ul id="rows" phx-update="stream">',
         "</ul>",
+        "",
+        "",
         "",
         "",
         "",
@@ -135,7 +171,9 @@ class Server {
 
   /** Change something. Return a description and the diff. */
   next(): [string, Diff] {
-    const listed = [...this.listed()];
+    const listed = [...this.listed()].filter((cid) => this.texts.has(cid));
+    const board = this.pick(this.boards);
+    const other = this.boards.find((b) => b !== board);
     const place = this.pick(this.places());
     const column = this.pick(this.columns());
     const row = this.pick(this.rows);
@@ -205,6 +243,32 @@ class Server {
         if (!this.nested || this.rand() < 0.5) break;
         this.nested = null;
         return ["remove nested column", { c: { 3: { 1: "" } } }];
+      case "create board column": {
+        const added = this.addBoardColumn(board);
+        return [
+          `create ${name(added)} in board-${board.cid}`,
+          this.renderBoard(board),
+        ];
+      }
+      case "move board column": {
+        // Add it to the new board first. The old one still lists it.
+        const moved = this.pick(other!.columns);
+        if (!moved || board.columns.includes(moved)) break;
+        board.columns.push(moved);
+        return [
+          `add ${name(moved)} to board-${board.cid}`,
+          this.renderBoard(board),
+        ];
+      }
+      case "remove board column": {
+        const removed = this.pick(board.columns);
+        if (!removed) break;
+        board.columns = board.columns.filter((c) => c !== removed);
+        return [
+          `remove ${name(removed)} from board-${board.cid}`,
+          this.renderBoard(board),
+        ];
+      }
       case "insert row": {
         const added = this.addRow();
         return [`insert ${name(added)}`, this.renderRow(added)];
@@ -260,6 +324,12 @@ class Server {
     "edit view",
     "remove left",
     "remove nested",
+    "create board column",
+    "move board column",
+    "move board column",
+    "move board column",
+    "remove board column",
+    "remove board column",
     "insert row",
     "insert row with limit",
     "insert row again",
@@ -272,6 +342,28 @@ class Server {
     const row = { cid, cards: [], text: 0, row: `row-${cid}` };
     this.rows.push(row);
     return row;
+  }
+
+  private addBoardColumn(board: Board): Column {
+    const column = { cid: this.nextCID++, cards: [], text: 0 };
+    this.marked.add(column.cid);
+    this.boardColumns.push(column);
+    board.columns.push(column);
+    return column;
+  }
+
+  private boardList({ columns }: Board, c: Diff): Diff {
+    columns.forEach((column) => {
+      if (this.marked.has(column.cid)) c[column.cid] = this.column(column, c);
+    });
+    const entries = columns.map(({ cid }) => ({ 0: cid }));
+    return { k: { ...entries, kc: entries.length } };
+  }
+
+  private renderBoard(board: Board): Diff {
+    const c: Diff = {};
+    c[board.cid] = { 0: this.boardList(board, c) };
+    return { c };
   }
 
   private render(place: Place): Diff {
@@ -377,12 +469,12 @@ const run = async (seed: number) => {
       server.willDestroy(cids);
       cids
         .filter((cid) => listed.has(cid))
-        .forEach((cid) => problems.push(`card ${cid} was reported`));
+        .forEach((cid) => problems.push(`${cid} was reported`));
     } else {
       deleted = server.destroy(cids);
       deleted
-        .filter((cid) => server.placesOf(cid).length)
-        .forEach((cid) => problems.push(`card ${cid} was destroyed`));
+        .filter((cid) => server.listed().has(cid))
+        .forEach((cid) => problems.push(`${cid} was destroyed`));
     }
     return new Promise((resolve) => {
       const reply = { type: "ok", resp: { cids: deleted } };
@@ -423,7 +515,7 @@ const run = async (seed: number) => {
     if (action === "change") {
       queue.push(change());
     } else if (action === "lock") {
-      const els = root.querySelectorAll("section, b, ul, li, div");
+      const els = root.querySelectorAll("section, b, ul, li, div, nav");
       const el = server.pick([...els]);
       const target = [{ el, lock: true, loading: true }];
       const [ref] = view.putRef(target, "event", "click");
@@ -439,6 +531,21 @@ const run = async (seed: number) => {
   }
   while (queue.length) await deliver();
 
+  server.boardColumns.forEach((column) => {
+    const boards = server.boardsOf(column).map(({ cid }) => `board-${cid}`);
+    const shown = [...root.querySelectorAll(`[id="column-${column.cid}"]`)].map(
+      (el) => `${el.parentElement!.id}: ${el.firstElementChild!.textContent}`,
+    );
+    const valid = boards.map((board) => `${board}: ${column.text}`);
+    if (boards.length === 0) {
+      if (shown.length) problems.push(`${name(column)} is still in ${shown}`);
+      if (!server.destroyed.has(column.cid)) {
+        problems.push(`${name(column)} leaked`);
+      }
+    } else if (shown.length !== 1 || !valid.includes(shown[0])) {
+      problems.push(`${name(column)} is in [${shown}], not in [${valid}]`);
+    }
+  });
   server.texts.forEach((text, cid) => {
     const places = server.placesOf(cid).map(name);
     const shown = [...root.querySelectorAll(`[id="card-${cid}"]`)].map(

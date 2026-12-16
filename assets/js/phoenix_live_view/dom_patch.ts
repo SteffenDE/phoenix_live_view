@@ -670,16 +670,6 @@ export default class DOMPatch {
     );
   }
 
-  // Keep components in a removed element that another parent still has to show.
-  private parkWaiting(el: Element) {
-    if (!el.firstElementChild) return;
-    const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
-    DOM.all(el, selector, (child) => {
-      // The child can be inside of another one that we already parked.
-      if (el.contains(child)) this.view.parkIfWaiting(child);
-    });
-  }
-
   private onNodeDiscarded(el) {
     // Morphdom reports a replaced component root before detaching it.
     if (
@@ -687,7 +677,7 @@ export default class DOMPatch {
       (!el.parentNode || el === this.targetContainer)
     ) {
       this.parkPortals(el);
-      this.parkWaiting(el);
+      this.view.parkWaiting(el);
     }
     // nested view handling
     if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
@@ -720,7 +710,7 @@ export default class DOMPatch {
       liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
         pendingRemoves.forEach((el) => {
           this.parkPortals(el);
-          this.parkWaiting(el);
+          this.view.parkWaiting(el);
           const child = DOM.firstPhxChild(el);
           if (child) {
             liveSocket.destroyViewByEl(child);
@@ -856,6 +846,7 @@ export default class DOMPatch {
       if (!this.view.parkIfWaiting(el) && !this.park(el)) {
         el.remove();
         this.onNodeDiscarded(el);
+        this.view.destroyChildViews(el);
       }
     });
   }
@@ -944,11 +935,7 @@ export default class DOMPatch {
         portals.delete(id);
         wrapper.remove();
         this.parkPortals(wrapper);
-        [wrapper, ...DOM.all(wrapper, "*")].forEach((el) => {
-          if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
-            this.liveSocket.destroyViewByEl(el);
-          }
-        });
+        this.view.destroyChildViews(wrapper);
         removed.push(wrapper);
       }
     });

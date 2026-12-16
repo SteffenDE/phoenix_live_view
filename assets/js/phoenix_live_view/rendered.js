@@ -492,17 +492,18 @@ export default class Rendered {
   }
 
   // Components left the page, for example with their stream item. The tree
-  // can't tell, as it does not contain stream items. Return the parents that get
-  // a child back.
+  // can't tell, as it does not contain stream items. Return the children that go
+  // back to another parent, and this parent.
   releaseChildren(removed) {
-    const owners = [];
+    /** @type {Map<number, number | null>} */
+    const owners = new Map();
     this.moves.forEach((parents, cid) => {
       if (!parents.some((parent) => removed.includes(parent))) return;
       const owner = this.keepParents(
         cid,
         (parent) => !removed.includes(parent),
       );
-      if (owner !== undefined) owners.push(owner);
+      if (owner !== undefined) owners.set(cid, owner);
     });
     return owners;
   }

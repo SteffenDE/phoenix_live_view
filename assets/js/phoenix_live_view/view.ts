@@ -1168,29 +1168,62 @@ export default class View {
   // them there. Their elements are parked, see parkIfWaiting().
   private restoreReleased(): boolean {
     let childrenAdded = false;
-    while (this.released.size) {
-      const restoreView = this.released.has(null);
-      this.released.clear();
-      // Only patch the LiveView if its own template lists a child. A full patch
-      // resets inputs that the update didn't touch.
-      if (restoreView && this.renderAndPatch(null, this.el)) {
-        childrenAdded = true;
+    do {
+      while (this.released.size) {
+        const restoreView = this.released.has(null);
+        this.released.clear();
+        // Only patch the LiveView if its own template lists a child. A full patch
+        // resets inputs that the update didn't touch.
+        if (restoreView && this.renderAndPatch(null, this.el)) {
+          childrenAdded = true;
+        }
+        if (this.patchUnappliedComponents()) childrenAdded = true;
       }
-      if (this.patchUnappliedComponents()) childrenAdded = true;
-    }
-    // The parent may be gone by now, or it shows the component with a new root.
-    const unused = [...this.waiting].filter((el) => {
-      const isShown = DOM.findComponent(this.id, this.componentID(el)!);
-      if (!isShown && this.parked.contains(el) && this.parkIfWaiting(el))
-        return false;
-      this.waiting.delete(el);
-      return this.parked.contains(el);
-    });
-    if (unused.length) {
-      unused.forEach((el) => el.remove());
-      this.afterElementsRemoved(unused, true);
-    }
+      // Removing a parked component can release its own children.
+      this.discardUnused();
+    } while (this.released.size);
     return childrenAdded;
+  }
+
+  // Remove parked components if no parent waits for them anymore. The parent may be
+  // gone, or it shows the component with a new root.
+  private discardUnused() {
+    const unused = [...this.waiting].filter((el) => {
+      if (this.parked.contains(el)) {
+        const isShown = DOM.findComponent(this.id, this.componentID(el)!);
+        if (isShown || !this.parkIfWaiting(el)) return true;
+      } else {
+        this.waiting.delete(el);
+      }
+      return false;
+    });
+    if (unused.length === 0) return;
+    unused.forEach((el) => {
+      this.waiting.delete(el);
+      el.remove();
+      this.parkWaiting(el);
+      this.destroyChildViews(el);
+    });
+    this.afterElementsRemoved(unused, true);
+  }
+
+  /** Destroy all nested LiveViews in a removed element. */
+  destroyChildViews(el: Element) {
+    [el, ...DOM.all(el, "*")].forEach((child) => {
+      if (DOM.isPhxChild(child) || DOM.isPhxSticky(child)) {
+        this.liveSocket.destroyViewByEl(child);
+      }
+    });
+  }
+
+  /** Park components in a removed element that another parent still has to show. */
+  parkWaiting(el: Element) {
+    if (!el.firstElementChild) return;
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    DOM.all(el, selector, (child) => {
+      // The child can be inside of another one that we already parked.
+      if (el.contains(child)) this.parkIfWaiting(child);
+    });
   }
 
   /**
@@ -1214,7 +1247,13 @@ export default class View {
         ? this.componentID(parent) === owner
         : owner === null && el.isConnected;
       if (isInOwner) return false;
-      if (owner !== null && !DOM.findComponent(this.id, owner)) return false;
+      // The owner can wait for a lock itself, so it may not be on the page.
+      if (
+        owner !== null &&
+        this.missingComponents([owner], this.hasDeferred).length > 0
+      ) {
+        return false;
+      }
     }
     if (!this.parked.contains(el)) this.parked.appendChild(el);
     this.waiting.add(el);
@@ -3126,9 +3165,9 @@ export default class View {
       destroyedCIDs.filter((cid) => !this.rendered!.isReported(cid)),
       deferred,
     );
-    this.rendered!.releaseChildren(willDestroyCIDs).forEach((owner) =>
-      this.released.add(owner),
-    );
+    const released = this.rendered!.releaseChildren(willDestroyCIDs);
+    released.forEach((owner) => this.released.add(owner));
+    willDestroyCIDs = willDestroyCIDs.filter((cid) => !released.has(cid));
 
     const onError = (result, cids) => {
       if (!this.isDestroyed()) {

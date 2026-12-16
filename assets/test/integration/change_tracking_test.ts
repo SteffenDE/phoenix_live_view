@@ -501,6 +501,153 @@ describe("applied roots", () => {
     });
   });
 
+  // A column moves between two boards, together with the card that it took from
+  // the list. The list still has the card.
+  describe("a column with a card moves to a locked board", () => {
+    const board = (cid: number, hasColumn: boolean) => ({
+      c: { [cid]: { 0: hasColumn ? 5 : "" } },
+    });
+    const takeCard = (cid: number) => ({ c: { [cid]: { 0: 9 } } });
+    let card: Element;
+    let child: Element;
+    let teleported: Element;
+    let destroyedViews: string[];
+    let reported: number[];
+    let ack: () => void;
+
+    const update = (diff: object) =>
+      view.update(JSON.parse(JSON.stringify(diff)), []);
+
+    beforeEach(() => {
+      const target = document.createElement("div");
+      target.id = "target";
+      document.body.appendChild(target);
+      const parent = (tag: string, id: string, cid: number | "" = "") => ({
+        0: cid,
+        s: [`<${tag} id="${id}">`, `</${tag}>`],
+        r: 1,
+      });
+      jest.spyOn(view, "joinNewChildren").mockImplementation(() => {});
+      update({
+        0: 9,
+        1: 1,
+        2: 2,
+        3: 6,
+        s: ['<div id="list">', "</div>", "", "", ""],
+        c: {
+          1: parent("div", "a", 5),
+          2: parent("div", "b"),
+          5: parent("section", "column"),
+          6: parent("section", "other"),
+          9: {
+            0: {
+              k: { 0: { 0: "comment" }, kc: 1 },
+              s: ['<li id="', '"></li>'],
+              stream: ["9-0", [["comment", -1, null, false]], []],
+            },
+            s: [
+              '<div id="card"><ul id="comments" phx-update="stream">',
+              '</ul><div id="child" data-phx-session="s" data-phx-static="" data-phx-parent-id="root"></div><template id="portal" data-phx-portal="#target"><p id="teleported"></p></template></div>',
+            ],
+            r: 1,
+          },
+        },
+      });
+      card = root.querySelector("#card")!;
+      child = root.querySelector("#child")!;
+      teleported = document.querySelector("#target > #teleported")!;
+      destroyedViews = [];
+      jest
+        .spyOn(socket, "destroyViewByEl")
+        .mockImplementation((el: any) => destroyedViews.push(el.id));
+      reported = [];
+      jest
+        .spyOn(view, "pushWithReply")
+        .mockImplementation((_ref, _event, payload: any) => {
+          reported.push(...payload.cids);
+          return new Promise(() => {});
+        });
+      update(takeCard(5));
+      const ref = view.ref;
+      const el = root.querySelector("#b")!;
+      view.putRef([{ el, lock: true, loading: true }], "event", "click");
+      ack = () => view.undoRefs(ref, "event");
+    });
+
+    const expectCard = (parent: string) => {
+      expect(root.querySelector(`#${parent} > #card`)).toBe(card);
+      expect(root.querySelector("#card #comment")).not.toBeNull();
+      expect(root.querySelector("#child")).toBe(child);
+      expect(document.querySelector("#target > #teleported")).toBe(teleported);
+      expect(destroyedViews).toEqual([]);
+      expect(reported).not.toContain(9);
+      expect(view.parked.children).toHaveLength(0);
+    };
+
+    test("and stays there", () => {
+      update(board(2, true));
+      update(board(1, false));
+      ack();
+      expectCard("column");
+    });
+
+    test("and the board removes it before the ack", () => {
+      update(board(2, true));
+      update(board(1, false));
+      update(board(2, false));
+      ack();
+      expectCard("list");
+      expect(root.querySelector("#column")).toBeNull();
+      expect(reported).toEqual([5]);
+    });
+
+    test("and another column takes the card and gives it back", () => {
+      update(board(2, true));
+      update(board(1, false));
+      update(takeCard(6));
+      update({ 0: "" });
+      update({ c: { 6: { 0: "" } } });
+      ack();
+      expectCard("column");
+    });
+
+    test("and everything is removed before the ack", () => {
+      update(board(2, true));
+      update(board(1, false));
+      update({ 0: "" });
+      expect(destroyedViews).toEqual([]);
+      update(board(2, false));
+      ack();
+      expect(root.querySelector("#card")).toBeNull();
+      expect(document.querySelector("#teleported")).toBeNull();
+      expect(destroyedViews).toContain("child");
+      expect(reported).toEqual(expect.arrayContaining([5, 9]));
+      expect(view.parked.children).toHaveLength(0);
+    });
+  });
+
+  test("destroy a nested LiveView if its element moves into a lock and is removed", () => {
+    const item =
+      '<div id="item"><div id="child" data-phx-session="s" data-phx-static="" data-phx-parent-id="root"></div></div>';
+    jest.spyOn(view, "joinNewChildren").mockImplementation(() => {});
+    view.update(
+      { 0: item, 1: "", s: ["<main>", '</main><div id="lock">', "</div>"] },
+      [],
+    );
+    const destroy = jest
+      .spyOn(socket, "destroyViewByEl")
+      .mockImplementation(() => {});
+    const ref = view.ref;
+    const child = root.querySelector("#child");
+    const el = root.querySelector("#lock")!;
+    view.putRef([{ el, lock: true, loading: true }], "event", "click");
+    view.update({ 0: "", 1: item }, []);
+    expect(destroy).not.toHaveBeenCalled();
+    view.update({ 1: "" }, []);
+    view.undoRefs(ref, "event");
+    expect(destroy).toHaveBeenCalledWith(child);
+  });
+
   // The parent still lists the component, but the old element must not be kept.
   describe.each(["nothing", "a lock", "a move"])(
     "a component gets a new root while %s is pending",
