@@ -2188,6 +2188,10 @@ defmodule Phoenix.LiveView do
   contains a LiveComponent. If the new stream inserts the item first, and the old
   stream inserts it again before it deletes it, the client can remove the item or
   its LiveComponent from the new stream.
+
+  If the old stream deletes the item in an earlier update, the item is not on the page
+  for a moment. A LiveComponent in the item keeps its state, but streams inside of the
+  LiveComponent lose their items. Change both streams in the same callback to keep them.
   """
   @spec stream_insert(
           socket :: Socket.t(),
