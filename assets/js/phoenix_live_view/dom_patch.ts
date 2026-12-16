@@ -12,6 +12,7 @@ import {
   PHX_UPDATE,
   PHX_PATCH_FOCUSED,
   PHX_STREAM,
+  PHX_STREAM_ID,
   PHX_STREAM_REF,
   PHX_VIEWPORT_TOP,
   PHX_VIEWPORT_BOTTOM,
@@ -760,8 +761,10 @@ export default class DOMPatch {
         const magicID = el.getAttribute(PHX_MAGIC_ID);
         if (magicID) this.deferredIDs.add(magicID);
         if (el.id) this.deferredIDs.add(el.id);
-        if (el instanceof HTMLTemplateElement) {
+        // A template in SVG or MathML has no HTML template content.
+        if (el.hasAttribute(PHX_STREAM_ID)) {
           this.streamPatch.deferMarker(el);
+        } else if (el instanceof HTMLTemplateElement) {
           visit(el.content);
         }
       });

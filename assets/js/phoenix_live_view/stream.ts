@@ -392,7 +392,6 @@ export class StreamPatch {
   }
 
   private marker(el: Element) {
-    if (!(el instanceof HTMLTemplateElement)) return;
     const ref = el.getAttribute(PHX_STREAM_ID);
     if (ref === null) return;
     el.remove();
@@ -401,7 +400,7 @@ export class StreamPatch {
     }
   }
 
-  deferMarker(el: HTMLTemplateElement) {
+  deferMarker(el: Element) {
     const stream = this.marker(el);
     if (stream) this.deferred.add(stream);
   }

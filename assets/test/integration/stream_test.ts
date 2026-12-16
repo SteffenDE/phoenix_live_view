@@ -61,6 +61,26 @@ describe("streams", () => {
     document.body.innerHTML = "";
   });
 
+  test.each([
+    ["svg", "circle"],
+    ["math", "mi"],
+  ])("consume empty stream markers inside %s", (parent, tag) => {
+    const errors = jest.spyOn(view, "logError").mockImplementation(() => {});
+    update({
+      0: { ...stream("0", [["a"], ["b"]]), s: [`<${tag} id="`, `"></${tag}>`] },
+      s: [`<${parent} id="items" phx-update="stream">`, `</${parent}>`],
+    });
+    update({ 0: stream("0", [], ["a"]) });
+    expect(ids("#items")).toBe("b");
+    const ref = view.ref;
+    view.putRef([{ el: find("#items"), lock: true }], "event", "click");
+    update({ 0: stream("0", [], [], true) });
+    expect(ids("#items")).toBe("b");
+    view.undoRefs(ref, "event");
+    expect(find("#items").children).toHaveLength(0);
+    expect(errors).not.toHaveBeenCalled();
+  });
+
   test("disjoint filters of one stream keep their own rows on join and reset", () => {
     // Both comprehensions use the same ref, with opposite :if filters.
     const rendered = {

@@ -750,7 +750,7 @@ const DOM = {
         if (!("id" in childNode) || !childNode.id) {
           // StreamPatch consumes the marker even when there are no rows.
           if (
-            childNode instanceof HTMLTemplateElement &&
+            childNode instanceof Element &&
             childNode.hasAttribute(PHX_STREAM_ID)
           )
             return;
