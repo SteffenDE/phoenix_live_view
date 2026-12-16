@@ -247,7 +247,12 @@ export default class DOMPatch {
           // A component patch only indexes its own subtree. Reuse a component
           // moving from behind a lock, as a full patch would. Two nodes with
           // the same key would confuse the next full patch.
-          if (this.targetCID !== null && el.hasAttribute(PHX_COMPONENT)) {
+          const firstMount = view.componentMounted(el);
+          if (
+            this.targetCID !== null &&
+            !firstMount &&
+            el.hasAttribute(PHX_COMPONENT)
+          ) {
             const existing = this.findInLocks(el);
             if (existing) {
               el.replaceWith(existing);
@@ -359,6 +364,8 @@ export default class DOMPatch {
           return true;
         },
         onElUpdated: (el) => {
+          // A join or a keyed replacement can reuse an existing element.
+          view.componentMounted(el);
           if (DOM.isNowTriggerFormExternal(el, phxTriggerExternal)) {
             externalFormTriggered = el;
           }

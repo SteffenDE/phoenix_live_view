@@ -1132,7 +1132,7 @@ describe("locked elements", () => {
       const ref = lock("#lock");
       const query = jest.spyOn(document, "querySelector");
       const walk = jest.spyOn(view.rendered, "reachableCIDs");
-      // The deferred button update triggers a check of all components.
+      // The button update cannot orphan any of the mounted components.
       update({ 1: "1" });
       expect(query).not.toHaveBeenCalled();
       ack(ref);
@@ -1142,6 +1142,28 @@ describe("locked elements", () => {
       expect(query).not.toHaveBeenCalled();
       expect(walk).not.toHaveBeenCalled();
       query.mockRestore();
+    });
+
+    test("a locked component update skips the search for removed components", () => {
+      startComponents({
+        0: 1,
+        1: 2,
+        s: ["", "", ""],
+        c: { 1: component("a", "old"), 2: component("b", "other") },
+      });
+      const queries = jest.spyOn(document, "querySelectorAll");
+      try {
+        const ref = lock("#a");
+        update({ c: { 1: { 0: "new" } } });
+        ack(ref);
+        expect(find("#a").textContent).toBe("new");
+        expect(queries).not.toHaveBeenCalledWith(
+          `[data-phx-view="${view.id}"][data-phx-component]`,
+        );
+        expect(pushed).toEqual([]);
+      } finally {
+        queries.mockRestore();
+      }
     });
 
     test("don't report a component that moves into a lock", () => {

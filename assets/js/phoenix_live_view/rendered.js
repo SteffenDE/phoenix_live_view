@@ -188,6 +188,12 @@ export default class Rendered {
     this.magicId = 0;
     // Roots rendered in full during the current patch.
     this.emitted = [];
+    /**
+     * Components without a DOM root. A lock can delay their first appearance
+     * or their return after removal, so no discard callback will see them.
+     * @type {Set<number>}
+     */
+    this.unmountedCIDs = new Set();
     // Pending changes by local stream ref, see reserveStreamRef().
     this.streams = new Map();
     // Preserve the order of deferred operations across streams in the same container.
@@ -277,13 +283,10 @@ export default class Rendered {
     this.emitted.length = 0;
   }
 
-  /**
-   * Return all known component IDs. The server can remove a deferred component
-   * before it reaches the DOM, so the view cannot rely on DOM removal callbacks
-   * alone.
-   */
-  allCIDs() {
-    return Object.keys(this.rendered[COMPONENTS]).map(Number);
+  // A component may return behind a lock before the server confirms its
+  // destruction. A delayed removal can also refer to an already pruned CID.
+  markUnmounted(cid) {
+    if (this.rendered[COMPONENTS][cid]) this.unmountedCIDs.add(cid);
   }
 
   // Avoid sending cids_will_destroy twice for the same component. The server can
@@ -422,6 +425,7 @@ export default class Rendered {
     const newc = diff[COMPONENTS];
     const cache = {};
     delete diff[COMPONENTS];
+    if (diff[STATIC] !== undefined) this.unmountedCIDs.clear();
     this.rendered = this.mutableMerge(this.rendered, diff);
     this.rendered[COMPONENTS] = this.rendered[COMPONENTS] || {};
 
@@ -433,6 +437,7 @@ export default class Rendered {
       }
 
       for (const cid in newc) {
+        if (!oldc[cid]) this.unmountedCIDs.add(Number(cid));
         // Keep the cids_will_destroy mark, also if the server sends a full
         // render. If the render arrives before the reply, the server marked the
         // component after it rendered it, and waits for cids_destroyed. Only a
@@ -618,7 +623,10 @@ export default class Rendered {
   }
 
   pruneCIDs(cids) {
-    cids.forEach((cid) => delete this.rendered[COMPONENTS][cid]);
+    cids.forEach((cid) => {
+      delete this.rendered[COMPONENTS][cid];
+      this.unmountedCIDs.delete(cid);
+    });
     this.streams.forEach(({ cid }, ref) => {
       if (cids.includes(cid)) this.streams.delete(ref);
     });

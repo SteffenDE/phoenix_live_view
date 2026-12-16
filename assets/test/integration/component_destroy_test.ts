@@ -51,6 +51,7 @@ describe("destroying components", () => {
     expect(sent()[1]).toEqual(["cids_destroyed", [1]]);
     await reply(pushes[1], { cids: [1] });
     expect(view.rendered.get().c[1]).toBeUndefined();
+    expect(view.rendered.unmountedCIDs.size).toBe(0);
   });
 
   test("keeps a component that is back in the DOM after the reply", async () => {
@@ -186,6 +187,7 @@ describe("destroying components", () => {
       expect(document.getElementById("item")).toBeNull();
       view.undoRefs(ref, "slow");
       expect(document.getElementById("item")).not.toBeNull();
+      expect(view.rendered.unmountedCIDs.size).toBe(0);
       // the view can still render
       update({ 1: "1" });
       expect(document.querySelector("p")!.textContent).toBe("1");

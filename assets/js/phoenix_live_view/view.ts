@@ -1097,10 +1097,11 @@ export default class View {
         this.deferred.delete(lock);
       }
     });
-    // Check the previous state too. A patch can remove a locked subtree before its
-    // deferred components ever reach the DOM.
-    if (needsPatch || hadDeferred || this.hasDeferred) {
-      this.maybePushComponentsDestroyed(this.rendered!.allCIDs(), true);
+    // Mounted components report removals through afterElementsRemoved. A
+    // deferred component can disappear before it ever gets a DOM element.
+    const { unmountedCIDs } = this.rendered!;
+    if (unmountedCIDs.size && (needsPatch || hadDeferred || this.hasDeferred)) {
+      this.maybePushComponentsDestroyed([...unmountedCIDs], true);
     }
 
     this.liveSocket.dispatchEvents(events);
@@ -1976,6 +1977,15 @@ export default class View {
 
   isAcked(ref) {
     return this.lastAckRef !== null && this.lastAckRef >= ref;
+  }
+
+  // Return true if this component had no previous element to move.
+  componentMounted(el: Element): boolean {
+    const unmounted = this.rendered?.unmountedCIDs;
+    if (!unmounted?.size || el.getAttribute(PHX_VIEW_REF) !== this.id)
+      return false;
+    const cid = this.componentID(el);
+    return cid !== null && unmounted.delete(cid);
   }
 
   componentID(el): number | null {
@@ -3016,6 +3026,7 @@ export default class View {
         .map((el) => this.componentID(el)),
     );
     const missing = cids.filter((cid) => !shown.has(cid));
+    missing.forEach((cid) => this.rendered!.markUnmounted(cid));
     if (missing.length === 0 || !deferred) return missing;
     const reachable = this.rendered!.reachableCIDs(shown);
     return missing.filter((cid) => !reachable.has(cid));

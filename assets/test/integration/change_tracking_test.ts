@@ -178,6 +178,27 @@ describe("applied roots", () => {
       },
     );
 
+    test("a new child needs no search for a previous parent", () => {
+      const queries = jest.spyOn(document, "querySelectorAll");
+      try {
+        view.update(
+          {
+            c: {
+              [cids[to]]: { 0: 5 },
+              5: name("new", 'id="new"'),
+            },
+          },
+          [],
+        );
+        expect(text(to)).toBe("new");
+        expect(queries).not.toHaveBeenCalledWith(
+          expect.stringContaining("[data-phx-ref-lock] "),
+        );
+      } finally {
+        queries.mockRestore();
+      }
+    });
+
     test("if the new parent updates first", () => {
       add();
       remove();
