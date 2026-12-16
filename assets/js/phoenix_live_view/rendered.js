@@ -191,6 +191,13 @@ export default class Rendered {
      * @type {Set<number>}
      */
     this.unmountedCIDs = new Set();
+    // The parent component currently responsible for each child.
+    /** @type {Map<number, number>} */
+    this.parentByCID = new Map();
+    // While multiple parents reference a child, keep them in the order
+    // they acquired it. The last parent renders the child.
+    /** @type {Map<number, number[]>} */
+    this.moves = new Map();
     // Pending changes by local stream ref, see reserveStreamRef().
     this.streams = new Map();
     // Preserve the order of deferred operations across streams in the same container.
@@ -240,7 +247,7 @@ export default class Rendered {
 
   // cid identifies the subtree being rendered to the buffer: null for the root
   // tree, a component id otherwise.
-  recursiveToString(rendered, rootAttrs, cid) {
+  recursiveToString(rendered, rootAttrs, cid, keepChild) {
     const bufferClass = this.bufferClass();
     // Only what the class installed right now kept for itself: a class
     // installed since the last merge has nothing of that diff to be handed.
@@ -249,7 +256,7 @@ export default class Rendered {
       mergedBy === bufferClass ? preMerge : undefined,
       cid,
     );
-    const output = { buffer, streams: new Set(), cid };
+    const output = { buffer, streams: new Set(), cid, keepChild };
     this.toOutputBuffer(rendered, null, output, rootAttrs);
     return { buffer: buffer.toString(), streams: output.streams };
   }
@@ -388,21 +395,84 @@ export default class Rendered {
     return cids;
   }
 
-  // Add the IDs of all components inside of a dynamic value to `cids`.
-  collectCIDs(rendered, cids) {
+  // Add all reachable component IDs to `cids`, or just the direct children
+  // of a template when tracking moves. Streams own their rows separately.
+  collectCIDs(rendered, cids, recursive = true) {
     if (typeof rendered === "number") {
       if (cids.has(rendered)) return;
       cids.add(rendered);
-      this.collectCIDs(this.rendered[COMPONENTS][rendered], cids);
-    } else if (isObject(rendered)) {
+      if (recursive)
+        this.collectCIDs(this.rendered[COMPONENTS][rendered], cids);
+    } else if (isObject(rendered) && (recursive || !rendered[STREAM])) {
       // Follow numeric keys for dynamic values and KEYED for comprehension
       // entries.
       for (const key in rendered) {
         if (key === KEYED || /^\d+$/.test(key)) {
-          this.collectCIDs(rendered[key], cids);
+          this.collectCIDs(rendered[key], cids, recursive);
         }
       }
     }
+  }
+
+  // Both parents can reference a child between independent updates. Resolve
+  // its owner before rendering either parent, keeping both templates intact.
+  // Return the parents to patch before their children leave the old parent.
+  updateParents(diff, candidates) {
+    const changed = diff[COMPONENTS];
+    // Several children may move together. Visit each parent at most once.
+    const children = new Map();
+    const childrenOf = (parent) => {
+      if (!children.has(parent)) {
+        const ids = new Set();
+        this.collectCIDs(this.rendered[COMPONENTS][parent], ids, false);
+        children.set(parent, ids);
+      }
+      return children.get(parent);
+    };
+    /** @type {Set<number>} */
+    const destinations = new Set();
+    if (this.moves.size) {
+      // A view patch can remove a whole parent without changing its template.
+      let live;
+      if (!this.isComponentOnlyDiff(diff)) {
+        live = new Set();
+        this.collectCIDs(this.rendered, live);
+      }
+      this.moves.forEach((previous, cid) => {
+        if (!live && !previous.some((parent) => changed[parent])) return;
+        const current = previous.filter(
+          (parent) =>
+            (!live || live.has(parent)) && childrenOf(parent).has(cid),
+        );
+        if (current.length < 2) this.moves.delete(cid);
+        else this.moves.set(cid, current);
+        // The destination withdrew first. Restore the last remaining parent.
+        const owner = current[current.length - 1];
+        if (owner !== undefined && owner !== this.parentByCID.get(cid)) {
+          this.parentByCID.set(cid, owner);
+          this.resetRender(owner);
+          this.resetRender(cid);
+          destinations.add(owner);
+        }
+      });
+    }
+    // Only a new reference can take ownership from the current parent.
+    for (const parent of candidates) {
+      for (const cid of childrenOf(parent)) {
+        const owner = this.parentByCID.get(cid);
+        if (owner === parent) continue;
+        const parents = this.moves.get(cid);
+        if (parents?.includes(parent)) continue;
+        if (owner !== undefined) {
+          if (childrenOf(owner).has(cid)) {
+            this.moves.set(cid, [...(parents || [owner]), parent]);
+          }
+          if (changed[owner]) destinations.add(parent);
+        }
+        this.parentByCID.set(cid, parent);
+      }
+    }
+    return destinations;
   }
 
   mergeDiff(diff) {
@@ -422,15 +492,26 @@ export default class Rendered {
     const newc = diff[COMPONENTS];
     const cache = {};
     delete diff[COMPONENTS];
-    if (diff[STATIC] !== undefined) this.unmountedCIDs.clear();
+    if (diff[STATIC] !== undefined) {
+      this.unmountedCIDs.clear();
+      this.parentByCID.clear();
+      this.moves.clear();
+    }
     this.rendered = this.mutableMerge(this.rendered, diff);
     this.rendered[COMPONENTS] = this.rendered[COMPONENTS] || {};
 
+    const candidates = [];
     if (newc) {
       const oldc = this.rendered[COMPONENTS];
 
       for (const cid in newc) {
-        newc[cid] = this.cachedFindComponent(cid, newc[cid], oldc, newc, cache);
+        const changes = newc[cid];
+        // A text-only diff cannot add a child. Check before merging, while
+        // the diff still omits unchanged subtrees.
+        if (Object.values(changes).some((value) => typeof value !== "string")) {
+          candidates.push(Number(cid));
+        }
+        newc[cid] = this.cachedFindComponent(cid, changes, oldc, newc, cache);
       }
 
       for (const cid in newc) {
@@ -449,6 +530,9 @@ export default class Rendered {
         oldc[cid] = newc[cid];
       }
       diff[COMPONENTS] = newc;
+    }
+    if (candidates.length || (this.moves.size && Object.keys(diff).length)) {
+      return this.updateParents(diff, candidates);
     }
   }
 
@@ -611,9 +695,14 @@ export default class Rendered {
     if (rendered.applied) rendered.applied = false;
   }
 
-  componentToString(cid) {
+  /**
+   * @param {number} cid
+   * @param {(child: number) => boolean} [keepChild] Whether a child moving
+   *   into a locked parent is still in this component's subtree.
+   */
+  componentToString(cid, keepChild) {
     this.visited = new Set();
-    const { buffer: str, streams } = this.recursiveCIDToString(cid);
+    const { buffer: str, streams } = this.recursiveCIDToString(cid, keepChild);
     this.dropRemovedStreams(streams);
     const [strippedHTML, _before, _after] = modifyRoot(str, {});
     return { buffer: strippedHTML, streams: streams };
@@ -623,6 +712,8 @@ export default class Rendered {
     cids.forEach((cid) => {
       delete this.rendered[COMPONENTS][cid];
       this.unmountedCIDs.delete(cid);
+      this.parentByCID.delete(cid);
+      this.moves.delete(cid);
     });
     this.streams.forEach(({ cid }, ref) => {
       if (cids.includes(cid)) this.streams.delete(ref);
@@ -880,6 +971,12 @@ export default class Rendered {
 
   dynamicToBuffer(rendered, templates, output) {
     if (typeof rendered === "number") {
+      if (
+        this.moves.has(rendered) &&
+        this.parentByCID.get(rendered) !== output.cid &&
+        !output.keepChild?.(rendered)
+      )
+        return;
       const { buffer: str, streams } = this.recursiveCIDToString(rendered);
       output.buffer.write(str);
       for (const s of streams) {
@@ -892,7 +989,7 @@ export default class Rendered {
     }
   }
 
-  recursiveCIDToString(cid) {
+  recursiveCIDToString(cid, keepChild) {
     const components = this.rendered[COMPONENTS];
     if (components[cid]) {
       const component = components[cid];
@@ -900,7 +997,7 @@ export default class Rendered {
       component.magicId = this.componentMagicID(cid);
       delete component.reported;
       this.visited.add(cid);
-      return this.recursiveToString(component, attrs, cid);
+      return this.recursiveToString(component, attrs, cid, keepChild);
     } else {
       logError(
         "render.missing-component",

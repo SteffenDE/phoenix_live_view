@@ -7,6 +7,7 @@ test("the old column can rerender before it removes the card", async ({
   await page.goto("/kanban");
   await syncLV(page);
   const cid = await page.locator("#card-1").getAttribute("data-phx-component");
+  const original = await page.locator("#card-1").elementHandle();
 
   // Both columns still render the card when another card arrives on the left.
   await evalLV(
@@ -26,6 +27,11 @@ test("the old column can rerender before it removes the card", async ({
     "data-phx-component",
     cid,
   );
+  expect(
+    await page
+      .locator("#right-cards #card-1")
+      .evaluate((el, old) => el === old, original),
+  ).toBe(true);
 
   // A subsequent render references the same CID and fails if it was pruned.
   await evalLV(

@@ -192,11 +192,82 @@ describe("applied roots", () => {
         );
         expect(text(to)).toBe("new");
         expect(queries).not.toHaveBeenCalledWith(
-          expect.stringContaining("[data-phx-ref-lock] "),
+          `[data-phx-view="${view.id}"][data-phx-component]`,
         );
       } finally {
         queries.mockRestore();
       }
+    });
+
+    test("the old parent rerenders after the lock moves to the destination", () => {
+      const lock = (id: string) => {
+        const ref = view.ref;
+        const el = root.querySelector(`#${id}`)!;
+        view.putRef([{ el, lock: true, loading: true }], "event", "click");
+        return () => view.undoRefs(ref, "event");
+      };
+      const original = root.querySelector("#card");
+      const push = jest.spyOn(view, "pushWithReply");
+      const unlockFrom = lock(from);
+      add();
+      unlockFrom();
+      const unlockTo = lock(to);
+      view.update({ c: { [cids[from]]: { 0: card() } } }, []);
+      remove();
+      unlockTo();
+      expect(push).not.toHaveBeenCalledWith(
+        null,
+        "cids_will_destroy",
+        expect.anything(),
+      );
+      expect(root.querySelector(`#${to} #card`)).toBe(original);
+      expect(text(from)).toBe("");
+      expect(text(to)).toBe("text function nested");
+    });
+
+    test("the destination cancels a move before the source removes the card", () => {
+      const original = root.querySelector("#card");
+      const push = jest.spyOn(view, "pushWithReply");
+      add();
+      view.update({ c: { 3: { 0: "edited" } } }, []);
+      view.update({ c: { [cids[to]]: { 0: "" } } }, []);
+      expect(root.querySelector(`#${from} #card`)).toBe(original);
+      expect(text(from)).toBe("edited function nested");
+      expect(text(to)).toBe("");
+      add();
+      remove();
+      expect(root.querySelector(`#${to} #card`)).toBe(original);
+      expect(push).not.toHaveBeenCalledWith(
+        null,
+        "cids_will_destroy",
+        expect.anything(),
+      );
+    });
+
+    test("patch the destination first when both parents change together", () => {
+      const original = root.querySelector("#card");
+      const push = jest.spyOn(view, "pushWithReply");
+      view.update(
+        { c: { [cids[from]]: { 0: "" }, [cids[to]]: { 0: card() } } },
+        [],
+      );
+      expect(root.querySelector(`#${to} #card`)).toBe(original);
+      expect(push).not.toHaveBeenCalledWith(
+        null,
+        "cids_will_destroy",
+        expect.anything(),
+      );
+    });
+
+    test("a view patch adds the card to the destination and edits it", () => {
+      const original = root.querySelector("#card");
+      view.update(
+        { 0: 1, c: { [cids[to]]: { 0: card() }, 3: { 0: "edited" } } },
+        [],
+      );
+      expect(root.querySelectorAll("#card")).toHaveLength(1);
+      expect(root.querySelector(`#${to} #card`)).toBe(original);
+      expect(text(to)).toBe("edited function nested");
     });
 
     test("if the new parent updates first", () => {
@@ -223,12 +294,12 @@ describe("applied roots", () => {
           );
         }
         add();
-        // Both parents still render the card. The old parent must not take
-        // the new parent's copy when it renders again.
-        expect(root.querySelector(`#${from} #card`)).toBe(original);
-        const destination = root.querySelector(`#${to} #card`);
-        expect(destination).not.toBeNull();
+        // The server still references the same card from both parents.
+        expect(root.querySelectorAll("#card")).toHaveLength(1);
+        expect(root.querySelector(`#${to} #card`)).toBe(original);
         view.update({ c: { [cids[from]]: { 0: card() } } }, []);
+        expect(root.querySelectorAll("#card")).toHaveLength(1);
+        expect(root.querySelector(`#${to} #card`)).toBe(original);
         remove();
         if (locked) view.undoRefs(ref, "event");
         expect(push).not.toHaveBeenCalledWith(
@@ -237,7 +308,7 @@ describe("applied roots", () => {
           expect.anything(),
         );
         expect(text(from)).toBe("");
-        expect(root.querySelector(`#${to} #card`)).toBe(destination);
+        expect(root.querySelector(`#${to} #card`)).toBe(original);
         view.update({ c: { 3: { 0: "new" } } }, []);
         expect(text(to)).toBe("new function nested");
       },
@@ -267,12 +338,16 @@ describe("applied roots", () => {
     });
 
     test("if an ack shows it in the new parent first", () => {
+      const original = root.querySelector("#card");
       const ref = view.ref;
       const el = root.querySelector(`#${to}`)!;
       view.putRef([{ el, lock: true, loading: true }], "event", "click");
       add();
+      view.update({ c: { [cids[from]]: { 0: card() } } }, []);
+      expect(root.querySelector(`#${from} #card`)).toBe(original);
       expect(text(to)).toBe("");
       view.undoRefs(ref, "event");
+      expect(root.querySelector(`#${to} #card`)).toBe(original);
       remove();
       expect(text(to)).toBe("text function nested");
       expect(text(from)).toBe("");
@@ -280,7 +355,7 @@ describe("applied roots", () => {
     });
   });
 
-  test("mount the new copy's hook before destroying the old copy's hook", () => {
+  test("keep the hook mounted when a component moves between parents", () => {
     const calls: string[] = [];
     const log = (event: string) =>
       function (this: any) {
@@ -314,13 +389,12 @@ describe("applied roots", () => {
     );
     expect(calls).toEqual(["mounted text"]);
     view.update({ c: { 1: { 0: card() } } }, []);
-    expect(calls).toEqual(["mounted text", "mounted text"]);
+    expect(calls).toEqual(["mounted text"]);
     view.update({ c: { 2: { 0: "" } } }, []);
-    expect(calls).toEqual(["mounted text", "mounted text", "destroyed text"]);
-    calls.length = 0;
+    expect(calls).toEqual(["mounted text"]);
     view.update({ c: { 3: { 0: "new" } } }, []);
-    expect(calls).toEqual(["updated new"]);
+    expect(calls).toEqual(["mounted text", "updated new"]);
     view.update({ c: { 1: { 0: "" } } }, []);
-    expect(calls).toEqual(["updated new", "destroyed new"]);
+    expect(calls).toEqual(["mounted text", "updated new", "destroyed new"]);
   });
 });

@@ -1,6 +1,5 @@
 import {
   PHX_COMPONENT,
-  PHX_REF_LOCK,
   PHX_VIEW_REF,
   PHX_PRUNE,
   PHX_ROOT_ID,
@@ -71,7 +70,7 @@ export default class DOMPatch {
   private deferredIDs = new Set<string>();
   // Roots inside of portals by magic ID, see findInPortals().
   private portalRoots?: Map<string, Element>;
-  private lockedComponents?: Map<string, Element>;
+  private otherComponents?: Map<string, Element>;
   private retry?: Set<Element>;
 
   constructor(
@@ -241,16 +240,16 @@ export default class DOMPatch {
             return;
           }
 
-          // A component patch only indexes its own subtree. Reuse an element
-          // from a frozen parent. An unlocked parent can still render the
-          // component again before removing it, so it needs its own copy.
+          // A component patch only indexes its own subtree. When the new
+          // parent updates first, move the existing component as a full
+          // patch would. Two copies would compete for updates and locks.
           const mounted = view.componentMounted(el);
           if (
             this.targetCID !== null &&
             !mounted &&
             el.hasAttribute(PHX_COMPONENT)
           ) {
-            const existing = this.findInLocks(el);
+            const existing = this.findMovingComponent(el);
             if (existing) {
               el.replaceWith(existing);
               this.streamPatch.reuseItem(existing, el);
@@ -885,22 +884,17 @@ export default class DOMPatch {
     return ancestors;
   }
 
-  private findInLocks(el: Element): Element | null {
-    if (!this.lockedComponents) {
-      const roots = (this.lockedComponents = new Map<string, Element>());
-      const selector = `[${PHX_REF_LOCK}] [${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
+  private findMovingComponent(el: Element): Element | null {
+    if (!this.otherComponents) {
+      const roots = (this.otherComponents = new Map<string, Element>());
+      const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
       DOM.all(document, selector, (root) => {
-        const lock = root.parentElement!.closest(`[${PHX_REF_LOCK}]`)!;
-        if (
-          !this.targetContainer.contains(root) &&
-          !DOM.isPhxDestroyed(root) &&
-          this.view.ownsElement(lock)
-        ) {
+        if (!this.targetContainer.contains(root) && !DOM.isPhxDestroyed(root)) {
           roots.set(root.getAttribute(PHX_MAGIC_ID)!, root);
         }
       });
     }
-    const existing = this.lockedComponents.get(el.getAttribute(PHX_MAGIC_ID)!);
+    const existing = this.otherComponents.get(el.getAttribute(PHX_MAGIC_ID)!);
     return existing?.isConnected &&
       !existing.contains(el) &&
       existing.nodeName === el.nodeName &&

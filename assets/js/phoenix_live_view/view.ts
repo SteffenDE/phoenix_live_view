@@ -1007,7 +1007,7 @@ export default class View {
       return false;
     }
 
-    this.rendered!.mergeDiff(diff);
+    const destinations = this.rendered!.mergeDiff(diff);
     const { needsPatch, hasDeferred: hadDeferred } = this;
     this.needsPatch = false;
     let phxChildrenAdded = false;
@@ -1054,7 +1054,12 @@ export default class View {
       // Otherwise, patch entire LV container.
       this.liveSocket.time("component patch complete", () => {
         const cids = this.rendered!.componentCIDs(diff);
-        const parents = DOM.findParentComponents(this.id, cids);
+        // Patch a move's destination first so it can reuse the child's
+        // element. Cancelling a move may restore it to an unchanged parent.
+        const parents = DOM.findParentComponents(
+          this.id,
+          destinations?.size ? [...new Set([...destinations, ...cids])] : cids,
+        );
         // Render missing components to store their deferred stream changes.
         if (this.hasDeferred) {
           parents.forEach((target, cid) => {
@@ -1062,7 +1067,11 @@ export default class View {
           });
         }
         parents.forEach((target, cid) => {
-          if (!target || isEmpty(this.rendered!.getComponent(diff, cid)))
+          if (
+            !target ||
+            (!destinations?.has(cid) &&
+              isEmpty(this.rendered!.getComponent(diff, cid)))
+          )
             return;
           if (this.patchComponent(cid, target)) phxChildrenAdded = true;
         });
@@ -1155,7 +1164,15 @@ export default class View {
       if (cid === null) {
         [html, streams] = this.renderContainer("update");
       } else {
-        ({ buffer: html, streams } = this.rendered!.componentToString(cid));
+        // A locked destination may not have received the child yet. Allow
+        // the source to keep its existing node until the destination patches.
+        const keepChild = this.hasDeferred
+          ? (child: number) => el.contains(DOM.findComponent(this.id, child))
+          : undefined;
+        ({ buffer: html, streams } = this.rendered!.componentToString(
+          cid,
+          keepChild,
+        ));
       }
       const patch = new DOMPatch(this, el, html, streams, cid, retry);
       return { patch, childrenAdded: this.performPatch(patch, true) };
