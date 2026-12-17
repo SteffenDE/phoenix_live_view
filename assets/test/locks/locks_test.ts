@@ -26,6 +26,7 @@ const KNOWN_FAILURES: Record<Check, number> = {
   "page with locks": 0,
   "typed text": 0,
   components: 0,
+  "client state": 0,
 };
 const LENGTH = 15;
 

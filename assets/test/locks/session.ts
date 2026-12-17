@@ -201,6 +201,8 @@ export const CHECKS = [
   "typed text",
   // components are reported when the server removed them, and not before
   "components",
+  // once nothing is locked, changes by the client are the same as if there never was a lock
+  "client state",
 ] as const;
 export type Check = (typeof CHECKS)[number];
 
@@ -217,17 +219,159 @@ const fail = (mismatch: Mismatch) => {
   throw mismatch;
 };
 
+const connect = () => {
+  document.body.innerHTML = "";
+  const socket = new LiveSocket("/live", Socket);
+  const el: HTMLElement = rootContainer("");
+  el.setAttribute("data-phx-session", "session");
+  const view: any = simulateJoinedView(el, socket);
+  return { socket, el, view };
+};
+
+const typeInto = (el: Element, text: string) => {
+  const input = el.querySelector<HTMLInputElement>("#input")!;
+  input.focus();
+  input.value = text;
+};
+
+// The client adds an attribute to every element after each step. A patch removes them
+// from the elements that it updates, so they show which elements the client kept.
+const MARK = "data-step-";
+type Marks = Map<string, number[]>;
+
+const marked = (container: Element) => {
+  const elements = new Map<string, Element>();
+  container.querySelectorAll("*").forEach((el) => {
+    // wrappers have no identity
+    if (el.localName === "i") return;
+    elements.set(
+      el.id || `${el.parentElement!.closest("[id]")!.id} ${el.localName}`,
+      el,
+    );
+  });
+  return elements;
+};
+
+const marksOf = (el: Element): number[] =>
+  Array.from(el.attributes)
+    .filter(({ name }) => name.startsWith(MARK))
+    .map(({ name }) => Number(name.slice(MARK.length)))
+    .sort((a, b) => a - b);
+
+/**
+ * Runs the steps with or without the locks, and calls `afterStep` before the client adds the
+ * next mark. The server never replies to messages about removed components. The time of the
+ * reply decides if the client can use an element again, and it can depend on the locks.
+ */
+const runMarked = (
+  steps: Step[],
+  withLocks: boolean,
+  afterStep: (index: number, el: Element, isLocked: boolean) => void,
+) => {
+  const { socket, el, view } = connect();
+  const server = new Server();
+  const refs: number[] = [];
+  let version = 0;
+  view.pushWithReply = () => new Promise(() => {});
+  const update = (diff: object) => {
+    if (Object.keys(diff).length > 0)
+      view.update(JSON.parse(JSON.stringify(diff)), []);
+  };
+  const ack = () => refs.length > 0 && view.undoRefs(refs.shift(), "event");
+  const finishStep = (index: number) => {
+    afterStep(index, el, refs.length > 0);
+    marked(el).forEach((el) => el.setAttribute(MARK + index, ""));
+  };
+  try {
+    update(server.renderView());
+    finishStep(0);
+    steps.forEach((step, i) => {
+      if ("changes" in step) {
+        step.changes.forEach((change) =>
+          applyChange(server, change, String(++version)),
+        );
+        update(
+          step.step === "view"
+            ? server.renderView(step.all)
+            : server.renderComponent(step.name),
+        );
+      } else if (step.step === "type") {
+        typeInto(el, `typed ${++version}`);
+      } else if (step.step === "lock" && withLocks) {
+        const target = el.querySelector(`[id="${step.id}"]`);
+        if (target) {
+          refs.push(view.ref);
+          view.putRef([{ el: target, lock: true, loading: true }], "event", "");
+        }
+      } else if (step.step === "ack") {
+        ack();
+      }
+      finishStep(i + 1);
+    });
+    while (refs.length > 0) ack();
+    finishStep(steps.length + 1);
+  } finally {
+    socket.destroyAllViews();
+    document.body.innerHTML = "";
+  }
+};
+
+const checkClientState = (steps: Step[]) => {
+  const expected: Marks[] = [];
+  runMarked(steps, false, (index, el) => {
+    expected[index] = new Map();
+    marked(el).forEach((el, key) => expected[index].set(key, marksOf(el)));
+  });
+  // The step of the latest patch that updated or added the element before `index`.
+  const updatedAt = (key: string, index: number) => {
+    for (let i = index; i > 0; i--) {
+      if (!expected[i].get(key)?.includes(i - 1)) return i;
+    }
+    return 0;
+  };
+
+  // Marks that can be lost: the server had already updated the element when the client
+  // changed it, but the update was still waiting for a lock.
+  const optional = new Map<string, Set<number>>();
+  // The latest step after which the element was on the page without a lock around it
+  const visibleAt = new Map<string, number>();
+  runMarked(steps, true, (index, el, isLocked) => {
+    const elements = marked(el);
+    if (!isLocked) {
+      expected[index].forEach((marks, key) => {
+        const ignored = optional.get(key);
+        const required = (marks: number[]) =>
+          marks.filter((mark) => !ignored?.has(mark)).join();
+        const el = elements.get(key);
+        const got = el ? required(marksOf(el)) : "missing";
+        const want = required(marks);
+        if (got !== want) {
+          throw new Mismatch(
+            "client state",
+            `  ${key} after step ${index}\n  got:  ${got}\n  want: ${want}`,
+          );
+        }
+      });
+    }
+    new Set([...elements.keys(), ...expected[index].keys()]).forEach((key) => {
+      const current = elements.get(key);
+      if (current && !current.closest("[data-phx-ref-lock]"))
+        visibleAt.set(key, index);
+      if (!current || updatedAt(key, index) > (visibleAt.get(key) ?? -1)) {
+        if (!optional.has(key)) optional.set(key, new Set());
+        optional.get(key)!.add(index);
+      }
+    });
+  });
+};
+
 /** Runs the steps and throws if one of the checks fails after any of them. */
 export const run = async (
   steps: Step[],
   checks: readonly Check[] = CHECKS,
   onMismatch: (mismatch: Mismatch) => void = fail,
 ) => {
-  document.body.innerHTML = "";
-  const socket = new LiveSocket("/live", Socket);
-  const el: HTMLElement = rootContainer("");
-  el.setAttribute("data-phx-session", "session");
-  const view: any = simulateJoinedView(el, socket);
+  const { socket, el, view } = connect();
   const server = new Server();
   const messages: (() => void)[] = [];
   const wronglyReported: string[] = [];
@@ -317,10 +461,8 @@ export const run = async (
         ack();
         break;
       case "type": {
-        const input = el.querySelector<HTMLInputElement>("#input")!;
-        input.focus();
         typed = `typed ${++version}`;
-        input.value = typed;
+        typeInto(el, typed);
         break;
       }
       case "cids":
@@ -356,6 +498,14 @@ export const run = async (
       `not reported: ${server.leakedComponents()}`,
       "not reported: ",
     );
+    if (checks.includes("client state")) {
+      try {
+        checkClientState(steps);
+      } catch (error) {
+        if (!(error instanceof Mismatch)) throw error;
+        onMismatch(error);
+      }
+    }
   } finally {
     errors.mockRestore();
     socket.destroyAllViews();
