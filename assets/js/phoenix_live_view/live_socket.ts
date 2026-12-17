@@ -1053,6 +1053,18 @@ export default class LiveSocket {
   }
 
   /** @internal */
+  viewsWithClone(): View[] {
+    return Object.values(this.roots)
+      .flatMap((root) => [
+        root,
+        ...Object.values(root.children || {}).flatMap((children) =>
+          Object.values(children as Record<string, View>),
+        ),
+      ])
+      .filter((view) => view.clone);
+  }
+
+  /** @internal */
   owner(childEl: Element, callback?: (view: View) => any) {
     let view: View | undefined;
     const viewEl = DOM.closestViewEl(childEl);

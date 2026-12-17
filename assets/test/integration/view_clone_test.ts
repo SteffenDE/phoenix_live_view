@@ -1,0 +1,154 @@
+import { Socket } from "phoenix";
+import LiveSocket from "phoenix_live_view/live_socket";
+import { rootContainer, simulateJoinedView } from "../test_helpers";
+
+// While something is locked, updates are applied to a copy of the view first, see
+// ViewClone. The page is then patched from the copy.
+describe("patching the page from a copy", () => {
+  let socket: LiveSocket;
+  let root: HTMLElement;
+  let view: any;
+
+  const find = (selector: string): any => document.querySelector(selector);
+  const update = (diff: object) =>
+    view.update(JSON.parse(JSON.stringify(diff)), []);
+  const lock = (el: Element): number => {
+    const { ref } = view;
+    view.putRef([{ el, lock: true, loading: true }], "event", "click");
+    return ref;
+  };
+  const component = (text: string) => ({
+    0: text,
+    s: ['<div id="component">', "</div>"],
+    r: 1,
+  });
+
+  beforeEach(() => {
+    document.body.innerHTML = '<div id="target"></div>';
+    socket = new LiveSocket("/live", Socket);
+    root = rootContainer("");
+    root.setAttribute("data-phx-session", "session");
+    view = simulateJoinedView(root, socket);
+  });
+
+  afterEach(() => {
+    socket.destroyAllViews();
+    document.body.innerHTML = "";
+  });
+
+  test("the copy only exists during a lock, and only if there is an update", () => {
+    update({ 0: "0", s: ["<button>", "</button>"] });
+    const first = lock(find("button"));
+    expect(view.clone).toBeNull();
+    view.undoRefs(first, "event");
+
+    const second = lock(find("button"));
+    update({ 0: "1" });
+    expect(view.clone).not.toBeNull();
+    expect(find("button").textContent).toBe("0");
+    view.undoRefs(second, "event");
+    expect(find("button").textContent).toBe("1");
+    expect(view.clone).toBeNull();
+  });
+
+  // The copy has the state of the server, not what the user changed.
+  test("an update does not reset unrelated parts of the page", () => {
+    update({
+      0: 1,
+      s: [
+        '<input id="input"><details></details><div id="chart"></div>',
+        "<button></button>",
+      ],
+      c: { 1: component("0") },
+    });
+    const ref = lock(find("button"));
+    update({ c: { 1: { 0: "1" } } });
+    find("input").value = "typed";
+    find("details").setAttribute("open", "");
+    find("#chart").innerHTML = "<canvas></canvas>";
+    update({ c: { 1: { 0: "2" } } });
+    view.undoRefs(ref, "event");
+    expect(find("#component").textContent).toBe("2");
+    expect(find("input").value).toBe("typed");
+    expect(find("details").hasAttribute("open")).toBe(true);
+    expect(find("canvas")).not.toBeNull();
+  });
+
+  test("a submitted form can be used again after the reply", () => {
+    update({
+      0: "0",
+      s: [
+        '<form id="form"><input name="a"><button phx-disable-with="Saving">Save</button></form><p>',
+        "</p>",
+      ],
+    });
+    const { ref } = view;
+    view.disableForm(find("form"), "save");
+    expect(find("button").textContent).toBe("Saving");
+    update({ 0: "1" });
+    expect(find("p").textContent).toBe("1");
+    expect(find("input").readOnly).toBe(true);
+    expect(find("button").disabled).toBe(true);
+    expect(find("button").textContent).toBe("Saving");
+    view.undoRefs(ref, "save");
+    expect(find("input").outerHTML).toBe('<input name="a">');
+    expect(find("button").outerHTML).toBe(
+      '<button phx-disable-with="Saving">Save</button>',
+    );
+  });
+
+  // The portal contains <p><b> and a component. It is on its own, or in #around.
+  describe.each([false, true])(
+    "a portal, inside of an element=%s",
+    (inside) => {
+      const portal = {
+        0: "0",
+        1: 1,
+        s: [
+          '<template id="portal" data-phx-portal="#target"><div id="content"><p><b>',
+          "</b></p>",
+          "</div></template>",
+        ],
+      };
+      const state = () =>
+        ["p", "#component", "em"].map((el) => find(el).textContent).join(" ");
+
+      beforeEach(() => {
+        const around = inside
+          ? ['<div id="around"><i></i>', "</div><em>"]
+          : ['<div id="around"></div>', "<em>"];
+        update({
+          0: portal,
+          1: "0",
+          s: [...around, "</em>"],
+          c: { 1: component("0") },
+        });
+      });
+
+      test.each([
+        ["#content p", "0 0 1", "0 1 0"],
+        ["#content p b", "0 0 1", "0 1 0"],
+        ["#content", "0 0 1", "0 0 0"],
+        ["#component", "1 0 1", "0 0 0"],
+        ["#around", inside ? "0 0 1" : "1 0 1", inside ? "0 0 0" : "0 1 0"],
+      ])(
+        "updates wait for a lock on %s",
+        (selector, afterView, afterComponent) => {
+          const first = lock(find(selector));
+          update({ 0: { 0: "1" }, 1: "1" });
+          expect(state()).toBe(afterView);
+          view.undoRefs(first, "event");
+          expect(state()).toBe("1 0 1");
+
+          update({ 0: { 0: "0" }, 1: "0" });
+          const second = lock(find(selector));
+          update({ c: { 1: { 0: "1" } } });
+          expect(state()).toBe(afterComponent);
+          view.undoRefs(second, "event");
+          expect(state()).toBe("0 1 0");
+          expect(document.querySelectorAll("#content")).toHaveLength(1);
+        },
+      );
+    },
+  );
+});

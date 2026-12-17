@@ -135,30 +135,15 @@ describe("Portal handling", () => {
 
   test("removing parent of portal template removes teleported content", () => {
     const { view } = createViewWithPortal();
-    const content = document.getElementById("content");
-    const portalTarget = document.getElementById("portal-target")!;
+    const portal = createHtmlWithPortal("portal1", "portal-target", "Content");
+    const update = (html: string) =>
+      view.update({ 0: html, s: ['<div id="portal-target"></div>', ""] }, []);
 
-    // First patch - create a parent container with portal inside
-    const html1 = `
-      <div>
-        <div id="parent-container">
-          ${createHtmlWithPortal("portal1", "portal-target", "Nested portal content")}
-        </div>
-      </div>
-    `;
-    performPatch(view, content, html1);
+    update(`<div id="parent-container">${portal}</div>`);
+    expect(document.querySelector("#portal-content-portal1")).not.toBeNull();
 
-    // Verify portal content was teleported
-    expect(
-      portalTarget.querySelector("#portal-content-portal1"),
-    ).not.toBeNull();
-
-    // Second patch - remove the parent container
-    const html2 = "<div></div>";
-    performPatch(view, content, html2);
-
-    // Verify teleported content was removed
-    expect(portalTarget.querySelector("#portal-content-portal1")).toBeNull();
+    update("");
+    expect(document.querySelector("#portal-content-portal1")).toBeNull();
     expect(view.portalElementIds.size).toBe(0);
   });
 

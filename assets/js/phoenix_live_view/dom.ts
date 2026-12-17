@@ -241,7 +241,11 @@ const DOM = {
     return this.all(el, `${PHX_VIEW_SELECTOR}[${PHX_PARENT_ID}="${parentId}"]`);
   },
 
-  findExistingParentCIDs(viewId, cids) {
+  findExistingParentCIDs(
+    viewId,
+    cids,
+    roots: Array<Document | Element | DocumentFragment> = [document],
+  ) {
     // we only want to find parents that exist on the page
     // if a cid is not on the page, the only way it can be added back to the page
     // is if a parent adds it back, therefore if a cid does not exist on the page,
@@ -251,15 +255,17 @@ const DOM = {
     const childrenCids = new Set();
 
     cids.forEach((cid) => {
-      this.all(
-        document,
-        `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`,
-      ).forEach((parent) => {
-        parentCids.add(cid);
-        this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`)
-          .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!))
-          .forEach((childCID) => childrenCids.add(childCID));
-      });
+      roots.forEach((root) =>
+        this.all(
+          root,
+          `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`,
+        ).forEach((parent) => {
+          parentCids.add(cid);
+          this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`)
+            .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!))
+            .forEach((childCID) => childrenCids.add(childCID));
+        }),
+      );
     });
 
     childrenCids.forEach((childCid) => parentCids.delete(childCid));
@@ -529,6 +535,18 @@ const DOM = {
 
   firstPhxChild(el) {
     return this.isPhxChild(el) ? el : this.all(el, `[${PHX_PARENT_ID}]`)[0];
+  },
+
+  // Returns the element and the content of all portals in it, as selectors don't match
+  // the content of a template.
+  portalRoots(el: Element | DocumentFragment): (Element | DocumentFragment)[] {
+    const portals = DOM.all(el, `template[${PHX_PORTAL}]`);
+    return [
+      el,
+      ...portals.flatMap((portal) =>
+        DOM.portalRoots((portal as HTMLTemplateElement).content),
+      ),
+    ];
   },
 
   isPortalTemplate(el): el is HTMLTemplateElement {
