@@ -593,6 +593,69 @@ describe("locked elements", () => {
       });
     };
 
+    describe("a checkbox in a stream row", () => {
+      const box = () => find<HTMLInputElement>("#box");
+      const row = (version: string) =>
+        `<input id="box" type="checkbox"><em id="version">${version}</em>`;
+
+      beforeEach(() => {
+        start("");
+        update({
+          0: { ...stream([["a", row("0")]]), s: LI },
+          1: "0",
+          s: [
+            '<ul id="items" phx-update="stream">',
+            '</ul><span id="count">',
+            '</span><button id="slow"></button>',
+          ],
+        });
+      });
+
+      test("an unrelated update and its acknowledgement leave the row alone", () => {
+        box().click();
+        // The toggle updates the selection count without reinserting the row.
+        update({ 1: "1" });
+        const ref = lock("#slow");
+        update({ 0: stream([["b", "new"]]) });
+        expect(box().checked).toBe(true);
+        ack(ref);
+        expect(box().checked).toBe(true);
+        expect(items()).toBe("a:0 b:new");
+      });
+
+      test("an already visible reinsert is not replayed on the next reply", () => {
+        const slow = lock("#slow");
+        update({ 0: stream([["a", row("1")]]) });
+        expect(items()).toBe("a:1");
+        box().click();
+        const toggle = lock("#box");
+        ack(slow);
+        view.undoRefs(toggle, "event", null, () => update({ 1: "1" }));
+        expect(find("#count").textContent).toBe("1");
+        expect(box().checked).toBe(true);
+      });
+
+      test("a reinsert still reaches a locked checkbox", () => {
+        box().click();
+        const ref = lock("#box");
+        update({ 0: stream([["a", row("1")]]) });
+        expect(items()).toBe("a:1");
+        expect(box().checked).toBe(true);
+        ack(ref);
+        expect(box().checked).toBe(false);
+      });
+
+      test("finishing a partial update leaves the checkbox alone", () => {
+        const ref = lock("#version");
+        update({ 0: stream([["a", row("1")]]) });
+        expect(items()).toBe("a:0");
+        box().click();
+        ack(ref);
+        expect(items()).toBe("a:1");
+        expect(box().checked).toBe(true);
+      });
+    });
+
     test("insert items after the ack", () => {
       startList([
         ["a", "0"],
@@ -1169,6 +1232,25 @@ describe("locked elements", () => {
             "</button>",
           ],
         });
+
+      test("a deferred component update leaves the rest of the row alone", () => {
+        startComponents({
+          s: ['<ul id="items" phx-update="stream">', "</ul>"],
+          0: {
+            k: { 0: { 0: 1 }, kc: 1 },
+            stream: ["0", [["a", -1, null, false]], []],
+            s: ['<li id="a"><input type="checkbox"><div>', "</div></li>"],
+          },
+          ...componentDiff(component("counter", "0")),
+        });
+        find("input").click();
+        const ref = lock("#counter");
+        update(componentDiff({ 0: "1" }));
+        expect(find("#counter").textContent).toBe("0");
+        ack(ref);
+        expect(find("#counter").textContent).toBe("1");
+        expect(find<HTMLInputElement>("input").checked).toBe(true);
+      });
 
       test("preserve focus when unlocking a previously streamed component", () => {
         startItem({

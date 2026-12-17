@@ -26,6 +26,12 @@ export default class ViewClone {
   needsPatch = false;
   /** Elements that moved into a locked element. They are not on the page for now. */
   readonly parked = new Map<string, Element>();
+  // Elements that a patch visited and that the page did not receive yet. The server sent
+  // nothing for the other ones, so the page keeps its own version of them.
+  private readonly visited = new Set<Element>();
+  // The elements of the source to apply to the page. A visited element maps to its original
+  // in the copy. An element maps to null if only elements inside of it were visited.
+  private updates = new Map<Element, Element | null>();
   private keys: Set<string> | null = null;
   // Inert counterparts of components waiting for a destruction reply.
   readonly pendingRemoval = new Map<number, Element>();
@@ -50,7 +56,44 @@ export default class ViewClone {
 
   /** A copy of the copy, as morphdom moves elements from the source to the page. */
   source(): Element {
-    return this.el.cloneNode(true) as Element;
+    const source = this.el.cloneNode(true) as Element;
+    // New elements on the page come from an earlier source, so start from scratch.
+    this.updates = new Map();
+    this.collectUpdates(this.el, source);
+    return source;
+  }
+
+  private collectUpdates(el: Element, copy: Element): boolean {
+    const childrenOf = (parent: Element) =>
+      DOM.isPortalTemplate(parent) ? parent.content.children : parent.children;
+    const copies = childrenOf(copy);
+    let hasUpdates = false;
+    Array.from(childrenOf(el)).forEach((child, index) => {
+      if (this.collectUpdates(child, copies[index])) hasUpdates = true;
+    });
+    const isVisited = this.visited.has(el);
+    if (isVisited || hasUpdates) this.updates.set(copy, isVisited ? el : null);
+    return isVisited || hasUpdates;
+  }
+
+  /** Must be called for each element in the copy that a patch adds or updates. */
+  markVisited(el: Element) {
+    this.visited.add(el);
+  }
+
+  /** Whether an element of the source, or something inside of it, was visited. */
+  hasUpdate(el: Element): boolean {
+    return this.updates.has(el);
+  }
+
+  /**
+   * Must be called when the page receives an element of the source. Returns whether the
+   * element itself was visited.
+   */
+  takeUpdate(el: Element): boolean {
+    const original = this.updates.get(el);
+    if (original) this.visited.delete(original);
+    return !!original;
   }
 
   startUpdate() {

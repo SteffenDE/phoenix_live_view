@@ -172,6 +172,7 @@ export default class DOMPatch {
     const phxPatchFocused = liveSocket.binding(PHX_PATCH_FOCUSED);
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
+    const unchanged = new Set<Element>();
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
 
     // as the portal target itself could be at the end of the DOM,
@@ -297,6 +298,8 @@ export default class DOMPatch {
 
           this.maybeReOrderStream(el, true);
           this.keepStreamRef(el, el);
+          clone?.markVisited(el);
+          if (isFromClone) view.clone!.takeUpdate(el);
 
           // phx-portal handling
           if (DOM.isPortalTemplate(el)) {
@@ -390,6 +393,7 @@ export default class DOMPatch {
           return true;
         },
         onElUpdated: (el) => {
+          if (unchanged.has(el)) return;
           if (DOM.isNowTriggerFormExternal(el, phxTriggerExternal)) {
             externalFormTriggered = el;
           }
@@ -397,7 +401,16 @@ export default class DOMPatch {
           this.maybeReOrderStream(el, false);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
-          if (isFromClone && DOM.isLocked(fromEl)) return false;
+          if (isFromClone) {
+            const copy = view.clone!;
+            if (DOM.isLocked(fromEl) || !copy.hasUpdate(toEl)) return false;
+            if (!copy.takeUpdate(toEl) && !DOM.isPortalTemplate(toEl)) {
+              // Only visit its children. The element itself and its hook stay as they are.
+              DOM.mergeAttrs(toEl, fromEl);
+              unchanged.add(fromEl);
+              return fromEl;
+            }
+          }
           this.keepStreamRef(fromEl, toEl);
           DOM.syncPendingAttrs(fromEl, toEl);
           DOM.maintainPrivateHooks(
@@ -418,6 +431,7 @@ export default class DOMPatch {
             this.maybeReOrderStream(fromEl);
             return false;
           }
+          clone?.markVisited(fromEl);
           if (DOM.isPhxSticky(fromEl)) {
             [PHX_SESSION, PHX_STATIC, PHX_ROOT_ID]
               .map((attr) => [

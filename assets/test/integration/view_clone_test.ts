@@ -130,6 +130,87 @@ describe("patching the page from a copy", () => {
     );
   });
 
+  test("a streamed portal finishes updating when its content unlocks", () => {
+    const row = (text: string) => ({
+      k: { 0: { 0: text }, kc: 1 },
+      stream: ["0", [["row", -1, null, false]], []],
+    });
+    update({
+      s: ['<ul id="items" phx-update="stream">', "</ul>"],
+      0: {
+        ...row("before"),
+        s: [
+          '<li id="row"><input type="checkbox"><template id="portal" data-phx-portal="#target"><div id="content"><button>',
+          "</button></div></template></li>",
+        ],
+      },
+    });
+    const ref = lock(find("#target button"));
+    update({ 0: row("after") });
+    expect(find("#target button").textContent).toBe("before");
+    find("input").click();
+    view.undoRefs(ref, "event");
+    expect(find("#target button").textContent).toBe("after");
+    expect(find("input").checked).toBe(true);
+  });
+
+  describe("content that the server did not send again", () => {
+    const start = (open: string, close: string) =>
+      update({
+        0: "0",
+        1: 1,
+        s: [`<button>`, `</button>${open}`, close],
+        c: { 1: component("0") },
+      });
+
+    // Function components without changes are skipped, so their HTML is never sent again.
+    test.each([
+      ["inside", "<form>", "", "</form>"],
+      ["outside", "<form>", "</form>", ""],
+    ])("keeps its client state %s a locked element", (_, open, mid, close) => {
+      update({
+        0: "0",
+        1: { s: ["<div><input><details></details></div>"], r: 1 },
+        s: [`${open}<b>`, `</b>${mid}`, close],
+      });
+      const ref = lock(find("form"));
+      update({ 0: "1" });
+      find("input").value = "typed";
+      find("details").open = true;
+      update({ 0: "2" });
+      view.undoRefs(ref, "event");
+      expect(find("b").textContent).toBe("2");
+      expect(find("input").value).toBe("typed");
+      expect(find("details").open).toBe(true);
+    });
+
+    test("stays as it is around a component that changes", () => {
+      const updated = jest.fn();
+      socket.destroyAllViews();
+      socket = new LiveSocket("/live", Socket, {
+        hooks: { Hook: { updated } },
+      });
+      view = simulateJoinedView(root, socket);
+      start('<details id="details" open phx-hook="Hook">', "</details>");
+      find("details").open = false;
+      const ref = lock(find("button"));
+      update({ c: { 1: { 0: "1" } } });
+      expect(find("#component").textContent).toBe("1");
+      view.undoRefs(ref, "event");
+      expect(find("details").open).toBe(false);
+      expect(updated).not.toHaveBeenCalled();
+    });
+
+    test("does not hide a component that changes in an ignored element", () => {
+      start('<div id="ignored" phx-update="ignore">', "</div>");
+      const ref = lock(find("button"));
+      update({ c: { 1: { 0: "1" } } });
+      expect(find("#component").textContent).toBe("1");
+      view.undoRefs(ref, "event");
+      expect(find("#component").textContent).toBe("1");
+    });
+  });
+
   // The portal contains <p><b> and a component. It is on its own, or in #around.
   describe.each([false, true])(
     "a portal, inside of an element=%s",
