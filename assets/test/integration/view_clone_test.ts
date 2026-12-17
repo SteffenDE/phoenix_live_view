@@ -130,6 +130,30 @@ describe("patching the page from a copy", () => {
     );
   });
 
+  test("a streamed portal finishes updating when its content unlocks", () => {
+    const row = (text: string) => ({
+      k: { 0: { 0: text }, kc: 1 },
+      stream: ["0", [["row", -1, null, false]], []],
+    });
+    update({
+      s: ['<ul id="items" phx-update="stream">', "</ul>"],
+      0: {
+        ...row("before"),
+        s: [
+          '<li id="row"><input type="checkbox"><template id="portal" data-phx-portal="#target"><div id="content"><button>',
+          "</button></div></template></li>",
+        ],
+      },
+    });
+    const ref = lock(find("#target button"));
+    update({ 0: row("after") });
+    expect(find("#target button").textContent).toBe("before");
+    find("input").click();
+    view.undoRefs(ref, "event");
+    expect(find("#target button").textContent).toBe("after");
+    expect(find("input").checked).toBe(true);
+  });
+
   // The portal contains <p><b> and a component. It is on its own, or in #around.
   describe.each([false, true])(
     "a portal, inside of an element=%s",

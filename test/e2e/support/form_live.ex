@@ -227,7 +227,7 @@ defmodule Phoenix.LiveViewTest.E2E.FormStreamLive do
       <div id="form-stream-hook" phx-hook="FormHook" phx-update="ignore"></div>
       <ul id="form-stream" phx-update="stream">
         <li :for={{id, item} <- @streams.items} id={id} phx-hook="FormStreamHook">
-          *{inspect(item)}<span id={"#{id}-reply"} phx-update="ignore"></span>
+          *{inspect(item)}
         </li>
       </ul>
       <button id="submit" phx-disable-with="Saving...">Submit</button>

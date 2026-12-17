@@ -1099,6 +1099,7 @@ export default class View {
     const removed: Array<Element> = [];
     const componentOnly = this.rendered!.isComponentOnlyDiff(diff);
     const changedCIDs = new Set(this.rendered!.componentCIDs(diff));
+    changedCIDs.forEach((cid) => clone.pendingUpdates.add(cid));
     const places = new ComponentPlaces(this, clone, changedCIDs);
     const perform = (html, streams, cid) => {
       const patch = new DOMPatch(this, clone.el, html, streams, cid, {

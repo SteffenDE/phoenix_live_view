@@ -297,6 +297,7 @@ export default class DOMPatch {
 
           this.maybeReOrderStream(el, true);
           this.keepStreamRef(el, el);
+          if (isFromClone && !DOM.isLocked(el)) view.clone!.applied(el);
 
           // phx-portal handling
           if (DOM.isPortalTemplate(el)) {
@@ -397,7 +398,8 @@ export default class DOMPatch {
           this.maybeReOrderStream(el, false);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
-          if (isFromClone && DOM.isLocked(fromEl)) return false;
+          if (isFromClone && !view.clone!.shouldPatch(fromEl, toEl))
+            return false;
           this.keepStreamRef(fromEl, toEl);
           DOM.syncPendingAttrs(fromEl, toEl);
           DOM.maintainPrivateHooks(
@@ -532,6 +534,7 @@ export default class DOMPatch {
     liveSocket.time("morphdom", () => {
       this.streams.forEach(([ref, inserts, deleteIds, reset]) => {
         inserts.forEach(([key, streamAt, limit, updateOnly]) => {
+          clone?.pendingUpdates.add(key);
           this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
         });
         if (reset !== undefined) {

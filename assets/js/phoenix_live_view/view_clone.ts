@@ -8,6 +8,7 @@ import {
   PHX_READONLY,
   PHX_REF_LOCK,
   PHX_REF_SRC,
+  PHX_SKIP,
   PHX_STREAM_REF,
   PHX_TELEPORTED_REF,
   PHX_TELEPORTED_SRC,
@@ -26,6 +27,9 @@ export default class ViewClone {
   needsPatch = false;
   /** Elements that moved into a locked element. They are not on the page for now. */
   readonly parked = new Map<string, Element>();
+  // DOM IDs (strings) and component IDs (numbers) still to apply to the page.
+  // A component inside a stream row can change without a new row insert.
+  readonly pendingUpdates = new Set<string | number>();
   private keys: Set<string> | null = null;
   // Inert counterparts of components waiting for a destruction reply.
   readonly pendingRemoval = new Map<number, Element>();
@@ -51,6 +55,57 @@ export default class ViewClone {
   /** A copy of the copy, as morphdom moves elements from the source to the page. */
   source(): Element {
     return this.el.cloneNode(true) as Element;
+  }
+
+  // Most rows in the copy contain historical HTML. Within such a row,
+  // skip whole branches (true) or visit only the path to a pending update
+  // (false). Leave the actual update unmarked so it patches normally.
+  private markStreamSkips(el: Element): boolean {
+    const cid = this.view.componentID(el);
+    if (
+      this.pendingUpdates.has(el.id) ||
+      (cid !== null && this.pendingUpdates.has(cid))
+    ) {
+      return false;
+    }
+    let skip = true;
+    const children = DOM.isPortalTemplate(el)
+      ? el.content.children
+      : el.children;
+    for (const child of children) {
+      if (!this.markStreamSkips(child)) skip = false;
+    }
+    DOM.putPrivate(el, PHX_SKIP, skip);
+    return skip;
+  }
+
+  shouldPatch(from: Element, to: Element): boolean {
+    if (to.hasAttribute(PHX_STREAM_REF)) {
+      if (!this.pendingUpdates.size) return false;
+      this.markStreamSkips(to);
+    }
+    const skip = DOM.private(to, PHX_SKIP);
+    if (skip !== undefined) return !skip && !DOM.isLocked(from);
+
+    if (DOM.isLocked(from)) {
+      // We may have consumed the row's insert before reaching this lock.
+      // Retry from the nearest keyed ancestor, even inside a portal.
+      if (to.closest(`[${PHX_STREAM_REF}], [${PHX_TELEPORTED_REF}]`)) {
+        const owner = to.closest(`[id], [${PHX_COMPONENT}]`);
+        const key = owner && (owner.id || this.view.componentID(owner));
+        if (key !== null) this.pendingUpdates.add(key);
+      }
+      return false;
+    }
+    this.applied(to);
+    return true;
+  }
+
+  applied(el: Element) {
+    if (!this.pendingUpdates.size) return;
+    this.pendingUpdates.delete(el.id);
+    const cid = this.view.componentID(el);
+    if (cid !== null) this.pendingUpdates.delete(cid);
   }
 
   startUpdate() {
