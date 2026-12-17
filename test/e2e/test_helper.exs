@@ -55,7 +55,9 @@ defmodule Phoenix.LiveViewTest.E2E.Layout do
       };
       Hooks.FormStreamHook = {
         mounted() {
-          this.pushEvent("ping", {}, () => (this.el.innerText += "pong"));
+          // A full patch can revisit the row while a different ping is pending.
+          const reply = this.el.querySelector("span");
+          this.pushEvent("ping", {}, () => (reply.textContent += "pong"));
         },
       };
       let Uploaders = {};
