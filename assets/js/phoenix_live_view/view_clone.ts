@@ -190,7 +190,11 @@ export default class ViewClone {
       if (el.parentElement) continue;
       for (const child of DOM.all(el, selector)) {
         const root = child.getRootNode();
-        if (root instanceof Element && this.has(root) !== this.has(child)) {
+        if (!(root instanceof Element) || this.has(root) === this.has(child))
+          continue;
+        // a locked element keeps a removed component until it unlocks
+        const lock = child.parentElement!.closest(`[${PHX_REF_LOCK}]`);
+        if (this.has(child) || !lock || !DOM.isLocked(lock)) {
           child.remove();
           this.parked.set(ViewClone.keyOf(child)!, child);
         }

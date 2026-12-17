@@ -86,6 +86,16 @@ const assign = (name: string, key: string) => ({ change: "assign", name, key });
 
 test.each<[string, Step[]]>([
   [
+    "a locked element keeps a removed component while it is in another lock",
+    [
+      lock("inner"),
+      lock("parent"),
+      view(move("parent", "middle")),
+      view(move("b")),
+      view(move("parent", "inner")),
+    ],
+  ],
+  [
     "the old parent of a locked element leaves the lock",
     [
       lock("outer"),
