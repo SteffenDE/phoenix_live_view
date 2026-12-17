@@ -151,7 +151,18 @@ export default class DOMPatch {
     const reportError = (code, message, metadata, context?) =>
       view.logError(code, message, metadata, context);
     const { targetContainer } = this;
-
+    // Detached components have their own stream rows outside all view roots.
+    const detached =
+      clone &&
+      !targetContainer.isConnected &&
+      clone.pendingRemoval.get(view.componentID(targetContainer)!) ===
+        targetContainer;
+    const streamItems = (selector: string) =>
+      detached
+        ? DOM.all(targetContainer, selector)
+        : clone
+          ? clone.all(selector)
+          : DOM.all(document, selector);
     const focused = clone ? null : liveSocket.getActiveElement();
     const { selectionStart, selectionEnd } =
       focused && DOM.hasSelectionRange(focused) ? focused : {};
@@ -181,7 +192,7 @@ export default class DOMPatch {
       const findExisting = (el: Element): Element | null =>
         isFromClone
           ? view.clone!.findExisting(el, targetContainer)
-          : (this.places?.take(el) ?? null);
+          : (this.places?.take(el, targetContainer) ?? null);
 
       const morphCallbacks: MorphdomOptions = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
@@ -539,16 +550,12 @@ export default class DOMPatch {
         });
         if (reset !== undefined) {
           const selector = `[${PHX_STREAM_REF}="${ref}"]`;
-          const items = clone
-            ? clone.all(selector)
-            : DOM.all(document, selector);
+          const items = streamItems(selector);
           items.forEach((child) => this.removeStreamChildElement(child));
         }
         deleteIds.forEach((id) => {
           const selector = `[id="${CSS.escape(id)}"]`;
-          const items = clone
-            ? clone.all(selector)
-            : DOM.all(document, selector);
+          const items = streamItems(selector);
           // the item may have moved to another stream with the same ID
           const item = items.find((el) => {
             const itemRef = el.getAttribute(PHX_STREAM_REF);
@@ -576,11 +583,10 @@ export default class DOMPatch {
       }
 
       let source = html;
-      let updates: [Element, Element][] = [];
       if (this.places) {
         source = this.parse(html as string);
-        updates = this.places.prepare(source as Element);
-        clone?.markRendered(source as Element, updates);
+        this.places.prepare(source as Element);
+        clone?.markRendered(source as Element);
       }
       const parent = targetContainer.parentElement;
       morph(targetContainer, source);
@@ -588,7 +594,6 @@ export default class DOMPatch {
         // a component has a new root element
         parent?.setAttribute(PHX_VERSION, clone.version);
       }
-      updates.forEach(([el, source]) => morph(el, source, true));
       while (nestedPatches.length) nestedPatches.shift()!();
 
       // normal patch complete, teleport elements now
@@ -709,7 +714,6 @@ export default class DOMPatch {
       node.getAttribute &&
       node.getAttribute(this.phxRemove) !== null
     ) {
-      this.places?.detachNeeded(node);
       this.pendingRemoves.push(node);
       return true;
     } else {

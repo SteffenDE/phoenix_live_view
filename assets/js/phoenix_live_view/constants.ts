@@ -33,7 +33,6 @@ export const PHX_ACTIVE_ENTRY_REFS = "data-phx-active-refs";
 export const PHX_LIVE_FILE_UPDATED = "phx:live-file:updated";
 export const PHX_SKIP = "data-phx-skip";
 export const PHX_VERSION = "data-phx-version";
-export const PHX_PLACEHOLDER = "data-phx-placeholder";
 export const PHX_MAGIC_ID = "data-phx-id";
 export const PHX_PRUNE = "data-phx-prune";
 export const PHX_CONNECTED_CLASS = "phx-connected";

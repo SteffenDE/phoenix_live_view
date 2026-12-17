@@ -195,12 +195,8 @@ test.each<[string, Step[]]>([
       view(move("b", "outer", 1)),
     ],
   ],
-])("%s", (_name, steps) => run(steps));
-
-// These fail at the moment. Move them to the list above when they are fixed.
-test.failing.each<[string, Step[]]>([
   [
-    "an element is locked after the server removed it",
+    "an element locked while still visible keeps its lock when it returns",
     [
       lock("inner"),
       view(move("parent")),

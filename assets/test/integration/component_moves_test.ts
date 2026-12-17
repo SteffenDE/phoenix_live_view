@@ -79,35 +79,45 @@ describe("moving components", () => {
       );
     });
 
-    test("move between a LiveView and a component across intervening updates", () => {
+    test("move between a LiveView and a component across intervening updates", async () => {
       const card = root.querySelector("#card");
-      const push = jest.spyOn(view, "pushWithReply");
-      updateColumn(true);
-      view.update({ 2: "1" }, []);
-      expect(root.querySelectorAll("#card")).toHaveLength(1);
-      expect(root.querySelector("#column #card")).toBe(card);
+      const push = jest
+        .spyOn(view, "pushWithReply")
+        .mockResolvedValue({ type: "ok", resp: {} });
       updateList(false);
+      view.update({ 2: "1" }, []);
+      updateColumn(true);
+      expect(root.querySelectorAll("#card")).toHaveLength(1);
       expect(root.querySelector("#column #card")).toBe(card);
 
-      updateList(true);
-      updateColumn(true);
-      expect(root.querySelectorAll("#card")).toHaveLength(1);
-      expect(root.querySelector("#list #card")).toBe(card);
       updateColumn(false);
       view.update({ c: { 2: { 0: "edited" } } }, []);
-      expect(root.querySelector("#list #card")?.textContent).toBe("edited");
+      updateList(true);
+      await Promise.resolve();
+      expect(root.querySelectorAll("#card")).toHaveLength(1);
+      expect(root.querySelector("#list #card")).toBe(card);
+      expect(card!.textContent).toBe("edited");
       expect(push).not.toHaveBeenCalledWith(
         null,
-        "cids_will_destroy",
+        "cids_destroyed",
         expect.anything(),
       );
     });
 
-    test("a component can return a card to the unchanged LiveView list", () => {
+    test("a card can move to a column and back in two full renders", () => {
       const card = root.querySelector("#card");
-      updateColumn(true);
+      const move = (inList: boolean) =>
+        view.update(
+          {
+            [first ? 0 : 1]: list(inList),
+            [first ? 1 : 0]: 1,
+            c: { 1: { 0: inList ? "" : 2 } },
+          },
+          [],
+        );
+      move(false);
       expect(root.querySelector("#column #card")).toBe(card);
-      updateColumn(false);
+      move(true);
       expect(root.querySelector("#list #card")).toBe(card);
     });
   });
@@ -130,55 +140,62 @@ describe("moving components", () => {
       },
     };
 
+    const leaveList = { 0: "" };
+    const leaveRow = { c: { 1: { 0: "" } } };
+    const leaveColumn = { c: { 2: { 0: "" } } };
     test.each<[string, string, object[], string]>([
-      ["the view updates", "list", [toRow, tick, { 0: "" }], "row"],
-      ["the view cancels", "row", [toList, tick, { 0: "" }], "row"],
+      ["the view updates", "list", [leaveList, tick, toRow], "row"],
       [
-        "another column removes the card",
-        "column",
-        [toRow, tick, { c: { 2: { 0: "" } } }],
+        "the card returns to the row",
+        "row",
+        [leaveRow, toList, tick, leaveList, toRow],
         "row",
       ],
       [
-        "the item cancels",
+        "another column removes the card",
+        "column",
+        [leaveColumn, tick, toRow],
+        "row",
+      ],
+      [
+        "the row gives the card back",
         "list",
-        [toRow, tick, { c: { 1: { 0: "" } } }],
+        [leaveList, toRow, tick, leaveRow, toList],
         "list",
       ],
       [
         "the item is deleted",
-        "list",
-        [toRow, tick, rows(["row-item"])],
+        "row",
+        [rows(["row-item"]), tick, toList],
         "list",
       ],
-      ["the items are reset", "list", [toRow, tick, rows([], true)], "list"],
-      ["a limit removes the item", "list", [toRow, limit], "list"],
+      ["the items are reset", "row", [rows([], true), toList], "list"],
+      ["a limit removes the item", "row", [limit, toList], "list"],
       [
-        "the item is deleted, from another column",
-        "column",
-        [toRow, rows(["row-item"])],
+        "the item is deleted before a column takes the card",
+        "row",
+        [rows(["row-item"]), toColumn],
         "column",
       ],
-      // the same, without a stream
       [
         "a component removes the nested column",
         "list",
-        [toNested, { c: { 4: { 0: "" } } }],
+        [leaveList, toNested, { c: { 4: { 0: "" } } }, toList],
         "list",
       ],
       [
-        "a component removes the nested column, from another column",
-        "column",
-        [toNested, tick, { c: { 4: { 0: "" } } }],
+        "a component removes the nested column before another column takes the card",
+        "nested",
+        [{ c: { 4: { 0: "" } } }, tick, toColumn],
         "column",
       ],
       [
-        "the view removes the new column",
-        "row",
-        [toColumn, tick, { 3: "" }],
+        "the view removes the source column",
+        "column",
+        [{ 3: "" }, tick, toRow],
         "row",
       ],
-    ])("%s", (_name, from, diffs, to) => {
+    ])("%s", async (_name, from, diffs, to) => {
       const column = (id: string) => ({
         0: from === id ? 9 : "",
         s: [`<div id="${id}">`, "</div>"],
@@ -213,27 +230,27 @@ describe("moving components", () => {
         },
         [],
       );
-      const reported: number[] = [];
-      jest
+      const card = root.querySelector("#card");
+      const push = jest
         .spyOn(view, "pushWithReply")
-        .mockImplementation((_ref, _event, payload: any) => {
-          reported.push(...payload.cids);
-          return new Promise(() => {});
-        });
+        .mockResolvedValue({ type: "ok", resp: { cids: [] } });
       // The messages reuse the diffs above, and the client modifies them.
       const update = (diff: object) =>
         view.update(JSON.parse(JSON.stringify(diff)), []);
       diffs.forEach(update);
       expect(root.querySelectorAll("#card")).toHaveLength(1);
-      expect(root.querySelector(`#${to} > #card`)).not.toBeNull();
-      expect(reported).not.toContain(9);
+      await Promise.resolve();
+      expect(root.querySelector(`#${to} > #card`)).toBe(card);
+      expect(push).not.toHaveBeenCalledWith(null, "cids_destroyed", {
+        cids: expect.arrayContaining([9]),
+      });
       update({ c: { 9: { 0: "edited" } } });
       expect(root.querySelector("#card")!.textContent).toBe("edited");
     });
   });
 
-  // Stream items and typed text only exist in the DOM. A card must keep its
-  // element, unless no parent lists it for a moment.
+  // Stream items and typed text only exist in the DOM. Keep the element
+  // across a gap between two updates until cids_will_destroy replies.
   describe("a card with a stream", () => {
     const deleteRow = {
       4: { k: { kc: 0 }, stream: ["rows", [], ["row-item"]] },
@@ -309,9 +326,9 @@ describe("moving components", () => {
       input("text").value = "typed";
       jest
         .spyOn(view, "pushWithReply")
-        .mockImplementation((_ref, _event, payload: any) => {
-          reported.push(...payload.cids);
-          return new Promise(() => {});
+        .mockImplementation(async (_ref, event, payload: any) => {
+          if (event === "cids_destroyed") reported.push(...payload.cids);
+          return { type: "ok", resp: { cids: payload.cids } };
         });
     };
     const expectKept = (parent: string) => {
@@ -331,10 +348,14 @@ describe("moving components", () => {
         ["view removes the new column", 2, { 2: "" }],
         ["stream item with the new column is deleted", 1, deleteRow],
         ["component removes the new column", 3, { c: { 4: { 0: "" } } }],
-      ])("if the %s", (_name, to, remove) => {
+      ])("after the %s", async (_name, to, remove) => {
         start(from);
+        update(from === "list" ? { 0: "" } : move(5, false));
         update(move(to));
+        expect(root.querySelector("#card")).toBe(card);
         update(remove);
+        update(from === "list" ? { 0: 9 } : move(5));
+        await Promise.resolve();
         expectKept(from);
       });
     });
@@ -367,15 +388,29 @@ describe("moving components", () => {
       const cards = ["#card-11", "#card-12"].map((id) =>
         root.querySelector(id),
       );
-      update({ c: { 3: { 0: { k: { 0: { 0: 11 }, 1: { 0: 12 }, kc: 2 } } } } });
+      update({
+        c: {
+          1: { 0: { k: { kc: 0 } } },
+          2: { 0: { k: { kc: 0 } } },
+          3: { 0: { k: { 0: { 0: 11 }, 1: { 0: 12 }, kc: 2 } } },
+        },
+      });
       expect(root.querySelector("#new")!.children).toHaveLength(2);
-      update({ 2: "" });
+      update({
+        0: 1,
+        1: 2,
+        2: "",
+        c: {
+          1: { 0: { k: { 0: { 0: 11 }, kc: 1 } } },
+          2: { 0: { k: { 0: { 0: 12 }, kc: 1 } } },
+        },
+      });
       expect(root.querySelector("#a > #card-11")).toBe(cards[0]);
       expect(root.querySelector("#b > #card-12")).toBe(cards[1]);
     });
 
-    // A full patch removes both cards from the new column. It does not reach the
-    // column in the stream item, which gets one of them back.
+    // A full patch of the LiveView does not reach the column inside a stream
+    // item. That column receives its own diff.
     test.each([
       [9, 11],
       [11, 9],
@@ -389,69 +424,84 @@ describe("moving components", () => {
       const both = {
         0: { 0: cids[0], 1: cids[1], s: ["", "", ""] },
       };
-      update({ c: { 2: both } });
+      update(move(1, false));
+      update({ 0: "", 2: 2, c: { 2: both } });
       expect(root.querySelector("#column")!.children).toHaveLength(2);
-      update(move(2, false));
+      update({ 0: { 0: 11, s: ["", ""] }, 2: 2, c: { 2: { 0: "" } } });
+      update(move(1));
       expectKept("row");
       expect(root.querySelector("#list > #other")).toBe(other);
     });
 
     test("returns to a stream item with the reply that releases a lock", () => {
       start("row");
-      update(move(2));
+      update({ c: { 1: { 0: "" }, 2: { 0: 9 } } });
       const ref = view.ref;
       const el = root.querySelector("#column")!;
       view.putRef([{ el, lock: true, loading: true }], "event", "click");
       update(move(2));
-      view.undoRefs(ref, "event", null, () => update(move(2, false)));
+      view.undoRefs(ref, "event", null, () =>
+        update({ c: { 1: { 0: 9 }, 2: { 0: "" } } }),
+      );
       expectKept("row");
     });
 
-    test("only patches the component that gets the card back", () => {
-      start("origin");
-      update(move(3));
-      input("draft").value = "unsent";
-      update({ c: { 4: { 0: "" } } });
-      expectKept("origin");
-      expect(input("draft").value).toBe("unsent");
+    // The patches for 2 and 5 run on opposite sides of the patch for 4.
+    // Removing 4's nested column must leave its card available to either.
+    describe.each([
+      ["origin", 5],
+      ["column", 2],
+    ] as const)("move out of a discarded column into %s", (parent, cid) => {
+      test.each([false, true])(
+        "keeps the card with the source locked=%s",
+        async (locked) => {
+          start("nested");
+          input("draft").value = "unsent";
+          const ref = view.ref;
+          if (locked) {
+            const el = root.querySelector("#nested")!;
+            view.putRef([{ el, lock: true, loading: true }], "event", "click");
+          }
+          update({ c: { 4: { 0: "" }, [cid]: { 0: 9 } } });
+          if (locked) view.undoRefs(ref, "event");
+          await Promise.resolve();
+          expectKept(parent);
+          expect(input("draft").value).toBe("unsent");
+        },
+      );
     });
 
     test.each([
       ["column", 2],
       ["row", 1],
-    ])("moves to a locked %s, and the old one removes it", (to, cid) => {
+    ])("moves to a locked %s", (to, cid) => {
       start("origin");
       const ref = view.ref;
       const el = root.querySelector(`#${to}`)!;
       view.putRef([{ el, lock: true, loading: true }], "event", "click");
-      update(move(cid));
-      update(move(5, false));
+      update({ c: { 5: { 0: "" }, [cid]: { 0: 9 } } });
       expect(root.querySelector("#card")).toBeNull();
       view.undoRefs(ref, "event");
       expectKept(to);
     });
 
-    test("is destroyed if the locked column disappears as well", () => {
+    test("is destroyed after confirmation if the locked column disappears", async () => {
       start("origin");
       const el = root.querySelector("#column")!;
       view.putRef([{ el, lock: true, loading: true }], "event", "click");
-      update(move(2));
-      update(move(5, false));
+      update({ c: { 5: { 0: "" }, 2: { 0: 9 } } });
       expect(reported).not.toContain(9);
       update({ 2: "" });
+      expect(calls).toEqual([]);
+      await Promise.resolve();
       expect(reported).toEqual(expect.arrayContaining([2, 9, 10]));
       expect(calls).toEqual(["destroyed"]);
       expect(view.clone).toBeNull();
     });
   });
 
-  // A column moves between two boards, together with the card that it took from
-  // the list. The list still has the card.
   describe("a column with a card moves to a locked board", () => {
-    const board = (cid: number, hasColumn: boolean) => ({
-      c: { [cid]: { 0: hasColumn ? 5 : "" } },
-    });
-    const takeCard = (cid: number) => ({ c: { [cid]: { 0: 9 } } });
+    const moveColumn = { c: { 1: { 0: "" }, 2: { 0: 5 } } };
     let card: Element;
     let child: Element;
     let teleported: Element;
@@ -507,11 +557,11 @@ describe("moving components", () => {
       reported = [];
       jest
         .spyOn(view, "pushWithReply")
-        .mockImplementation((_ref, _event, payload: any) => {
-          reported.push(...payload.cids);
-          return new Promise(() => {});
+        .mockImplementation(async (_ref, event, payload: any) => {
+          if (event === "cids_will_destroy") reported.push(...payload.cids);
+          return { type: "ok", resp: { cids: payload.cids } };
         });
-      update(takeCard(5));
+      update({ 0: "", 1: 1, c: { 1: { 0: 5 }, 5: { 0: 9 } } });
       const ref = view.ref;
       const el = root.querySelector("#b")!;
       view.putRef([{ el, lock: true, loading: true }], "event", "click");
@@ -529,38 +579,34 @@ describe("moving components", () => {
     };
 
     test("and stays there", () => {
-      update(board(2, true));
-      update(board(1, false));
+      update(moveColumn);
       ack();
       expectCard("column");
     });
 
-    test("and the board removes it before the ack", () => {
-      update(board(2, true));
-      update(board(1, false));
-      update(board(2, false));
+    test("and the board removes it before the ack", async () => {
+      update(moveColumn);
+      update({ 0: 9, 2: 2, c: { 2: { 0: "" } } });
       ack();
+      await Promise.resolve();
       expectCard("list");
       expect(root.querySelector("#column")).toBeNull();
       expect(reported).toEqual([5]);
     });
 
     test("and another column takes the card and gives it back", () => {
-      update(board(2, true));
-      update(board(1, false));
-      update(takeCard(6));
-      update({ 0: "" });
-      update({ c: { 6: { 0: "" } } });
+      update(moveColumn);
+      update({ c: { 5: { 0: "" }, 6: { 0: 9 } } });
+      expect(root.querySelector("#other > #card")).toBe(card);
+      update({ c: { 5: { 0: 9 }, 6: { 0: "" } } });
       ack();
       expectCard("column");
     });
 
     test("and everything is removed before the ack", () => {
-      update(board(2, true));
-      update(board(1, false));
-      update({ 0: "" });
+      update(moveColumn);
       expect(destroyedViews).toEqual([]);
-      update(board(2, false));
+      update({ c: { 2: { 0: "" } } });
       ack();
       expect(root.querySelector("#card")).toBeNull();
       expect(document.querySelector("#teleported")).toBeNull();
@@ -644,13 +690,13 @@ describe("moving components", () => {
           view.update({ 3: "1" }, []);
         }
         if (isMoving) {
+          view.update({ c: { 2: { 0: "" } } }, []);
           view.update(inView ? { 0: 9 } : { c: { 1: { 0: 9 } } }, []);
         }
         // The server sends the parent if the LiveView changes as well.
         const c = { 9: { 0: "new" }, ...(inView ? {} : { 1: { 0: 9 } }) };
         view.update({ ...diff, c }, []);
         if (pending === "a lock") view.undoRefs(ref, "event");
-        if (isMoving) view.update({ c: { 2: { 0: "" } } }, []);
         expect(root.querySelector("#old")).toBeNull();
         expect(root.querySelectorAll("#new")).toHaveLength(1);
         expect(calls.sort()).toEqual([
@@ -693,9 +739,11 @@ describe("moving components", () => {
       [],
     );
     const card = root.querySelector("#card");
+    view.update({ 0: "" }, []);
     view.update({ c: { 1: column("1 card", true) } }, []);
     expect(root.querySelector("#column #card")).toBe(card);
     view.update({ c: { 1: column("0 cards", false) } }, []);
+    view.update({ 0: 2 }, []);
     expect(root.querySelector("#list #card")).toBe(card);
     expect(root.querySelector("#column")!.textContent).toBe("0 cards");
   });
@@ -715,6 +763,11 @@ describe("moving components", () => {
     });
     const add = () => view.update({ c: { [cids[to]]: { 0: card() } } }, []);
     const remove = () => view.update({ c: { [cids[from]]: { 0: "" } } }, []);
+    const move = () =>
+      view.update(
+        { c: { [cids[from]]: { 0: "" }, [cids[to]]: { 0: card() } } },
+        [],
+      );
     const text = (id: string) => root.querySelector(`#${id}`)!.textContent;
 
     beforeEach(() => {
@@ -740,16 +793,16 @@ describe("moving components", () => {
       );
     });
 
-    test.each(["old", "new", "changed"])(
-      "reuse the node from a locked parent (%s first)",
+    test.each(["split", "atomic", "changed"])(
+      "reuse the node from a locked parent (%s)",
       (order) => {
         const el = root.querySelector(`#${from}`)!;
         const original = root.querySelector("#card");
         const ref = view.ref;
         view.putRef([{ el, lock: true, loading: true }], "event", "click");
-        if (order === "new") add();
-        remove();
-        if (order === "old") add();
+        if (order === "atomic") move();
+        else remove();
+        if (order === "split") add();
         if (order === "changed") {
           view.update(
             { c: { [cids[to]]: { 0: card() }, 3: { 0: "changed" } } },
@@ -780,10 +833,9 @@ describe("moving components", () => {
       const original = root.querySelector("#card");
       const push = jest.spyOn(view, "pushWithReply");
       const unlockFrom = lock(from);
-      add();
+      move();
       unlockFrom();
       const unlockTo = lock(to);
-      view.update({ c: { [cids[from]]: { 0: card() } } }, []);
       remove();
       unlockTo();
       expect(push).not.toHaveBeenCalledWith(
@@ -796,17 +848,19 @@ describe("moving components", () => {
       expect(text(to)).toBe("text function nested");
     });
 
-    test("the destination cancels a move before the source removes the card", () => {
+    test("an edited card can move back to the source", () => {
       const original = root.querySelector("#card");
       const push = jest.spyOn(view, "pushWithReply");
-      add();
+      move();
       view.update({ c: { 3: { 0: "edited" } } }, []);
-      view.update({ c: { [cids[to]]: { 0: "" } } }, []);
+      view.update(
+        { c: { [cids[to]]: { 0: "" }, [cids[from]]: { 0: card() } } },
+        [],
+      );
       expect(root.querySelector(`#${from} #card`)).toBe(original);
       expect(text(from)).toBe("edited function nested");
       expect(text(to)).toBe("");
-      add();
-      remove();
+      move();
       expect(root.querySelector(`#${to} #card`)).toBe(original);
       expect(push).not.toHaveBeenCalledWith(
         null,
@@ -815,13 +869,10 @@ describe("moving components", () => {
       );
     });
 
-    test("patch the destination first when both parents change together", () => {
+    test("reuse the node when both parents change together", () => {
       const original = root.querySelector("#card");
       const push = jest.spyOn(view, "pushWithReply");
-      view.update(
-        { c: { [cids[from]]: { 0: "" }, [cids[to]]: { 0: card() } } },
-        [],
-      );
+      move();
       expect(root.querySelector(`#${to} #card`)).toBe(original);
       expect(push).not.toHaveBeenCalledWith(
         null,
@@ -833,7 +884,15 @@ describe("moving components", () => {
     test("a view patch adds the card to the destination and edits it", () => {
       const original = root.querySelector("#card");
       view.update(
-        { 0: 1, c: { [cids[to]]: { 0: card() }, 3: { 0: "edited" } } },
+        {
+          0: 1,
+          1: 2,
+          c: {
+            [cids[from]]: { 0: "" },
+            [cids[to]]: { 0: card() },
+            3: { 0: "edited" },
+          },
+        },
         [],
       );
       expect(root.querySelectorAll("#card")).toHaveLength(1);
@@ -841,9 +900,15 @@ describe("moving components", () => {
       expect(text(to)).toBe("edited function nested");
     });
 
-    test("if the new parent updates first", () => {
-      add();
-      remove();
+    test("a common parent moves the card in a single render", () => {
+      view.update(
+        {
+          0: 1,
+          1: 2,
+          c: { [cids[from]]: { 0: "" }, [cids[to]]: { 0: card() } },
+        },
+        [],
+      );
       expect(text(to)).toBe("text function nested");
       expect(text(from)).toBe("");
       expect(root.querySelector("[data-phx-skip]")).toBeNull();
@@ -852,7 +917,7 @@ describe("moving components", () => {
     });
 
     test.each([false, true])(
-      "the old parent rerenders before removing the card (card locked=%s)",
+      "the old parent rerenders after moving the card (card locked=%s)",
       (locked) => {
         const push = jest.spyOn(view, "pushWithReply");
         const original = root.querySelector("#card")!;
@@ -864,14 +929,11 @@ describe("moving components", () => {
             "click",
           );
         }
-        add();
-        // The server still references the same card from both parents.
-        expect(root.querySelectorAll("#card")).toHaveLength(1);
-        expect(root.querySelector(`#${to} #card`)).toBe(original);
-        view.update({ c: { [cids[from]]: { 0: card() } } }, []);
+        move();
         expect(root.querySelectorAll("#card")).toHaveLength(1);
         expect(root.querySelector(`#${to} #card`)).toBe(original);
         remove();
+        expect(root.querySelectorAll("#card")).toHaveLength(1);
         if (locked) view.undoRefs(ref, "event");
         expect(push).not.toHaveBeenCalledWith(
           null,
@@ -889,11 +951,10 @@ describe("moving components", () => {
       const ref = view.ref;
       const el = root.querySelector(`#${from}`)!;
       view.putRef([{ el, lock: true, loading: true }], "event", "click");
-      add();
+      move();
       const draft = root.querySelector<HTMLInputElement>("#draft")!;
       draft.value = "unsent";
       view.update({ c: { 3: { 0: "edited" }, 4: { 0: " child" } } }, []);
-      remove();
       view.undoRefs(ref, "event");
       expect(root.querySelectorAll("#card")).toHaveLength(1);
       expect(text(from)).toBe("");
@@ -909,7 +970,7 @@ describe("moving components", () => {
     });
   });
 
-  test("keep the hook mounted when a component moves between parents", () => {
+  test("keep the hook mounted when a component moves between parents", async () => {
     const calls: string[] = [];
     const log = (event: string) =>
       function (this: any) {
@@ -942,13 +1003,19 @@ describe("moving components", () => {
       [],
     );
     expect(calls).toEqual(["mounted text"]);
-    view.update({ c: { 1: { 0: card() } } }, []);
-    expect(calls).toEqual(["mounted text"]);
     view.update({ c: { 2: { 0: "" } } }, []);
+    expect(calls).toEqual(["mounted text"]);
+    view.update({ c: { 1: { 0: card() } } }, []);
     expect(calls).toEqual(["mounted text"]);
     view.update({ c: { 3: { 0: "new" } } }, []);
     expect(calls).toEqual(["mounted text", "updated new"]);
+    const push = jest
+      .spyOn(view, "pushWithReply")
+      .mockResolvedValue({ type: "ok", resp: { cids: [3] } });
     view.update({ c: { 1: { 0: "" } } }, []);
+    expect(calls).toEqual(["mounted text", "updated new"]);
+    expect(push).toHaveBeenCalledWith(null, "cids_will_destroy", { cids: [3] });
+    await Promise.resolve();
     expect(calls).toEqual(["mounted text", "updated new", "destroyed new"]);
   });
 });

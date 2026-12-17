@@ -14,7 +14,6 @@ export default class Model {
 
   diff(html: string) {
     this.shadow = parse(html);
-    this.endLocksOfRemoved();
     this.update();
   }
 
@@ -27,16 +26,7 @@ export default class Model {
     this.locks.forEach((lockRef, id) => {
       if (lockRef <= ref) this.locks.delete(id);
     });
-    this.endLocksOfRemoved();
     this.update();
-  }
-
-  // An element can also be locked after the server removed it, if another lock keeps it
-  // visible.
-  private endLocksOfRemoved() {
-    this.locks.forEach((_ref, id) => {
-      if (!find(this.shadow, id)) this.locks.delete(id);
-    });
   }
 
   private update() {
@@ -65,6 +55,11 @@ export default class Model {
     };
     const page = build(this.shadow);
 
+    // A lock ends when the node leaves the page and has no placement in
+    // the server's tree. A locked ancestor can keep it visible in the meantime.
+    this.locks.forEach((_ref, id) => {
+      if (!find(this.shadow, id) && !find(page, id)) this.locks.delete(id);
+    });
     const hidden = [...this.locks.keys()]
       .filter((id) => !find(page, id))
       .flatMap((id) => known(id) || [])

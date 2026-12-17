@@ -2,30 +2,15 @@ import { Socket } from "phoenix";
 import LiveSocket from "phoenix_live_view/live_socket";
 import { rootContainer, simulateJoinedView } from "../test_helpers";
 
-// Random sessions with cards that move between columns.
+// Cards can move between the LiveView template, columns inside stream
+// items, and independently updated components. Columns can move between
+// boards as well. Each card streams its comments, so those rows only exist
+// in the DOM. To replay a session use FUZZ_SEED=42 FUZZ_RUNS=1.
 //
-// Cards and columns are LiveComponents. Each message from the server changes one
-// place, but can add or remove several cards. Several places can list the same card
-// until a later message removes it.
-// The places are the pool in the LiveView's own template, two normal columns, a
-// column nested in another component, and columns inside of stream items. Columns
-// can disappear while they hold a card. Elements can be locked.
-//
-// There are also two boards that list columns. These columns move between the boards
-// in the same way as cards, together with the cards that they list.
-//
-// Each card streams its comments, so they only exist in the DOM. They may only get
-// lost if no place listed the card for a moment. The client then reports it with
-// cids_will_destroy. It must not report a card that a place lists.
-//
-// When all messages have arrived, the page must show each listed card once, in a
-// place that lists it, with its latest text and its comments. The client must ask
-// the server to destroy exactly the cards that no place lists.
-//
-// The seeds are fixed. To run other sessions, or to see the steps of one:
-//
-//     FUZZ_RUNS=20000 npx jest component_ownership
-//     FUZZ_SEED=42 npx jest component_ownership
+// Each server state lists each component in at most one place. A move
+// can be one render of the common owner, or a removal and an insertion
+// queued before the client acknowledges destruction. The page can lag
+// behind while locked. The original comments must survive both cases.
 const RUNS = Number(process.env.FUZZ_RUNS || 500);
 const STEPS = 60;
 
@@ -59,7 +44,7 @@ class Server {
   // All columns that were in a board.
   boardColumns: Column[] = [];
   texts = new Map<number, string>();
-  // The comments that must be on the page. Unknown after the card was reported.
+  // A move queues the insertion before a removal report can reach the server.
   comments = new Map<number, string[]>();
   destroyed = new Set<number>();
   // Components that the client reported. They render in full when used again.
@@ -91,10 +76,14 @@ class Server {
 
   /** The cards and columns that a place or a board lists. */
   listed(): Set<number> {
-    return new Set([
+    const listed = [
       ...this.places().flatMap(({ cards }) => cards),
       ...this.boards.flatMap(({ columns }) => columns.map(({ cid }) => cid)),
-    ]);
+    ];
+    const unique = new Set(listed);
+    if (listed.length !== unique.size)
+      throw new Error("duplicate server placement");
+    return unique;
   }
 
   placesOf(card: number): Place[] {
@@ -155,7 +144,7 @@ class Server {
   willDestroy(cids: number[]) {
     cids.forEach((cid) => {
       this.marked.add(cid);
-      this.comments.delete(cid);
+      if (!this.listed().has(cid)) this.comments.delete(cid);
     });
   }
 
@@ -166,8 +155,10 @@ class Server {
     return deleted;
   }
 
+  first: [string, Diff, Set<number>] | null = null;
   /** Change something. Return a description and the diff. */
   next(): [string, Diff] {
+    this.first = null;
     const listed = [...this.listed()].filter((cid) => this.texts.has(cid));
     const board = this.pick(this.boards);
     const other = this.boards.find((b) => b !== board);
@@ -181,23 +172,40 @@ class Server {
         const cid = this.createCard(place);
         return [`create ${cid} in ${name(place)}`, this.render(place)];
       }
-      case "add":
+      case "move":
+      case "move several": {
         if (!card || place.cards.includes(card)) break;
-        place.cards.push(card);
-        return [`add ${card} to ${name(place)}`, this.render(place)];
+        const from = this.placesOf(card)[0];
+        const peers = [this.pool, this.left, this.right];
+        const common = peers.includes(from) && peers.includes(place);
+
+        const group = from.cards.filter(
+          (cid) => cid === card || this.rand() < 0.45,
+        );
+        from.cards = from.cards.filter((cid) => !group.includes(cid));
+        const label = `move ${group} from ${name(from)} to ${name(place)}`;
+        if (common && this.rand() < 0.5) {
+          place.cards.push(...group);
+          const diff: Diff = {},
+            c: Diff = {};
+          for (const owner of [from, place]) {
+            if (owner.cid === null) diff[0] = this.cards(owner, c);
+            else {
+              diff[owner === this.left ? 3 : 4] = owner.cid;
+              c[owner.cid] = { 1: this.cards(owner, c) };
+            }
+          }
+          return [label + " in one render", withComponents(diff, c)];
+        }
+        this.first = [label + " remove", this.render(from), this.listed()];
+        place.cards.push(...group);
+        return [label + " insert", this.render(place)];
+      }
       case "remove": {
         if (!place.cards.length) break;
         const removed = this.pick(place.cards);
         place.cards.splice(place.cards.indexOf(removed), 1);
         return [`remove ${removed} from ${name(place)}`, this.render(place)];
-      }
-      case "add several": {
-        const cards = listed.filter(
-          (cid) => !place.cards.includes(cid) && this.rand() < 0.7,
-        );
-        if (!cards.length) break;
-        place.cards.push(...cards);
-        return [`add ${cards} to ${name(place)}`, this.render(place)];
       }
       case "remove several": {
         const cards = place.cards.filter(() => this.rand() < 0.7);
@@ -248,9 +256,24 @@ class Server {
         ];
       }
       case "move board column": {
-        // Add it to the new board first. The old one still lists it.
         const moved = this.pick(other!.columns);
         if (!moved || board.columns.includes(moved)) break;
+        other!.columns = other!.columns.filter((c) => c !== moved);
+        if (this.rand() < 0.5) {
+          board.columns.push(moved);
+          const c: Diff = {};
+          for (const owner of this.boards)
+            c[owner.cid] = { 0: this.boardList(owner, c) };
+          return [
+            `move ${name(moved)} to board-${board.cid} in one render`,
+            { 6: 5, 7: 6, c },
+          ];
+        }
+        this.first = [
+          `remove ${name(moved)} from board-${other!.cid}`,
+          this.renderBoard(other!),
+          this.listed(),
+        ];
         board.columns.push(moved);
         return [
           `add ${name(moved)} to board-${board.cid}`,
@@ -302,14 +325,14 @@ class Server {
 
   private static actions = [
     "create",
-    "add",
-    "add",
-    "add",
+    "move",
+    "move",
+    "move",
     "remove",
     "remove",
     "remove",
-    "add several",
-    "add several",
+    "move several",
+    "move several",
     "remove several",
     "remove several",
     "render",
@@ -485,9 +508,30 @@ const run = async (seed: number) => {
     message();
     // The client handles replies in several promise callbacks.
     for (let i = 0; i < 40; i++) await Promise.resolve();
+    for (const node of [root, view.clone?.el]) {
+      if (!node) continue;
+      const seen = new Set<string>();
+      for (const el of node.querySelectorAll("[data-phx-component]")) {
+        const cid = el.getAttribute("data-phx-component");
+        if (seen.has(cid)) problems.push(`two copies of ${cid} after ${label}`);
+        seen.add(cid);
+      }
+    }
   };
   const change = (): [string, () => void] => {
     const [label, next] = server.next();
+    if (server.first) {
+      const [remove, removal, interim] = server.first;
+      log.push(`server: ${remove}`);
+      const first = clone(removal);
+      queue.push([
+        remove,
+        () => {
+          listed = interim;
+          view.update(first, []);
+        },
+      ]);
+    }
     log.push(`server: ${label}`);
     const diff = clone(next);
     const cards = server.listed();
@@ -528,6 +572,13 @@ const run = async (seed: number) => {
   }
   while (queue.length) await deliver();
 
+  if (
+    view.pendingRemoval.size ||
+    view.destroyReports.size ||
+    view.clone ||
+    root.querySelector("[data-phx-ref-lock]")
+  )
+    problems.push("leftover pending DOM or lock");
   server.boardColumns.forEach((column) => {
     const boards = server.boardsOf(column).map(({ cid }) => `board-${cid}`);
     const shown = [...root.querySelectorAll(`[id="column-${column.cid}"]`)].map(
@@ -567,15 +618,15 @@ const run = async (seed: number) => {
   return { problems, log };
 };
 
-test("random sessions with cards that move between components", async () => {
-  if (process.env.FUZZ_SEED) {
-    const { problems, log } = await run(Number(process.env.FUZZ_SEED));
-    throw new Error([...log, "", ...problems].join("\n"));
-  }
+test("moves preserve cards and streamed comments across locks", async () => {
   const failures: string[] = [];
-  for (let seed = 0; seed < RUNS; seed++) {
-    const { problems } = await run(seed);
-    if (problems.length) failures.push(`seed ${seed}: ${problems.join(", ")}`);
+  const start = Number(process.env.FUZZ_SEED || 0);
+  for (let seed = start; seed < start + RUNS; seed++) {
+    const { problems, log } = await run(seed);
+    if (problems.length) {
+      failures.push([`seed ${seed}`, ...log, ...problems].join("\n"));
+      if (failures.length === 5) break;
+    }
   }
   expect(failures).toEqual([]);
 }, 600_000);

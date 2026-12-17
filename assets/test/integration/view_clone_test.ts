@@ -36,7 +36,7 @@ describe("patching the page from a copy", () => {
     document.body.innerHTML = "";
   });
 
-  test("the copy only exists during a lock, and only if there is an update", () => {
+  test("a lock creates the copy lazily and releases it after the last update", () => {
     update({ 0: "0", s: ["<button>", "</button>"] });
     const first = lock(find("button"));
     expect(view.clone).toBeNull();

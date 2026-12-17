@@ -6,6 +6,7 @@ import {
   PHX_MAGIC_ID,
   PHX_PENDING_ATTRS,
   PHX_READONLY,
+  PHX_REF_LOCK,
   PHX_REF_SRC,
   PHX_SKIP,
   PHX_STREAM_REF,
@@ -18,8 +19,8 @@ import DOM from "./dom";
 import type View from "./view";
 
 /**
- * A copy of the DOM of a view without any locks. It exists while something in the view
- * is locked. Diffs are applied to the copy first, then the page is patched from it.
+ * A copy of the DOM of a view without any locks. It exists while a lock or a detached
+ * component has updates waiting. Diffs are applied to the copy first, then the page is patched from it.
  */
 export default class ViewClone {
   readonly el: Element;
@@ -34,11 +35,18 @@ export default class ViewClone {
   /** Elements that moved into a locked element. They are not on the page for now. */
   readonly parked = new Map<string, Element>();
   private keys: Set<string> | null = null;
+  // Inert counterparts of components waiting for a destruction reply.
+  readonly pendingRemoval = new Map<number, Element>();
 
   constructor(private view: View) {
     // Nothing runs or loads in this document.
     const doc = document.implementation.createHTMLDocument("");
     this.el = doc.importNode(view.el, true);
+    for (const [cid, el] of view.pendingRemoval) {
+      const copy = doc.importNode(el, true);
+      this.clean(copy);
+      this.pendingRemoval.set(cid, copy);
+    }
     doc.body.appendChild(this.el);
 
     // Nested LiveViews update themselves.
@@ -49,16 +57,13 @@ export default class ViewClone {
   }
 
   /** Must be called with the HTML of a diff, before it is applied to the copy. */
-  markRendered(source: Element, updates: [Element, Element][]) {
-    const sources = [source, ...updates.map(([, el]) => el)];
-    sources
-      .flatMap(DOM.portalRoots)
-      .forEach((root) =>
-        DOM.all(root, `*:not([${PHX_SKIP}])`, (el) =>
-          el.setAttribute(PHX_VERSION, this.version),
-        ),
-      );
-    sources.forEach((el) => el.setAttribute(PHX_VERSION, this.version));
+  markRendered(source: Element) {
+    DOM.portalRoots(source).forEach((root) =>
+      DOM.all(root, `*:not([${PHX_SKIP}])`, (el) =>
+        el.setAttribute(PHX_VERSION, this.version),
+      ),
+    );
+    source.setAttribute(PHX_VERSION, this.version);
   }
 
   /** A copy of the copy, as morphdom moves elements from the source to the page. */
@@ -110,8 +115,37 @@ export default class ViewClone {
     return key !== null && this.keys.has(key);
   }
 
+  // Reuse a live element if its copy is awaiting a possible reinsertion.
+  holdRemoved(el: Element) {
+    const cid = this.view.componentID(el);
+    if (
+      cid === null ||
+      el.getAttribute(PHX_VIEW_REF) !== this.view.id ||
+      !this.pendingRemoval.has(cid)
+    )
+      return false;
+    // A ref from the removed placement must still receive its acknowledgement,
+    // but it must not block patches if the element returns.
+    const expire = (node: Element) =>
+      DOM.putPrivate(node, "expiredLock", node.getAttribute(PHX_REF_LOCK));
+    if (DOM.isLocked(el)) expire(el);
+    DOM.all(el, `[${PHX_REF_LOCK}]`, expire);
+    this.view.pendingRemoval.set(cid, el);
+    DOM.all(
+      el,
+      `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`,
+      (child) => {
+        const nested = this.view.componentID(child)!;
+        if (this.pendingRemoval.has(nested))
+          this.view.pendingRemoval.set(nested, child);
+      },
+    );
+    return true;
+  }
+
   /** Keep all parts of a removed element that are still in the copy. */
   park(el: Element): boolean {
+    if (this.holdRemoved(el)) return true;
     if (this.has(el)) {
       this.parked.set(ViewClone.keyOf(el)!, el);
       return true;
@@ -125,6 +159,22 @@ export default class ViewClone {
         child.remove();
     });
     return false;
+  }
+
+  // A parked column and one of its cards can be removed independently.
+  // Separate them before collecting a subtree if only one is still needed.
+  separateParkedComponents() {
+    const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
+    for (const el of [...this.parked.values()]) {
+      if (el.parentElement) continue;
+      for (const child of DOM.all(el, selector)) {
+        const root = child.getRootNode();
+        if (root instanceof Element && this.has(root) !== this.has(child)) {
+          child.remove();
+          this.parked.set(ViewClone.keyOf(child)!, child);
+        }
+      }
+    }
   }
 
   /** Returns the existing element that belongs to an added element. */

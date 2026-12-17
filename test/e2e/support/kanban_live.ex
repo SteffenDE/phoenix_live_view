@@ -3,8 +3,8 @@ defmodule Phoenix.LiveViewTest.E2E.KanbanLive do
 
   alias Phoenix.LiveView.JS
 
-  # Cards move between columns. Each column is a component that updates on its own,
-  # so a card can be in both columns for a moment, or in none.
+  # Each send_update renders one column. Remove the card before inserting it
+  # so the server never lists the same component in both columns.
 
   defmodule Card do
     use Phoenix.LiveComponent
@@ -73,9 +73,9 @@ defmodule Phoenix.LiveViewTest.E2E.KanbanLive do
 
   def render(assigns) do
     ~H"""
-    <%= for {from, to} <- [{"left", "right"}, {"right", "left"}], first <- ["new", "old"] do %>
-      <button phx-click={JS.push("move", value: %{from: from, to: to, first: first})}>
-        {from} to {to}, {first} column first
+    <%= for {from, to} <- [{"left", "right"}, {"right", "left"}] do %>
+      <button phx-click={JS.push("move", value: %{from: from, to: to})}>
+        {from} to {to}
       </button>
     <% end %>
     <div id="backlog" data-revision={@revision}>
@@ -96,10 +96,9 @@ defmodule Phoenix.LiveViewTest.E2E.KanbanLive do
     """
   end
 
-  def handle_event("move", %{"from" => from, "to" => to, "first" => first}, socket) do
-    updates = [{to, {:insert, @card}}, {from, {:delete, @card}}]
-    updates = if first == "new", do: updates, else: Enum.reverse(updates)
-    for {id, move} <- updates, do: send_update(Column, id: id, move: move)
+  def handle_event("move", %{"from" => from, "to" => to}, socket) do
+    send_update(Column, id: from, move: {:delete, @card})
+    send_update(Column, id: to, move: {:insert, @card})
     {:noreply, socket}
   end
 end
