@@ -65,7 +65,7 @@ The last row is the main disadvantage of this version. A missing mark hides a se
 
 1. `View` creates a `ViewClone` when a diff arrives while the view has locks. It also does so for a diff that changes a detached component, which is a removed component that waits for the server to confirm its removal.
 2. `View.patchClone` applies the diff to the copy with a regular `DOMPatch`. This includes stream operations, component moves and portals. Hooks and DOM callbacks do not run for the copy.
-3. During this patch, `DOMPatch` calls `markVisited` for each element that morphdom adds or updates. It does not mark elements with `data-phx-skip`.
+3. During this patch, `DOMPatch` calls `markVisited` for each element that it creates or updates. It does not mark elements with `data-phx-skip`, or existing elements that only move.
 4. `View.patchFromClone` calls `ViewClone.source()`. This returns a second copy, because morphdom moves elements from its source to the page. `source()` also records which elements of the second copy have updates.
 5. `DOMPatch` patches the page from this source. `onBeforeElUpdated` handles each element in one of three ways:
    - **Skip it** if it is locked on the page, or if neither the element nor anything inside of it was visited.
@@ -76,37 +76,60 @@ The last row is the main disadvantage of this version. A missing mark hides a se
 
 When you change `DOMPatch`, make sure that `markVisited` still runs for every element that a patch changes in the copy. Call `takeUpdate` only when the page receives the element.
 
+## Comparing with a session without locks
+
+The random sessions in `assets/test/locks` have a check named `client state`. It runs each session twice, with and without the lock steps. After each step, the client adds an attribute to every element. A patch removes these attributes from the elements that it updates. Once nothing is locked, both pages must have kept the same attributes.
+
+One difference is allowed. If the server updated an element while the update waited for a lock, the client changed an outdated element. The later update can then remove this change.
+
+The check is stricter than the documented guarantees, which do not protect attributes that client code adds. It shows whether a lock changes which elements a patch touches. The table shows how many of the first 1,000 sessions failed it.
+
+| Version | Failed sessions |
+| --- | --- |
+| `sd-view-clone` with `pendingUpdates` | 814 |
+| `main` (`128963a8`) | 618 |
+| `sd-lock-clones` | 416 |
+| This branch at `59d5f346` | 16 |
+| This branch at `bf99669c` | 0, and 9 of the first 20,000 |
+
+To see minimal sessions for failures, run:
+
+```sh
+FUZZ_CHECK="client state" FUZZ_RUNS=1000 npx jest assets/test/locks -t seeds
+```
+
+Runs with more than about 2,000 sessions can run out of memory. Use `FUZZ_SEED` to continue with later seeds.
+
 ## Known problems
 
-`main` handles the first three cases correctly.
-
-- **A nested component changes while its parent is removed.** If the parent returns later, the change is missing. This happens without any lock and also on `sd-view-clone`. To reproduce it, run:
-
-  ```sh
-  FUZZ_CHECK="page with locks" FUZZ_SEED=3895 FUZZ_RUNS=1 npx jest assets/test/locks -t seeds
-  ```
+`main` handles the first two cases correctly.
 
 - **Some updates inside `phx-update="ignore"` are lost.** The replay stops at an ignored element that was visited itself. This affects a deleted stream item if the diff also visits the ignored element around the stream. It also affects a locked component in an ignored element, if the reply to its event changes the ignored element. Continuing with the children is not a safe fix, because it can overwrite content that belongs to the client.
 - **Elements that client code adds can be removed.** To reach an update, morphdom compares the children of each element on the way to it with the copy. It removes children that the copy does not have. An ignored container protects them.
+- **A component that moves into a locked element can lose client state.** The second match puts the element of the page into the source tree, which is discarded if its new parent is locked. This causes the 9 failures above.
+- **A locked component can be updated before its reply.** This needs a component that leaves its parent in the same update that removes the parent. One of 24,000 sessions shows it (seed 12568).
 - **Updates are slower while something is locked.** See the timings below.
+
+`sd-view-clone-links` fixes the first four problems.
 
 ## Verification
 
-All results are for `sd-view-clone-visited` on top of `a4be6eb9`.
+All results are for `sd-view-clone-visited` at `bf99669c`.
 
 | Check | Result |
 | --- | --- |
-| Jest | 724 passed |
-| 5,000 random sessions with locks (seeds 1000 to 5999) | 1 failed, seed 3895 (see above). `sd-lock-clones` fails 5 of these sessions. |
-| 3,000 random sessions with component moves (seeds 200000 to 202999) | All passed |
-| End-to-end tests in Chromium 159 | 249 passed. Three more repetitions also passed. |
-| End-to-end tests in Firefox 159, three repetitions | 741 passed, 6 skipped |
+| Jest | 731 passed |
+| 24,000 random sessions with locks (seeds 1 to 24000) | 1 failed, seed 12568 |
+| 20,000 random sessions comparing client state (seeds 1 to 20000) | 9 failed |
+| 3,000 random sessions with component moves (seeds 700000 to 702999) | All passed |
+| End-to-end tests in Chromium 159 | 249 passed |
+| End-to-end tests in Firefox 159 | 246 passed, 2 skipped, 1 failed |
 
-The first Firefox runs failed because the test server ran out of file descriptors, which broke script downloads. The result above is from a run with a higher limit. An upload test (`issues/2835.spec.js`) also failed in the first Firefox run. It also fails from time to time with `pendingUpdates`. It passed in all later runs of this branch. WebKit was not tested.
+The Firefox failure is an upload test (`issues/2835.spec.js`). It also fails on `main`, in 2 of 60 repetitions. The test server needs a higher limit for open files than the default of 1,024. Without it, script downloads fail in Firefox after about 200 tests. WebKit was not tested.
 
 ### Timings
 
-Median time in headless Chromium 154 for an update and an empty reply. The page has 3,000 rows and no server. In the locked cases, only an unrelated button is locked.
+Median time in headless Chromium 154 for an update and an empty reply, measured at `59d5f346`. The page has 3,000 rows and no server. In the locked cases, only an unrelated button is locked.
 
 | Page | `main` | `pendingUpdates` | Visited elements |
 | --- | --- | --- | --- |
