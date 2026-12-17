@@ -52,6 +52,46 @@ describe("patching the page from a copy", () => {
     expect(view.clone).toBeNull();
   });
 
+  test("component-only diffs skip unrelated branches and retry earlier locked components", () => {
+    update({
+      0: 1,
+      1: 2,
+      s: ["<main><aside></aside><section>", "</section>", "</main>"],
+      c: {
+        1: component("first"),
+        2: { 0: "second", s: ['<div id="other">', "</div>"], r: 1 },
+      },
+    });
+    const ref = lock(find("#component"));
+    update({ c: { 1: { 0: "waiting" } } });
+    // This marker makes a patch to the unrelated branch observable.
+    find("aside").textContent = "untouched";
+    update({ c: { 2: { 0: "ready" } } });
+    expect(find("#component").textContent).toBe("first");
+    expect(find("#other").textContent).toBe("ready");
+    expect(find("aside").textContent).toBe("untouched");
+    view.undoRefs(ref, "event");
+    expect(find("#component").textContent).toBe("waiting");
+    expect(find("aside").textContent).toBe("untouched");
+  });
+
+  test("a view diff widens the patch until the copy is discarded", () => {
+    update({
+      0: "old",
+      1: 1,
+      s: ["<button>", "</button>", ""],
+      c: { 1: component("first") },
+    });
+    const ref = lock(find("button"));
+    update({ c: { 1: { 0: "second" } } });
+    update({ 0: "new" });
+    update({ c: { 1: { 0: "third" } } });
+    expect(find("button").textContent).toBe("old");
+    view.undoRefs(ref, "event");
+    expect(find("button").textContent).toBe("new");
+    expect(find("#component").textContent).toBe("third");
+  });
+
   test("replaying the copy respects focus, ignored attributes and ignored content", () => {
     update({
       0: 1,

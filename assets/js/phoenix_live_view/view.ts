@@ -1095,10 +1095,10 @@ export default class View {
 
   // Apply a diff to the copy, as if nothing was locked.
   private patchClone(clone: ViewClone, diff) {
-    clone.startUpdate();
     const removed: Array<Element> = [];
     const componentOnly = this.rendered!.isComponentOnlyDiff(diff);
     const changedCIDs = new Set(this.rendered!.componentCIDs(diff));
+    clone.startUpdate(componentOnly ? changedCIDs : null);
     const places = new ComponentPlaces(this, clone, changedCIDs);
     const perform = (html, streams, cid) => {
       const patch = new DOMPatch(this, clone.el, html, streams, cid, {

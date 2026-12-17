@@ -5,6 +5,8 @@ import {
   PHX_EVENT_CLASSES,
   PHX_MAGIC_ID,
   PHX_PENDING_ATTRS,
+  PHX_PORTAL,
+  PHX_SKIP,
   PHX_READONLY,
   PHX_REF_LOCK,
   PHX_REF_SRC,
@@ -26,6 +28,8 @@ export default class ViewClone {
   needsPatch = false;
   /** Elements that moved into a locked element. They are not on the page for now. */
   readonly parked = new Map<string, Element>();
+  // Once the view itself has rendered, any part of the copy may need patching.
+  private changed: Set<number> | null = new Set();
   private keys: Set<string> | null = null;
   // Inert counterparts of components waiting for a destruction reply.
   readonly pendingRemoval = new Map<number, Element>();
@@ -50,10 +54,32 @@ export default class ViewClone {
 
   /** A copy of the copy, as morphdom moves elements from the source to the page. */
   source(): Element {
-    return this.el.cloneNode(true) as Element;
+    const source = this.el.cloneNode(true) as Element;
+    if (!this.changed || source.querySelector(`template[${PHX_PORTAL}]`))
+      return source;
+
+    // Leave branches outside the paths to changed components alone. A prior
+    // change can still be waiting for a lock, so keep all CIDs until we drop the copy.
+    const paths = new Set<Element>();
+    const roots = new Set<Element>();
+    for (const el of DOM.all(source, `[${PHX_COMPONENT}]`)) {
+      if (!this.changed.has(this.view.componentID(el)!)) continue;
+      roots.add(el);
+      for (let p = el.parentElement; p && !paths.has(p); p = p.parentElement)
+        paths.add(p);
+    }
+    const visit = (el: Element) => {
+      if (roots.has(el)) return;
+      if (paths.has(el)) Array.from(el.children).forEach(visit);
+      else el.setAttribute(PHX_SKIP, "");
+    };
+    Array.from(source.children).forEach(visit);
+    return source;
   }
 
-  startUpdate() {
+  startUpdate(cids: Set<number> | null) {
+    if (!cids) this.changed = null;
+    else cids.forEach((cid) => this.changed?.add(cid));
     this.needsPatch = true;
     this.keys = null;
   }
