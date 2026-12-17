@@ -1150,8 +1150,7 @@ export default class View {
       this.pendingRemoval.delete(cid);
       clone.parked.set(ViewClone.keyOf(el)!, el);
     });
-    const source = clone.source();
-    const patch = new DOMPatch(this, this.el, source, new Set(), null, {
+    const patch = new DOMPatch(this, this.el, clone.el, new Set(), null, {
       isFromClone: true,
     });
     const phxChildrenAdded = this.performPatch(patch, true);

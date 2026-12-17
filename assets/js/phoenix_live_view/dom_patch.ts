@@ -26,6 +26,7 @@ import morphdom from "morphdom";
 import View from "./view";
 import LiveSocket from "./live_socket";
 import type ViewClone from "./view_clone";
+import ClonePatch from "./clone_patch";
 import type ComponentPlaces from "./component_places";
 
 type Stream = Set<any>;
@@ -146,7 +147,8 @@ export default class DOMPatch {
   }
 
   perform(isJoinPatch) {
-    const { view, liveSocket, html, container, clone, isFromClone } = this;
+    const { view, liveSocket, html, container, clone, isFromClone, targetCID } =
+      this;
     const reportError = (code, message, metadata, context?) =>
       view.logError(code, message, metadata, context);
     const { targetContainer } = this;
@@ -172,7 +174,6 @@ export default class DOMPatch {
     const phxPatchFocused = liveSocket.binding(PHX_PATCH_FOCUSED);
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
-    const unchanged = new Set<Element>();
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
 
     // as the portal target itself could be at the end of the DOM,
@@ -182,16 +183,10 @@ export default class DOMPatch {
 
     let externalFormTriggered: Element | null = null;
 
-    const morph = (
-      targetContainer,
-      source,
-      withChildren = this.withChildren,
-    ) => {
+    const callbacksFor = (targetContainer, withChildren): MorphdomOptions => {
       // An element in the patched element itself is found by morphdom.
       const findExisting = (el: Element): Element | null =>
-        isFromClone
-          ? view.clone!.findExisting(el, targetContainer)
-          : (this.places?.take(el, targetContainer) ?? null);
+        this.places?.take(el, targetContainer) ?? null;
 
       const morphCallbacks: MorphdomOptions = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
@@ -222,8 +217,7 @@ export default class DOMPatch {
         },
         // skip indexing from children when container is stream
         skipFromChildren: (from) => {
-          // the copy contains all items
-          return !isFromClone && from.getAttribute(phxUpdate) === PHX_STREAM;
+          return from.getAttribute(phxUpdate) === PHX_STREAM;
         },
         // tell morphdom how to add a child
         addChild: (parent: Element, child: Element) => {
@@ -233,6 +227,7 @@ export default class DOMPatch {
           }
 
           this.setStreamRef(child, ref);
+          clone?.moved.add(child);
 
           // streaming
           if (streamAt === 0) {
@@ -273,8 +268,6 @@ export default class DOMPatch {
             morph(existing, el, true);
             return existing;
           }
-          if (clone)
-            [el, ...DOM.all(el, "*")].forEach((el) => clone.markVisited(el));
           DOM.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
             const existing = el.contains(child) && findExisting(child);
             if (!existing) return;
@@ -300,10 +293,9 @@ export default class DOMPatch {
 
           this.maybeReOrderStream(el, true);
           this.keepStreamRef(el, el);
-          if (isFromClone) view.clone!.takeUpdate(el);
 
           // phx-portal handling
-          if (DOM.isPortalTemplate(el)) {
+          if (DOM.isPortalTemplate(el) && !isFromClone) {
             portalCallbacks.push(() =>
               clone
                 ? this.patchPortal(el, el, morph)
@@ -333,7 +325,12 @@ export default class DOMPatch {
 
           // data-phx-runtime-hook
           if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
-            el = this.handleRuntimeHook(el as HTMLScriptElement, html);
+            const script = this.handleRuntimeHook(
+              el as HTMLScriptElement,
+              html,
+            );
+            view.clone?.replaceLink(el, script);
+            el = script;
           }
 
           added.push(el);
@@ -394,7 +391,6 @@ export default class DOMPatch {
           return true;
         },
         onElUpdated: (el) => {
-          if (unchanged.has(el)) return;
           if (DOM.isNowTriggerFormExternal(el, phxTriggerExternal)) {
             externalFormTriggered = el;
           }
@@ -404,16 +400,6 @@ export default class DOMPatch {
         onBeforeElUpdated: (fromEl, toEl) => {
           // morphdom finds an element again after it was reused in an added element
           if (fromEl === toEl) return false;
-          if (isFromClone) {
-            const copy = view.clone!;
-            if (DOM.isLocked(fromEl) || !copy.hasUpdate(toEl)) return false;
-            if (!copy.takeUpdate(toEl) && !DOM.isPortalTemplate(toEl)) {
-              // Only visit its children. The element itself and its hook stay as they are.
-              DOM.mergeAttrs(toEl, fromEl);
-              unchanged.add(fromEl);
-              return fromEl;
-            }
-          }
           this.keepStreamRef(fromEl, toEl);
           DOM.syncPendingAttrs(fromEl, toEl);
           DOM.maintainPrivateHooks(
@@ -541,8 +527,14 @@ export default class DOMPatch {
         },
       };
 
-      morphdom(targetContainer, source, morphCallbacks);
+      return morphCallbacks;
     };
+    const morph = (targetContainer, source, withChildren = this.withChildren) =>
+      morphdom(
+        targetContainer,
+        source,
+        callbacksFor(targetContainer, withChildren),
+      );
 
     this.trackBeforeUpdated(container, container);
 
@@ -590,7 +582,22 @@ export default class DOMPatch {
         source = this.parse(html as string);
         this.places.prepare(source as Element);
       }
-      morph(targetContainer, source);
+      if (isFromClone) {
+        new ClonePatch(
+          view,
+          view.clone!,
+          callbacksFor(targetContainer, true),
+          liveSocket.hasUpdateCallback(),
+        ).perform();
+      } else {
+        // the callbacks don't run for the container of the view itself
+        if (targetCID === null) clone?.markVisited(targetContainer);
+        const parent = targetContainer.parentNode;
+        morph(targetContainer, source);
+        // a component can have a new root element
+        if (parent && targetContainer.parentNode !== parent)
+          clone?.markVisited(parent);
+      }
 
       // normal patch complete, teleport elements now
       // and handle nested teleportation up to depth 5
@@ -731,6 +738,7 @@ export default class DOMPatch {
     } else {
       // only remove the element now if it has no phx-remove binding
       if (!this.maybePendingRemove(child)) {
+        if (child.parentElement) this.clone?.markVisited(child.parentElement);
         if (this.places?.detach(child)) return;
         child.remove();
         this.onNodeDiscarded(child);
@@ -770,9 +778,10 @@ export default class DOMPatch {
     if (!el.parentElement) {
       return;
     }
+    this.clone?.moved.add(el);
 
     if (streamAt === 0) {
-      this.moveOrInsertBefore(
+      DOM.moveOrInsertBefore(
         el.parentElement,
         el,
         el.parentElement.firstElementChild,
@@ -781,13 +790,13 @@ export default class DOMPatch {
       const children = Array.from(el.parentElement.children);
       const oldIndex = children.indexOf(el);
       if (streamAt >= children.length - 1) {
-        this.moveOrInsertBefore(el.parentElement, el, null);
+        DOM.moveOrInsertBefore(el.parentElement, el, null);
       } else {
         const sibling = children[streamAt];
         if (oldIndex > streamAt) {
-          this.moveOrInsertBefore(el.parentElement, el, sibling);
+          DOM.moveOrInsertBefore(el.parentElement, el, sibling);
         } else {
-          this.moveOrInsertBefore(
+          DOM.moveOrInsertBefore(
             el.parentElement,
             el,
             sibling.nextElementSibling,
@@ -797,25 +806,6 @@ export default class DOMPatch {
     }
 
     this.maybeLimitStream(el);
-  }
-
-  // Reorder a child within its parent. When supported, use the atomic
-  // moveBefore (https://developer.mozilla.org/en-US/docs/Web/API/Node/moveBefore)
-  // so connected custom elements (and other state-bearing nodes like iframes)
-  // are not disconnected and reconnected by the move. Falls back to
-  // insertBefore otherwise. Passing `ref === null` moves to the end.
-  // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
-  private moveOrInsertBefore(parent, child, ref) {
-    if (typeof parent.moveBefore === "function") {
-      try {
-        parent.moveBefore(child, ref);
-        return;
-      } catch {
-        // moveBefore can throw (e.g. HierarchyRequestError) in cases where
-        // an atomic move is not possible; fall back to insertBefore.
-      }
-    }
-    parent.insertBefore(child, ref);
   }
 
   private maybeLimitStream(el) {
@@ -943,12 +933,6 @@ export default class DOMPatch {
     // We need to clone the element, because in some cases morphdom might
     // morph the same element multiple times and morphdom modifies the source
     // element.
-    if (this.isFromClone) {
-      // the content is only used once here
-      morph(portalTarget, toTeleport, true);
-      this.view.pushPortalElementId(portalTarget.id);
-      return;
-    }
     morph(portalTarget, toTeleport.cloneNode(true), true);
     toTeleport.removeAttribute(PHX_TELEPORTED_REF);
     toTeleport.removeAttribute(PHX_TELEPORTED_SRC);

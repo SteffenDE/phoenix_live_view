@@ -1,0 +1,282 @@
+import morphdom from "morphdom";
+import {
+  PHX_PORTAL,
+  PHX_STREAM,
+  PHX_STREAM_REF,
+  PHX_TELEPORTED_REF,
+  PHX_TELEPORTED_SRC,
+} from "./constants";
+import DOM from "./dom";
+import type View from "./view";
+import type ViewClone from "./view_clone";
+
+// morphdom handles the properties of these elements
+const FORM_FIELDS = ["input", "select", "textarea"];
+
+// Like morphdom, which keeps the namespace of attributes such as xlink:href.
+const syncAttributes = (el: Element, target: Element) => {
+  for (const { namespaceURI, name, localName, value } of target.attributes) {
+    if (el.getAttributeNS(namespaceURI, localName) !== value)
+      el.setAttributeNS(namespaceURI, name, value);
+  }
+  for (const { namespaceURI, localName } of Array.from(el.attributes)) {
+    if (!target.hasAttributeNS(namespaceURI, localName))
+      el.removeAttributeNS(namespaceURI, localName);
+  }
+};
+
+/**
+ * Applies the changes in the copy of a view to the page. Elements in the copy are linked to
+ * their elements on the page, so nothing has to be matched again.
+ */
+export default class ClonePatch {
+  // Changed nodes and everything around them
+  private changes = new Set<Node>();
+  // What an element on the page should look like. Callbacks can change it.
+  private targets = new Map<Node, Node>();
+  // The nodes of the copy that the children of a target were made from
+  private sources = new Map<Node, Node>();
+  private withChildren = new Set<Node>();
+  private added: Node[] = [];
+  private unused: [node: ChildNode, parent: Node][] = [];
+  private portals: [template: HTMLTemplateElement, onPage: Element][] = [];
+
+  constructor(
+    private view: View,
+    private clone: ViewClone,
+    private callbacks: any,
+    private hasUpdateCallback: boolean,
+  ) {}
+
+  perform() {
+    const { clone, view } = this;
+    this.collectChanges();
+    if (clone.visited.delete(clone.el)) {
+      this.patchChildren(clone.el, view.el, clone.el);
+    } else {
+      this.patchInside(clone.el);
+    }
+    this.notifyAdded();
+    for (const [template, onPage] of this.portals) {
+      this.patchPortal(template, onPage);
+      this.notifyAdded();
+    }
+    // Other places had the chance to take elements out of removed ones.
+    this.unused.forEach(([node, parent]) => {
+      if (node.parentNode === parent) this.discard(node);
+    });
+  }
+
+  private collectChanges() {
+    const templates = new Map<Node, Node>();
+    this.clone.all("template").forEach((el) => {
+      if (DOM.isPortalTemplate(el)) templates.set(el.content, el);
+    });
+    this.clone.visited.forEach((visited) => {
+      let node: Node | null | undefined = visited;
+      while (node && !this.changes.has(node)) {
+        this.changes.add(node);
+        node = node.parentNode || templates.get(node);
+      }
+    });
+  }
+
+  /** Updates a node on the page unless it is locked. The change waits in this case. */
+  private patch(node: Node, onPage: Node) {
+    if (!(node instanceof Element)) {
+      if (onPage.nodeValue !== node.nodeValue)
+        onPage.nodeValue = node.nodeValue;
+      return;
+    }
+    const el = onPage as Element;
+    if (!this.changes.has(node) || DOM.isLocked(el)) return;
+    const isVisited = this.clone.visited.delete(node);
+
+    if (DOM.isPortalTemplate(node)) {
+      this.portals.push([node, el]);
+    } else if (FORM_FIELDS.includes(node.localName)) {
+      DOM.all(node, "*", (child) => this.clone.visited.delete(child));
+      morphdom(el, this.targetOf(node, true), this.callbacks);
+    } else if (!isVisited) {
+      this.patchInside(node);
+    } else {
+      const target = this.targetOf(node, !!this.view.getHook(el));
+      if (this.callbacks.onBeforeElUpdated(el, target) !== false) {
+        syncAttributes(el, target);
+        this.callbacks.onElUpdated(el);
+        this.patchChildren(node, el, target);
+      } else if (DOM.isIgnored(el, this.view.binding("update"))) {
+        this.patchInside(node);
+      }
+    }
+  }
+
+  // Nothing was added, moved or removed here.
+  private patchInside(node: Element) {
+    node.childNodes.forEach((child) => {
+      const onPage = this.changes.has(child) && this.clone.onPage(child);
+      if (onPage) this.patch(child, onPage);
+    });
+  }
+
+  private patchChildren(node: Element, onPage: Element, target: Element) {
+    const children = this.placeChildren(node, target);
+    if (DOM.isPhxUpdate(onPage, this.view.binding("update"), [PHX_STREAM]))
+      return this.patchStream(onPage, children);
+    const isUsed = new Set<Node>(children);
+    const nextUsed = (node: Node | null) => {
+      while (node && !isUsed.has(node)) node = node.nextSibling;
+      return node;
+    };
+    let next = nextUsed(onPage.firstChild);
+    for (const child of children) {
+      if (child === next || child === nextUsed(next && next.nextSibling)) {
+        // in the second case, the element before it moves to a later position
+        next = nextUsed(child.nextSibling);
+      } else {
+        onPage.insertBefore(child, next);
+      }
+    }
+    onPage.childNodes.forEach((child) => {
+      if (!isUsed.has(child)) this.unused.push([child, onPage]);
+    });
+  }
+
+  // Like a regular patch, only place the items that the server inserted or moved, and only
+  // remove what it deleted. Client code can reorder the other items and add elements.
+  private patchStream(onPage: Element, children: Node[]) {
+    const isUsed = new Set(children);
+    const others = `:scope > :not([${PHX_STREAM_REF}])`;
+    let next: Node | null = null;
+    for (const child of children.reverse()) {
+      const source = this.clone.inCopy(child)!;
+      const isMoved = this.clone.moved.delete(source);
+      if (child.parentNode !== onPage || isMoved) {
+        const isItem = (child as Element).hasAttribute?.(PHX_STREAM_REF);
+        // items are before all other children
+        DOM.moveOrInsertBefore(
+          onPage,
+          child,
+          next || (isItem ? onPage.querySelector(others) : null),
+        );
+      }
+      next = child;
+    }
+    onPage.childNodes.forEach((child) => {
+      if (!isUsed.has(child) && this.clone.inCopy(child))
+        this.unused.push([child, onPage]);
+    });
+  }
+
+  // A callback can add or remove children of a target that has them.
+  private placeChildren(node: Element, target: Element): Node[] {
+    if (!this.withChildren.has(target))
+      return Array.from(node.childNodes, (child) => this.place(child));
+    return Array.from(target.childNodes, (child) => {
+      const source = this.sources.get(child);
+      if (source) return this.place(source);
+      this.added.push(child);
+      return child;
+    });
+  }
+
+  /** Returns the up-to-date node for the page. */
+  private place(node: Node): Node {
+    const existing = this.clone.onPage(node) || this.clone.adopt(node);
+    if (existing) {
+      // only adopted elements were visited just now
+      if (this.clone.visited.has(node)) this.changes.add(node);
+      this.patch(node, existing);
+      return existing;
+    }
+    return node instanceof Element
+      ? this.create(node)
+      : this.add(node, node.cloneNode());
+  }
+
+  private create(node: Element): Element {
+    const el = this.targetOf(node, false);
+    this.clone.visited.delete(node);
+    this.add(node, el);
+    DOM.maintainPrivateHooks(
+      el,
+      el,
+      this.view.binding("viewport-top"),
+      this.view.binding("viewport-bottom"),
+    );
+    if (DOM.isPortalTemplate(node)) {
+      this.portals.push([node, el]);
+    } else if (node instanceof HTMLTemplateElement) {
+      (el as HTMLTemplateElement).content.replaceChildren(
+        node.content.cloneNode(true),
+      );
+    }
+    el.replaceChildren(...this.placeChildren(node, el));
+    return el;
+  }
+
+  private add(node: Node, onPage: Node): Node {
+    this.clone.link(node, onPage);
+    this.added.push(onPage);
+    return onPage;
+  }
+
+  private notifyAdded() {
+    const added = this.added;
+    this.added = [];
+    added.forEach((node) => this.callbacks.onNodeAdded(node));
+  }
+
+  private discard(node: ChildNode) {
+    if (this.callbacks.onBeforeNodeDiscarded(node) === false) return;
+    node.remove();
+    const notify = (node: Node) => {
+      this.callbacks.onNodeDiscarded(node);
+      node.childNodes.forEach(notify);
+    };
+    notify(node);
+  }
+
+  private patchPortal(template: HTMLTemplateElement, onPage: Element) {
+    (onPage as HTMLTemplateElement).content.replaceChildren(
+      template.content.cloneNode(true),
+    );
+    const content = template.content.firstElementChild;
+    const selector = template.getAttribute(PHX_PORTAL)!;
+    const container = document.querySelector(selector);
+    if (!container) {
+      throw new Error("portal target with selector " + selector + " not found");
+    }
+    if (!content?.id) {
+      throw new Error(
+        "phx-portal template must have a single root element with ID!",
+      );
+    }
+    const target = this.targetOf(content, false);
+    target.setAttribute(PHX_TELEPORTED_REF, this.view.id);
+    target.setAttribute(PHX_TELEPORTED_SRC, template.id);
+    const el = this.place(content) as Element;
+    if (!container.contains(el)) container.appendChild(el);
+    this.view.pushPortalElementId(el.id);
+  }
+
+  // A hook or callback can look at the children, too.
+  private targetOf(node: Element, withChildren: boolean): Element {
+    const existing = this.targets.get(node);
+    if (existing) return existing as Element;
+    const isDeep = withChildren || this.hasUpdateCallback;
+    const target = node.cloneNode(isDeep);
+    const add = (node: Node, target: Node) => {
+      this.targets.set(node, target);
+      if (!isDeep) return;
+      this.withChildren.add(target);
+      const children = target.childNodes;
+      node.childNodes.forEach((child, i) => {
+        this.sources.set(children[i], child);
+        add(child, children[i]);
+      });
+    };
+    add(node, target);
+    return target as Element;
+  }
+}

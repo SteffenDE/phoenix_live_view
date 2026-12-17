@@ -70,6 +70,8 @@ const BUFFERS = Object.freeze({ RenderingBuffer, ReportingBuffer });
  */
 export const isUsedInput = (el) => DOM.isUsedInput(el);
 
+const noCallback = () => {};
+
 /**
  * Options for configuring the LiveSocket instance.
  */
@@ -409,7 +411,7 @@ export default class LiveSocket {
         onPatchStart: closure(),
         onPatchEnd: closure(),
         onNodeAdded: closure(),
-        onBeforeElUpdated: closure(),
+        onBeforeElUpdated: noCallback,
       },
       opts.dom || {},
     );
@@ -651,6 +653,11 @@ export default class LiveSocket {
     this.unloaded = true;
     this.destroyAllViews();
     this.disconnect();
+  }
+
+  /** @internal */
+  hasUpdateCallback(): boolean {
+    return this.domCallbacks.onBeforeElUpdated !== noCallback;
   }
 
   /** @internal */

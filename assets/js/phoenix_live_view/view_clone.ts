@@ -28,10 +28,12 @@ export default class ViewClone {
   readonly parked = new Map<string, Element>();
   // Elements that a patch visited and that the page did not receive yet. The server sent
   // nothing for the other ones, so the page keeps its own version of them.
-  private readonly visited = new WeakSet<Element>();
-  // The elements of the source to apply to the page. A visited element maps to its original
-  // in the copy. An element maps to null if only elements inside of it were visited.
-  private updates = new Map<Element, Element | null>();
+  readonly visited = new Set<Node>();
+  /** Stream items that a patch put at a new position in the copy. */
+  readonly moved = new Set<Node>();
+  // The nodes on the page that belong to the nodes of the copy, and the other way around
+  private links = new WeakMap<Node, Node>();
+  private origins = new WeakMap<Node, Node>();
   private keys: Set<string> | null = null;
   // Inert counterparts of components waiting for a destruction reply.
   readonly pendingRemoval = new Map<number, Element>();
@@ -40,6 +42,7 @@ export default class ViewClone {
     // Nothing runs or loads in this document.
     const doc = document.implementation.createHTMLDocument("");
     this.el = doc.importNode(view.el, true);
+    this.linkAll(this.el, view.el);
     // A removed component can contain other ones. Copy them together.
     const waiting = new Set(view.pendingRemoval.values());
     waiting.forEach((el) => {
@@ -47,6 +50,7 @@ export default class ViewClone {
         if (waiting.has(up)) return;
       }
       const copy = doc.importNode(el, true);
+      this.linkAll(copy, el);
       this.clean(copy);
       view.indexComponents([copy], this.pendingRemoval);
     });
@@ -59,46 +63,53 @@ export default class ViewClone {
     this.roots().forEach((root) => this.clean(root));
   }
 
-  /** A copy of the copy, as morphdom moves elements from the source to the page. */
-  source(): Element {
-    const source = this.el.cloneNode(true) as Element;
-    // New elements on the page come from an earlier source, so start from scratch.
-    this.updates = new Map();
-    this.collectUpdates(this.el, source);
-    return source;
-  }
-
-  private collectUpdates(el: Element, copy: Element): boolean {
-    const childrenOf = (parent: Element) =>
-      DOM.isPortalTemplate(parent) ? parent.content.children : parent.children;
-    const copies = childrenOf(copy);
-    let hasUpdates = false;
-    Array.from(childrenOf(el)).forEach((child, index) => {
-      if (this.collectUpdates(child, copies[index])) hasUpdates = true;
-    });
-    const isVisited = this.visited.has(el);
-    if (isVisited || hasUpdates) this.updates.set(copy, isVisited ? el : null);
-    return isVisited || hasUpdates;
-  }
-
-  /** Must be called for each element that a patch updates in the copy or creates for it. */
-  markVisited(el: Element) {
+  /** Must be called for each element that a patch updates in the copy. */
+  markVisited(el: Node) {
     this.visited.add(el);
   }
 
-  /** Whether an element of the source, or something inside of it, was visited. */
-  hasUpdate(el: Element): boolean {
-    return this.updates.has(el);
+  link(node: Node, onPage: Node) {
+    this.links.set(node, onPage);
+    this.origins.set(onPage, node);
+  }
+
+  private linkAll(node: Node, onPage: Node) {
+    this.link(node, onPage);
+    const children = onPage.childNodes;
+    node.childNodes.forEach((child, i) => this.linkAll(child, children[i]));
+  }
+
+  onPage(node: Node): Node | undefined {
+    return this.links.get(node);
+  }
+
+  inCopy(onPage: Node): Node | undefined {
+    return this.origins.get(onPage);
+  }
+
+  /** A node on the page was replaced with another one. */
+  replaceLink(old: Node, onPage: Node) {
+    const node = this.inCopy(old);
+    if (node) this.link(node, onPage);
   }
 
   /**
-   * Must be called when the page receives an element of the source. Returns whether the
-   * element itself was visited.
+   * An element can be removed from the copy and added again while its old version is still
+   * on the page, for example in a locked element.
    */
-  takeUpdate(el: Element): boolean {
-    const original = this.updates.get(el);
-    if (original) this.visited.delete(original);
-    return !!original;
+  adopt(node: Node): Element | null {
+    if (!(node instanceof Element)) return null;
+    const existing = this.findExisting(node);
+    if (!existing) return null;
+    const root = this.inCopy(existing)?.getRootNode();
+    if (
+      root &&
+      (root === this.el.ownerDocument || root instanceof DocumentFragment)
+    )
+      return null;
+    this.link(node, existing);
+    this.markVisited(node);
+    return existing;
   }
 
   startUpdate() {
@@ -203,7 +214,7 @@ export default class ViewClone {
   }
 
   /** Returns the existing element that belongs to an added element. */
-  findExisting(el: Element, target: Element): Element | null {
+  private findExisting(el: Element): Element | null {
     const key = ViewClone.keyOf(el);
     if (key === null) return null;
     const attr = el.id ? "id" : PHX_MAGIC_ID;
@@ -217,8 +228,6 @@ export default class ViewClone {
     if (
       !existing ||
       existing.localName !== el.localName ||
-      // morphdom moves elements inside of the patched element itself
-      target.contains(existing) ||
       (existing.isConnected && !this.view.ownsElement(existing))
     ) {
       return null;
@@ -240,6 +249,7 @@ export default class ViewClone {
       const teleported = id ? document.getElementById(id) : null;
       if (teleported?.hasAttribute(PHX_TELEPORTED_REF)) {
         const copy = this.el.ownerDocument.importNode(teleported, true);
+        this.linkAll(copy, teleported);
         copy.removeAttribute(PHX_TELEPORTED_REF);
         copy.removeAttribute(PHX_TELEPORTED_SRC);
         DOM.findPhxChildren(copy, this.view.id).forEach((el) =>

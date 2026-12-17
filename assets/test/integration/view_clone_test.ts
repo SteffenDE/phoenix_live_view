@@ -248,6 +248,171 @@ describe("patching the page from a copy", () => {
     });
   });
 
+  describe("applying changes to the linked elements", () => {
+    const withComponent = (open: string, close: string) =>
+      update({
+        0: "0",
+        1: 1,
+        s: [`<button>`, `</button>${open}`, close],
+        c: { 1: component("0") },
+      });
+    const rows = (ids: string[], deleted: string[] = []) => ({
+      k: { ...ids.map((id) => ({ 0: id })), kc: ids.length },
+      stream: ["s", ids.map((id) => [id, -1, null, false]), deleted],
+    });
+
+    test("an element that client code added next to a component stays", () => {
+      withComponent('<div id="around">', "</div>");
+      const ref = lock(find("button"));
+      update({ c: { 1: { 0: "1" } } });
+      const added = document.createElement("i");
+      find("#around").append(added);
+      update({ c: { 1: { 0: "2" } } });
+      view.undoRefs(ref, "event");
+      expect(find("#component").textContent).toBe("2");
+      expect(find("#around").contains(added)).toBe(true);
+    });
+
+    test("a stream item in an ignored element is deleted", () => {
+      update({
+        0: "0",
+        1: { ...rows(["a", "b"]), s: ['<li id="', '"></li>'] },
+        s: [
+          "<button>",
+          '</button><div id="ignored" phx-update="ignore"><ul id="list" phx-update="stream">',
+          "</ul></div>",
+        ],
+      });
+      const ref = lock(find("button"));
+      update({ 0: "1", 1: rows([], ["a"]) });
+      const ids = () => Array.from(find("#list").children, (el: any) => el.id);
+      expect(ids()).toEqual(["b"]);
+      view.undoRefs(ref, "event");
+      expect(ids()).toEqual(["b"]);
+    });
+
+    test("a locked component in an ignored element is updated with a reply that changes the element", () => {
+      update({
+        0: "0",
+        1: 1,
+        s: [
+          '<div id="ignored" phx-update="ignore" data-count="',
+          '">',
+          "</div>",
+        ],
+        c: { 1: component("0") },
+      });
+      const ref = lock(find("#component"));
+      update({ c: { 1: { 0: "1" } } });
+      expect(find("#component").textContent).toBe("0");
+      view.undoRefs(ref, "event", null, () => update({ 0: "1" }));
+      expect(find("#ignored").getAttribute("data-count")).toBe("1");
+      expect(find("#component").textContent).toBe("1");
+    });
+
+    test("client code can reorder stream items and add elements to the stream", () => {
+      update({
+        0: { ...rows(["a", "b"]), s: ['<li id="', '"></li>'] },
+        1: "0",
+        s: [
+          '<button></button><ul id="list" phx-update="stream">',
+          "</ul><p>",
+          "</p>",
+        ],
+      });
+      const ref = lock(find("button"));
+      update({ 1: "1" });
+      find("#list").prepend(find("#b"));
+      find("#list").append(document.createElement("hr"));
+      update({ 0: rows(["c"]) });
+      const children = () =>
+        Array.from(find("#list").children, (el: any) => el.id || el.localName);
+      expect(children()).toEqual(["b", "a", "c", "hr"]);
+      view.undoRefs(ref, "event");
+      expect(children()).toEqual(["b", "a", "c", "hr"]);
+    });
+
+    test("a callback can change the children of the new element", () => {
+      socket.destroyAllViews();
+      socket = new LiveSocket("/live", Socket, {
+        dom: {
+          // Alpine.clone does this to keep its state
+          onBeforeElUpdated(from: Element, to: Element) {
+            if (from.id !== "around") return;
+            to.querySelector("p")!.setAttribute("data-client", "");
+            to.querySelector("i")!.remove();
+            to.prepend(document.createElement("hr"));
+          },
+        },
+      });
+      view = simulateJoinedView(root, socket);
+      update({
+        0: "0",
+        s: ['<button></button><div id="around"><p>', "</p><i></i></div>"],
+      });
+      const ref = lock(find("button"));
+      update({ 0: "1" });
+      view.undoRefs(ref, "event");
+      expect(find("#around").innerHTML).toBe('<hr><p data-client="">1</p>');
+    });
+
+    test("a hook sees the new children before the update", () => {
+      const seen: string[] = [];
+      socket.destroyAllViews();
+      socket = new LiveSocket("/live", Socket, {
+        hooks: {
+          Hook: {
+            beforeUpdate(this: any, to: Element) {
+              seen.push(`${this.el.textContent} to ${to.textContent}`);
+            },
+            updated(this: any) {
+              seen.push(this.el.textContent);
+            },
+          },
+        },
+      });
+      view = simulateJoinedView(root, socket);
+      update({
+        0: "0",
+        s: [
+          '<button></button><div id="around" phx-hook="Hook"><p>',
+          "</p></div>",
+        ],
+      });
+      const ref = lock(find("button"));
+      update({ 0: "1" });
+      view.undoRefs(ref, "event");
+      expect(seen).toEqual(["0 to 1", "1"]);
+    });
+
+    test("form fields and namespaced attributes follow the server", () => {
+      const fields = (value: string, checked: string) => ({
+        0: `<option value="a">a</option><option value="b"${value === "b" ? " selected" : ""}>b</option>`,
+        1: value,
+        2: checked,
+        3: value,
+      });
+      update({
+        ...fields("a", ""),
+        s: [
+          "<button></button><select>",
+          "</select><textarea>",
+          '</textarea><input type="checkbox"',
+          '><svg><use xlink:href="#',
+          '"></use></svg>',
+        ],
+      });
+      const ref = lock(find("button"));
+      update(fields("b", " checked"));
+      view.undoRefs(ref, "event");
+      expect(find("select").value).toBe("b");
+      expect(find("textarea").value).toBe("b");
+      expect(find("input").checked).toBe(true);
+      const xlink = "http://www.w3.org/1999/xlink";
+      expect(find("use").getAttributeNS(xlink, "href")).toBe("#b");
+    });
+  });
+
   // The portal contains <p><b> and a component. It is on its own, or in #around.
   describe.each([false, true])(
     "a portal, inside of an element=%s",
