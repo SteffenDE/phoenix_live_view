@@ -68,7 +68,7 @@ describe("locked elements", () => {
     expect(find("button")).toBe(button);
   });
 
-  test("an empty reply leaves an unrelated field alone after blur", () => {
+  test("an empty reply preserves a focused field outside the lock", () => {
     const form = (text: string) =>
       `<input id="field" phx-hook="Hook"><button>${text}</button>`;
     start(form("Save"));
@@ -77,10 +77,10 @@ describe("locked elements", () => {
     field.focus();
     field.value = "draft";
     patch(form("Saved"));
-    field.blur();
     calls = [];
     ack(ref);
     expect(find("button").textContent).toBe("Saved");
+    expect(document.activeElement).toBe(field);
     expect(find<HTMLInputElement>("#field").value).toBe("draft");
     expect(calls).toEqual([]);
   });
@@ -523,7 +523,7 @@ describe("locked elements", () => {
     expect(find("#other").textContent).toBe("1");
   });
 
-  test("keep text that is typed into a locked form after an update", () => {
+  test("keep the focused input in a locked form after an update", () => {
     start("");
     // Later diffs omit the input, so Rendered can mark it with data-phx-skip.
     update({
@@ -533,6 +533,7 @@ describe("locked elements", () => {
     });
     const ref = lock("#form");
     update({ 0: "1" });
+    find<HTMLInputElement>("#input").focus();
     find<HTMLInputElement>("#input").value = "typed";
     ack(ref);
     expect(find("#form > p").textContent).toBe("1");
@@ -1169,7 +1170,7 @@ describe("locked elements", () => {
           ],
         });
 
-      test("scope a retry inside a previously streamed component", () => {
+      test("preserve focus when unlocking a previously streamed component", () => {
         startItem({
           0: "before",
           s: [
@@ -1183,10 +1184,12 @@ describe("locked elements", () => {
         update(componentDiff({ 0: "after" }));
         update({ 1: "1" });
         const field = find<HTMLInputElement>("#field");
+        field.focus();
         field.value = "draft";
         ack(ref);
         expect(find("#count").textContent).toBe("1");
         expect(find("#submit").textContent).toBe("after");
+        expect(document.activeElement).toBe(field);
         expect(field.value).toBe("draft");
       });
 

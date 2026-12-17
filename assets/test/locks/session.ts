@@ -197,7 +197,7 @@ export const CHECKS = [
   "page without locks",
   // locked elements don't change, everything else is up to date
   "page with locks",
-  // a patch doesn't reset a field that the server didn't change
+  // a patch preserves the user's text while the field has focus
   "typed text",
   // components are reported when the server removed them, and not before
   "components",
@@ -316,10 +316,13 @@ export const run = async (
       case "ack":
         ack();
         break;
-      case "type":
+      case "type": {
+        const input = el.querySelector<HTMLInputElement>("#input")!;
+        input.focus();
         typed = `typed ${++version}`;
-        el.querySelector<HTMLInputElement>("#input")!.value = typed;
+        input.value = typed;
         break;
+      }
       case "cids":
         messages.shift()?.();
     }

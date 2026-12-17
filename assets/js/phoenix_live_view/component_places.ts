@@ -1,9 +1,4 @@
-import {
-  PHX_COMPONENT,
-  PHX_SKIP,
-  PHX_VIEW_REF,
-  PHX_VERSION,
-} from "./constants";
+import { PHX_COMPONENT, PHX_SKIP, PHX_VIEW_REF } from "./constants";
 import DOM from "./dom";
 import type View from "./view";
 import type ViewClone from "./view_clone";
@@ -59,8 +54,6 @@ export default class ComponentPlaces {
         this.view.reclaimComponent(this.pending, this.cidOf(child)!);
       }
     }
-    if (this.clone)
-      existing.parentElement?.setAttribute(PHX_VERSION, this.clone.version);
     return existing;
   }
 

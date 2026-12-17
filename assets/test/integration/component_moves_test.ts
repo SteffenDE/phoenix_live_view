@@ -947,18 +947,20 @@ describe("moving components", () => {
       },
     );
 
-    test("keep edits when the card moves out of a locked parent", () => {
+    test("keep server edits and focused input when the card moves out of a locked parent", () => {
       const ref = view.ref;
       const el = root.querySelector(`#${from}`)!;
       view.putRef([{ el, lock: true, loading: true }], "event", "click");
       move();
       const draft = root.querySelector<HTMLInputElement>("#draft")!;
+      draft.focus();
       draft.value = "unsent";
       view.update({ c: { 3: { 0: "edited" }, 4: { 0: " child" } } }, []);
       view.undoRefs(ref, "event");
       expect(root.querySelectorAll("#card")).toHaveLength(1);
       expect(text(from)).toBe("");
       expect(text(to)).toBe("edited function child");
+      expect(document.activeElement).toBe(draft);
       expect(draft.value).toBe("unsent");
     });
 

@@ -4,7 +4,6 @@ import {
   PHX_ROOT_ID,
   PHX_SESSION,
   PHX_SKIP,
-  PHX_VERSION,
   PHX_MAGIC_ID,
   PHX_STATIC,
   PHX_TRIGGER_ACTION,
@@ -26,7 +25,7 @@ import DOMPostMorphRestorer from "./dom_post_morph_restorer";
 import morphdom from "morphdom";
 import View from "./view";
 import LiveSocket from "./live_socket";
-import ViewClone from "./view_clone";
+import type ViewClone from "./view_clone";
 import type ComponentPlaces from "./component_places";
 
 type Stream = Set<any>;
@@ -179,7 +178,6 @@ export default class DOMPatch {
     // it may not be present while morphing previous parts;
     // therefore we apply all teleports after the morphing is done+
     let portalCallbacks: Array<() => void> = [];
-    const nestedPatches: Array<() => void> = [];
 
     let externalFormTriggered: Element | null = null;
 
@@ -299,7 +297,6 @@ export default class DOMPatch {
 
           this.maybeReOrderStream(el, true);
           this.keepStreamRef(el, el);
-          if (isFromClone) this.setVersion(el, el);
 
           // phx-portal handling
           if (DOM.isPortalTemplate(el)) {
@@ -400,18 +397,7 @@ export default class DOMPatch {
           this.maybeReOrderStream(el, false);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
-          // the page is patched again when the lock is released
-          if (isFromClone) {
-            if (DOM.isLocked(fromEl)) return false;
-            if (!this.isOutdated(fromEl, toEl)) {
-              // A patch must not move elements while another one is running.
-              nestedPatches.push(() =>
-                this.patchOutdatedChildren(fromEl, toEl, morph),
-              );
-              return false;
-            }
-            this.setVersion(fromEl, toEl);
-          }
+          if (isFromClone && DOM.isLocked(fromEl)) return false;
           this.keepStreamRef(fromEl, toEl);
           DOM.syncPendingAttrs(fromEl, toEl);
           DOM.maintainPrivateHooks(
@@ -586,15 +572,8 @@ export default class DOMPatch {
       if (this.places) {
         source = this.parse(html as string);
         this.places.prepare(source as Element);
-        clone?.markRendered(source as Element);
       }
-      const parent = targetContainer.parentElement;
       morph(targetContainer, source);
-      if (clone && targetContainer.parentElement !== parent) {
-        // a component has a new root element
-        parent?.setAttribute(PHX_VERSION, clone.version);
-      }
-      while (nestedPatches.length) nestedPatches.shift()!();
 
       // normal patch complete, teleport elements now
       // and handle nested teleportation up to depth 5
@@ -603,7 +582,6 @@ export default class DOMPatch {
         const copy = portalCallbacks.slice();
         portalCallbacks = [];
         copy.forEach((callback) => callback());
-        while (nestedPatches.length) nestedPatches.shift()!();
         teleportCount++;
       }
     });
@@ -729,11 +707,7 @@ export default class DOMPatch {
       return;
     }
 
-    // we need to store the node if it is actually re-added in the same patch
-    // we do NOT want to execute phx-remove, we do NOT want to call onNodeDiscarded
-    if (this.clone) {
-      child.parentElement?.setAttribute(PHX_VERSION, this.clone.version);
-    }
+    // Keep a reinserted node without running phx-remove or onNodeDiscarded.
     if (this.streamInserts[child.id]) {
       this.streamComponentRestore[child.id] = child;
       child.remove();
@@ -877,55 +851,6 @@ export default class DOMPatch {
 
   private skipCIDSibling(el) {
     return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
-  }
-
-  private isOutdated(el: Element, toEl: Element): boolean {
-    const version = DOM.private(toEl, PHX_VERSION);
-    return version !== undefined && version !== DOM.private(el, PHX_VERSION);
-  }
-
-  private setVersion(el: Element, toEl: Element) {
-    DOM.putPrivate(el, PHX_VERSION, DOM.private(toEl, PHX_VERSION));
-  }
-
-  // The element itself did not change, but a part of it can. For example, a component
-  // updates on its own, and a locked element was skipped before.
-  private patchOutdatedChildren(el: Element, toEl: Element, morph) {
-    if (DOM.isPortalTemplate(toEl)) {
-      const content = toEl.content.firstElementChild;
-      const teleported = content && document.getElementById(content.id);
-      if (!teleported) return;
-      content.setAttribute(PHX_TELEPORTED_REF, this.view.id);
-      content.setAttribute(PHX_TELEPORTED_SRC, toEl.id);
-      this.patchIfOutdated(teleported, content, morph);
-      return;
-    }
-    Array.from(toEl.children).forEach((toChild, index) => {
-      const key = ViewClone.keyOf(toChild);
-      let child: Element | null = el.children[index] || null;
-      if (!child || ViewClone.keyOf(child) !== key) {
-        child = key === null ? null : this.findByKey(el, toChild);
-      }
-      if (child && child.localName === toChild.localName) {
-        this.patchIfOutdated(child, toChild, morph);
-      }
-    });
-  }
-
-  private patchIfOutdated(el: Element, toEl: Element, morph) {
-    if (DOM.isLocked(el)) return;
-    if (this.isOutdated(el, toEl)) {
-      morph(el, toEl, true);
-    } else {
-      this.patchOutdatedChildren(el, toEl, morph);
-    }
-  }
-
-  private findByKey(el: Element, toEl: Element): Element | null {
-    const attr = toEl.id ? "id" : PHX_MAGIC_ID;
-    return el.querySelector(
-      `:scope > [${attr}="${CSS.escape(toEl.getAttribute(attr)!)}"]`,
-    );
   }
 
   // A patch from the copy has no stream operations, only the items with their ref.

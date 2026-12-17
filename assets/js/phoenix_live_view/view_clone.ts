@@ -8,11 +8,9 @@ import {
   PHX_READONLY,
   PHX_REF_LOCK,
   PHX_REF_SRC,
-  PHX_SKIP,
   PHX_STREAM_REF,
   PHX_TELEPORTED_REF,
   PHX_TELEPORTED_SRC,
-  PHX_VERSION,
   PHX_VIEW_REF,
 } from "./constants";
 import DOM from "./dom";
@@ -24,12 +22,6 @@ import type View from "./view";
  */
 export default class ViewClone {
   readonly el: Element;
-  /**
-   * Elements in the copy get this version when they are rendered, and elements on the
-   * page when they are patched from the copy. Equal versions don't have to be patched.
-   */
-  private static version = 0;
-  version = "";
   /** Whether the page must be patched after a diff or a released lock. */
   needsPatch = false;
   /** Elements that moved into a locked element. They are not on the page for now. */
@@ -56,33 +48,14 @@ export default class ViewClone {
     this.roots().forEach((root) => this.clean(root));
   }
 
-  /** Must be called with the HTML of a diff, before it is applied to the copy. */
-  markRendered(source: Element) {
-    DOM.portalRoots(source).forEach((root) =>
-      DOM.all(root, `*:not([${PHX_SKIP}])`, (el) =>
-        el.setAttribute(PHX_VERSION, this.version),
-      ),
-    );
-    source.setAttribute(PHX_VERSION, this.version);
-  }
-
   /** A copy of the copy, as morphdom moves elements from the source to the page. */
   source(): Element {
-    const source = this.el.cloneNode(true) as Element;
-    // Hooks compare both elements, so the version must not be an attribute.
-    DOM.portalRoots(source).forEach((root) =>
-      DOM.all(root, `[${PHX_VERSION}]`, (el) => {
-        DOM.putPrivate(el, PHX_VERSION, el.getAttribute(PHX_VERSION));
-        el.removeAttribute(PHX_VERSION);
-      }),
-    );
-    return source;
+    return this.el.cloneNode(true) as Element;
   }
 
   startUpdate() {
     this.needsPatch = true;
     this.keys = null;
-    this.version = String(++ViewClone.version);
   }
 
   /** The copy and the content of its portals. */

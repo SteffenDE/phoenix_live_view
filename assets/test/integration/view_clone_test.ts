@@ -1,4 +1,5 @@
 import { Socket } from "phoenix";
+import JS from "phoenix_live_view/js";
 import LiveSocket from "phoenix_live_view/live_socket";
 import { rootContainer, simulateJoinedView } from "../test_helpers";
 
@@ -51,19 +52,20 @@ describe("patching the page from a copy", () => {
     expect(view.clone).toBeNull();
   });
 
-  // The copy has the state of the server, not what the user changed.
-  test("an update does not reset unrelated parts of the page", () => {
+  test("replaying the copy respects focus, ignored attributes and ignored content", () => {
     update({
       0: 1,
       s: [
-        '<input id="input"><details></details><div id="chart"></div>',
+        '<input id="input"><details></details><div id="chart" phx-update="ignore"></div>',
         "<button></button>",
       ],
       c: { 1: component("0") },
     });
     const ref = lock(find("button"));
     update({ c: { 1: { 0: "1" } } });
+    find("input").focus();
     find("input").value = "typed";
+    JS.ignoreAttrs(find("details"), ["open"]);
     find("details").setAttribute("open", "");
     find("#chart").innerHTML = "<canvas></canvas>";
     update({ c: { 1: { 0: "2" } } });
@@ -72,6 +74,37 @@ describe("patching the page from a copy", () => {
     expect(find("input").value).toBe("typed");
     expect(find("details").hasAttribute("open")).toBe(true);
     expect(find("canvas")).not.toBeNull();
+  });
+
+  test("an acknowledgement leaves hook content inside an ignored element alone", () => {
+    update({ 0: "", s: ["<button>Save</button><main>", "</main>"] });
+    const ref = lock(find("button"));
+    update({
+      0: '<div id="chart" phx-update="ignore"><span>Loading</span></div>',
+    });
+    // A hook replaces the placeholder with a new element of the same type.
+    find("#chart").innerHTML = "<span>Chart</span>";
+    view.undoRefs(ref, "event");
+    expect(find("#chart").textContent).toBe("Chart");
+  });
+
+  test("unlock a button in an unkeyed wrapper while a preceding flash fades out", () => {
+    update({
+      0: '<div id="flash" phx-remove="[]">Flash</div>',
+      1: "Save",
+      s: ["<main>", '<div><button id="save">', "</button></div></main>"],
+    });
+    const removals: Array<() => void> = [];
+    socket.transitionRemoves = (_els, _view, done) => removals.push(done);
+    const ref = lock(find("#save"));
+    update({ 0: "", 1: "Saved" });
+    expect(find("#save").textContent).toBe("Save");
+    view.undoRefs(ref, "event");
+    expect(find("#flash")).not.toBeNull();
+    expect(find("#save").textContent).toBe("Saved");
+    removals.forEach((done) => done());
+    expect(find("#flash")).toBeNull();
+    expect(find("#save").textContent).toBe("Saved");
   });
 
   test("a submitted form can be used again after the reply", () => {
