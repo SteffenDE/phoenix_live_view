@@ -138,6 +138,40 @@ describe("parking a component while cids_will_destroy is pending", () => {
       expect(view.clone).toBeNull();
     },
   );
+  test.each(["none", "other"])(
+    "an edit in the gap to a component in the card is applied with %s locked",
+    async (id) => {
+      const badge = { 0: "0", s: ["<i id='badge'>", "</i>"], r: 1 };
+      change({ 3: { 1: 4 }, 4: badge });
+      const [card, child] = [byId("card"), byId("badge")];
+      const ref = id === "none" ? null : lock(id);
+      remove();
+      change({ 4: { 0: "1" } });
+      insert();
+      if (ref !== null) unlock(ref);
+      expect(byId("card")).toBe(card);
+      expect(byId("badge")).toBe(child);
+      expect(child.textContent).toBe("1");
+    },
+  );
+  test.each(["none", "other"])(
+    "a removed card returns with a component that was elsewhere with %s locked",
+    (id) => {
+      const badge = { 0: "0", s: ["<i id='badge'>", "</i>"], r: 1 };
+      change({ 3: { 1: 4 }, 4: badge });
+      const child = byId("badge");
+      const ref = id === "none" ? null : lock(id);
+      remove();
+      change({ 2: { 0: 4 } });
+      expect(byId("right").contains(child)).toBe(true);
+      change({ 2: { 0: "" } });
+      // The card itself never changed, so the server only sends its new place.
+      insert();
+      if (ref !== null) unlock(ref);
+      expect(byId("badge")).toBe(child);
+      expect(byId("card").contains(child)).toBe(true);
+    },
+  );
   test("a detached edit is discarded if the card never returns", async () => {
     remove();
     change({ 3: { 0: "edited" } });

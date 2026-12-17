@@ -30,7 +30,7 @@ export default class ComponentPlaces {
   prepare(source: Element) {
     DOM.portalRoots(source).forEach((root) =>
       DOM.all(root, this.selector, (el) => {
-        if (!this.hasChanged(el) && this.existing(this.cidOf(el)!))
+        if (!this.hasChanged(el) && this.isComplete(el))
           el.setAttribute(PHX_SKIP, "");
       }),
     );
@@ -87,6 +87,18 @@ export default class ComponentPlaces {
     return el.getAttribute(PHX_VIEW_REF) === this.view.id
       ? this.view.componentID(el)
       : null;
+  }
+
+  // A component can be taken out of a removed one. If the removed one returns without
+  // changes, the server still expects it to contain the component.
+  private isComplete(el: Element): boolean {
+    const cid = this.cidOf(el)!;
+    const existing = this.existing(cid);
+    if (!existing || !this.pending.has(cid)) return !!existing;
+    const cids = DOM.all(existing, this.selector).map((el) => this.cidOf(el));
+    return DOM.all(el, this.selector).every((child) =>
+      cids.includes(this.cidOf(child)),
+    );
   }
 
   private hasChanged(el: Element): boolean {

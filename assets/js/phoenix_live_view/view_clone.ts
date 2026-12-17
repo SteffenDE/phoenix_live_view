@@ -40,11 +40,16 @@ export default class ViewClone {
     // Nothing runs or loads in this document.
     const doc = document.implementation.createHTMLDocument("");
     this.el = doc.importNode(view.el, true);
-    for (const [cid, el] of view.pendingRemoval) {
+    // A removed component can contain other ones. Copy them together.
+    const waiting = new Set(view.pendingRemoval.values());
+    waiting.forEach((el) => {
+      for (let up = el.parentElement; up; up = up.parentElement) {
+        if (waiting.has(up)) return;
+      }
       const copy = doc.importNode(el, true);
       this.clean(copy);
-      this.pendingRemoval.set(cid, copy);
-    }
+      view.indexComponents([copy], this.pendingRemoval);
+    });
     doc.body.appendChild(this.el);
 
     // Nested LiveViews update themselves.
