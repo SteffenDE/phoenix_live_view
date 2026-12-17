@@ -16,8 +16,10 @@ const FORM_FIELDS = ["input", "select", "textarea"];
 // Like morphdom, which keeps the namespace of attributes such as xlink:href.
 const syncAttributes = (el: Element, target: Element) => {
   for (const { namespaceURI, name, localName, value } of target.attributes) {
-    if (el.getAttributeNS(namespaceURI, localName) !== value)
-      el.setAttributeNS(namespaceURI, name, value);
+    if (el.getAttributeNS(namespaceURI, localName) === value) continue;
+    // HTML attributes such as x-bind:class have a colon but no namespace.
+    if (namespaceURI) el.setAttributeNS(namespaceURI, name, value);
+    else el.setAttribute(name, value);
   }
   for (const { namespaceURI, localName } of Array.from(el.attributes)) {
     if (!target.hasAttributeNS(namespaceURI, localName))
@@ -95,8 +97,7 @@ export default class ClonePatch {
     if (DOM.isPortalTemplate(node)) {
       this.portals.push([node, el]);
     } else if (FORM_FIELDS.includes(node.localName)) {
-      DOM.all(node, "*", (child) => this.clone.visited.delete(child));
-      morphdom(el, this.targetOf(node, true), this.callbacks);
+      this.patchField(node, el);
     } else if (!isVisited) {
       this.patchInside(node);
     } else {
@@ -109,6 +110,28 @@ export default class ClonePatch {
         this.patchInside(node);
       }
     }
+  }
+
+  private patchField(node: Element, el: Element) {
+    const target = this.targetOf(node, true);
+    if (node.localName !== "select") {
+      morphdom(el, target, this.callbacks);
+      return;
+    }
+
+    // Morphdom visits options and optgroups itself. Retry the select if
+    // any of those updates had to wait for a lock.
+    DOM.all(node, "*", (child) => this.clone.visited.delete(child));
+    morphdom(el, target, {
+      ...this.callbacks,
+      onBeforeElUpdated: (from, to) => {
+        if (DOM.isLocked(from)) {
+          this.clone.markVisited(node);
+          return false;
+        }
+        return this.callbacks.onBeforeElUpdated(from, to);
+      },
+    });
   }
 
   // Nothing was added, moved or removed here.
@@ -134,6 +157,8 @@ export default class ClonePatch {
         // in the second case, the element before it moves to a later position
         next = nextUsed(child.nextSibling);
       } else {
+        // The new parent may still be inside its former parent.
+        if (child.contains(onPage)) onPage.remove();
         onPage.insertBefore(child, next);
       }
     }
@@ -152,6 +177,7 @@ export default class ClonePatch {
       const source = this.clone.inCopy(child)!;
       const isMoved = this.clone.moved.delete(source);
       if (child.parentNode !== onPage || isMoved) {
+        if (child.contains(onPage)) onPage.remove();
         const isItem = (child as Element).hasAttribute?.(PHX_STREAM_REF);
         // items are before all other children
         DOM.moveOrInsertBefore(
@@ -230,11 +256,12 @@ export default class ClonePatch {
   private discard(node: ChildNode) {
     if (this.callbacks.onBeforeNodeDiscarded(node) === false) return;
     node.remove();
-    const notify = (node: Node) => {
-      this.callbacks.onNodeDiscarded(node);
-      node.childNodes.forEach(notify);
-    };
-    notify(node);
+    this.notifyDiscarded(node);
+  }
+
+  private notifyDiscarded(node: Node) {
+    this.callbacks.onNodeDiscarded(node);
+    node.childNodes.forEach((child) => this.notifyDiscarded(child));
   }
 
   private patchPortal(template: HTMLTemplateElement, onPage: Element) {
@@ -252,10 +279,26 @@ export default class ClonePatch {
         "phx-portal template must have a single root element with ID!",
       );
     }
-    const target = this.targetOf(content, false);
+    // targetOf caches this element. A form field needs its children when
+    // morphdom receives the target below.
+    const target = this.targetOf(
+      content,
+      FORM_FIELDS.includes(content.localName),
+    );
     target.setAttribute(PHX_TELEPORTED_REF, this.view.id);
     target.setAttribute(PHX_TELEPORTED_SRC, template.id);
+    const previous = document.getElementById(content.id);
     const el = this.place(content) as Element;
+    // A changed wrapper tag leaves the old wrapper outside the patched
+    // tree. Its surviving children have moved to the new wrapper by now.
+    if (
+      previous &&
+      previous !== el &&
+      previous.getAttribute(PHX_TELEPORTED_SRC) === template.id
+    ) {
+      previous.replaceWith(el);
+      this.notifyDiscarded(previous);
+    }
     if (!container.contains(el)) container.appendChild(el);
     this.view.pushPortalElementId(el.id);
   }

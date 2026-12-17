@@ -877,10 +877,14 @@ export default class DOMPatch {
       target.localName !== source.localName ||
       target.id !== source.id
     ) {
+      const previous = target;
       target = template.ownerDocument.createElementNS(
         source.namespaceURI,
         source.localName,
       );
+      // Changing only the wrapper must retain children omitted from the
+      // diff, including existing stream items.
+      if (previous?.id === source.id) target.append(...previous.childNodes);
       template.content.replaceChildren(target);
     }
     morph(target, source, true);

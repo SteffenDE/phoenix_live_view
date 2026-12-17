@@ -385,6 +385,104 @@ describe("patching the page from a copy", () => {
       expect(seen).toEqual(["0 to 1", "1"]);
     });
 
+    test("a colon in an HTML attribute does not imply a namespace", () => {
+      update({
+        0: "first",
+        s: ['<button></button><span x-bind:class="', '"></span>'],
+      });
+      const ref = lock(find("button"));
+      update({ 0: "second" });
+      view.undoRefs(ref, "event");
+      expect(find("span").getAttribute("x-bind:class")).toBe("second");
+    });
+
+    test("a child becomes the parent of its old parent", () => {
+      update({
+        0: '<div id="a"><div id="b">old</div></div>',
+        s: ["<button></button>", ""],
+      });
+      const a = find("#a");
+      const b = find("#b");
+      const ref = lock(find("button"));
+      update({ 0: '<div id="b"><div id="a">new</div></div>' });
+      view.undoRefs(ref, "event");
+      expect(find("#b")).toBe(b);
+      expect(find("#b > #a")).toBe(a);
+      expect(a.textContent).toBe("new");
+    });
+
+    test("options inside a select wait for their own locks", () => {
+      update({
+        0: "a",
+        1: "b",
+        2: "c",
+        s: [
+          '<select><optgroup label="group"><option id="a">',
+          '</option></optgroup><option id="b">',
+          '</option><option id="c">',
+          "</option></select>",
+        ],
+      });
+      const first = lock(find("#a"));
+      const second = lock(find("#b"));
+      update({ 0: "A", 1: "B", 2: "C" });
+      expect(find("select").textContent).toBe("abC");
+      view.undoRefs(first, "event");
+      expect(find("select").textContent).toBe("AbC");
+      update({ 1: "new" });
+      expect(find("select").textContent).toBe("AbC");
+      view.undoRefs(second, "event");
+      expect(find("select").textContent).toBe("AnewC");
+    });
+
+    const portal = (tag: string, content: string) =>
+      `<template id="pt" data-phx-portal="#target"><${tag} id="wrapper">${content}</${tag}></template>`;
+
+    test("a portal with a select wrapper keeps its options", () => {
+      update({
+        0: portal("select", "<option>old</option>"),
+        s: ["<button></button>", ""],
+      });
+      const ref = lock(find("button"));
+      update({ 0: portal("select", "<option>new</option>") });
+      view.undoRefs(ref, "event");
+      expect(find("#target select").value).toBe("new");
+    });
+
+    test("a portal can change its wrapper tag without duplicating its content", () => {
+      update({
+        0: portal("div", '<b id="child">old</b>'),
+        s: ["<button></button>", ""],
+      });
+      const child = find("#child");
+      const ref = lock(find("button"));
+      update({ 0: portal("section", '<b id="child">new</b>') });
+      view.undoRefs(ref, "event");
+      expect(document.querySelectorAll("#wrapper")).toHaveLength(1);
+      expect(find("#target > section > #child")).toBe(child);
+      expect(child.textContent).toBe("new");
+    });
+
+    test("a new portal wrapper keeps rows omitted from the update", () => {
+      update({
+        0: "div",
+        1: { ...rows(["a"]), s: ['<li id="', '"></li>'] },
+        2: "div",
+        s: [
+          '<button></button><template id="pt" data-phx-portal="#target"><',
+          ' id="wrapper"><ul id="items" phx-update="stream">',
+          "</ul></",
+          "></template>",
+        ],
+      });
+      const row = find("#a");
+      const ref = lock(find("button"));
+      update({ 0: "section", 1: rows(["b"]), 2: "section" });
+      view.undoRefs(ref, "event");
+      expect(find("#target section #a")).toBe(row);
+      expect(find("#target section #b")).not.toBeNull();
+    });
+
     test("form fields and namespaced attributes follow the server", () => {
       const fields = (value: string, checked: string) => ({
         0: `<option value="a">a</option><option value="b"${value === "b" ? " selected" : ""}>b</option>`,
