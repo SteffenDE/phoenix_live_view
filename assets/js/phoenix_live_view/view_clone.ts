@@ -28,7 +28,7 @@ export default class ViewClone {
   readonly parked = new Map<string, Element>();
   // Elements that a patch visited and that the page did not receive yet. The server sent
   // nothing for the other ones, so the page keeps its own version of them.
-  private readonly visited = new Set<Element>();
+  private readonly visited = new WeakSet<Element>();
   // The elements of the source to apply to the page. A visited element maps to its original
   // in the copy. An element maps to null if only elements inside of it were visited.
   private updates = new Map<Element, Element | null>();
@@ -81,7 +81,7 @@ export default class ViewClone {
     return isVisited || hasUpdates;
   }
 
-  /** Must be called for each element in the copy that a patch adds or updates. */
+  /** Must be called for each element that a patch updates in the copy or creates for it. */
   markVisited(el: Element) {
     this.visited.add(el);
   }

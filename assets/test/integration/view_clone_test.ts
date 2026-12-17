@@ -201,6 +201,43 @@ describe("patching the page from a copy", () => {
       expect(updated).not.toHaveBeenCalled();
     });
 
+    test.each([false, true])(
+      "stays as it is in a component that moves into a new element, locked=%s",
+      (isLocked) => {
+        const updated = jest.fn();
+        socket.destroyAllViews();
+        socket = new LiveSocket("/live", Socket, {
+          hooks: { Hook: { updated } },
+        });
+        view = simulateJoinedView(root, socket);
+        const wrapped = { 0: 1, s: ["<section>", "</section>"] };
+        update({
+          0: "0",
+          1: 1,
+          2: "",
+          s: ["<button>", "</button><p>", "</p><div>", "</div>"],
+          c: {
+            1: {
+              0: "0",
+              s: ['<div id="component" phx-hook="Hook"><input>', "</div>"],
+              r: 1,
+            },
+          },
+        });
+        const component = find("#component");
+        const ref = isLocked ? lock(find("button")) : null;
+        update({ 1: "", 2: wrapped });
+        find("input").value = "typed";
+        component.setAttribute("data-client", "");
+        update({ 1: wrapped, 2: "" });
+        if (ref !== null) view.undoRefs(ref, "event");
+        expect(find("#component")).toBe(component);
+        expect(find("input").value).toBe("typed");
+        expect(component.hasAttribute("data-client")).toBe(true);
+        expect(updated).not.toHaveBeenCalled();
+      },
+    );
+
     test("does not hide a component that changes in an ignored element", () => {
       start('<div id="ignored" phx-update="ignore">', "</div>");
       const ref = lock(find("button"));

@@ -273,6 +273,8 @@ export default class DOMPatch {
             morph(existing, el, true);
             return existing;
           }
+          if (clone)
+            [el, ...DOM.all(el, "*")].forEach((el) => clone.markVisited(el));
           DOM.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
             const existing = el.contains(child) && findExisting(child);
             if (!existing) return;
@@ -298,7 +300,6 @@ export default class DOMPatch {
 
           this.maybeReOrderStream(el, true);
           this.keepStreamRef(el, el);
-          clone?.markVisited(el);
           if (isFromClone) view.clone!.takeUpdate(el);
 
           // phx-portal handling
@@ -401,6 +402,8 @@ export default class DOMPatch {
           this.maybeReOrderStream(el, false);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
+          // morphdom finds an element again after it was reused in an added element
+          if (fromEl === toEl) return false;
           if (isFromClone) {
             const copy = view.clone!;
             if (DOM.isLocked(fromEl) || !copy.hasUpdate(toEl)) return false;
