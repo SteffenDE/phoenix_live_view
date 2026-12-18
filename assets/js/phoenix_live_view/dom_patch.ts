@@ -152,7 +152,7 @@ export default class DOMPatch {
     const updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
     const locked = view.lockedPatch;
-    const liveEls = locked.liveEls();
+    const liveEls = locked.liveEls(targetContainer);
     // Updates and removes the live elements in locked elements, see LockedPatch.
     // This runs after the patch that found them, when every element that moves
     // to another place has left them.

@@ -4,6 +4,7 @@ import {
   PHX_MAGIC_ID,
   PHX_PARENT_ID,
   PHX_PENDING_ATTRS,
+  PHX_PORTAL,
   PHX_REF_LOCK,
   PHX_SKIP,
   PHX_STREAM,
@@ -75,10 +76,17 @@ export default class LockedPatch {
   /**
    * Returns the live elements on the page by key. A patch must take them
    * before it starts, because it can detach an element that it moves later.
+   *
+   * A patch only needs them if it can reach a locked element, which is in
+   * its target or behind a portal.
    */
-  liveEls(): Map<string, Element> {
+  liveEls(target: Element): Map<string, Element> {
     const els = new Map<string, Element>();
-    if (document.querySelector(`[${PHX_REF_LOCK}]`)) {
+    const lock = `[${PHX_REF_LOCK}]`;
+    if (
+      target.matches(lock) ||
+      target.querySelector(`${lock}, template[${PHX_PORTAL}]`)
+    ) {
       DOM.all(document, this.selector, (el) => {
         if (!els.has(this.key(el))) els.set(this.key(el), el);
       });
