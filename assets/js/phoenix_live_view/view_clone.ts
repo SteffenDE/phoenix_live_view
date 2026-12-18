@@ -51,7 +51,11 @@ export default class ViewClone {
       }
       const copy = doc.importNode(el, true);
       this.linkAll(copy, el);
-      this.clean(copy);
+      // clean() only looks at descendants
+      const tree = doc.createDocumentFragment();
+      tree.append(copy);
+      this.clean(tree);
+      copy.remove();
       view.indexComponents([copy], this.pendingRemoval);
     });
     doc.body.appendChild(this.el);
@@ -177,15 +181,17 @@ export default class ViewClone {
 
   /** Keep all parts of a removed element that are still in the copy. */
   park(el: Element): boolean {
-    if (this.holdRemoved(el)) return true;
     if (this.has(el)) {
       this.parked.set(ViewClone.keyOf(el)!, el);
       return true;
     }
+    const isFading = el.hasAttribute(this.view.binding("remove"));
+    if (!isFading && this.holdRemoved(el)) return true;
     DOM.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
       if (
         el.contains(child) &&
         this.view.ownsElement(child) &&
+        (!isFading || this.has(child)) &&
         this.park(child)
       )
         child.remove();

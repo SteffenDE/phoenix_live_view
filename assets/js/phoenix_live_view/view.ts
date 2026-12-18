@@ -984,7 +984,7 @@ export default class View {
     });
   }
 
-  update(diff, events, isPending = false) {
+  update(diff, events, { isPending = false, deferEvents = false } = {}) {
     if (
       this.isJoinPending() ||
       (this.liveSocket.hasPendingLink() && this.root.isMain())
@@ -1013,11 +1013,13 @@ export default class View {
           )))
     )
       this.clone = new ViewClone(this);
-    if (this.clone && !isEmpty(diff)) {
-      this.patchClone(this.clone, diff);
-      this.resetHiddenComponents(diff);
+    if (this.clone && (this.clone.needsPatch || !isEmpty(diff))) {
+      if (!isEmpty(diff)) {
+        this.patchClone(this.clone, diff);
+        this.resetHiddenComponents(diff);
+      }
       if (this.patchFromClone()) this.joinNewChildren();
-      this.liveSocket.dispatchEvents(events);
+      if (!deferEvents) this.liveSocket.dispatchEvents(events);
       return true;
     }
 
@@ -1063,7 +1065,7 @@ export default class View {
     this.removeUnusedPortals(true);
     this.resetHiddenComponents(diff);
 
-    this.liveSocket.dispatchEvents(events);
+    if (!deferEvents) this.liveSocket.dispatchEvents(events);
     if (phxChildrenAdded) {
       this.joinNewChildren();
     }
@@ -1212,9 +1214,24 @@ export default class View {
   // Components that are not on the page were not rendered with their changes.
   // They must be rendered completely when they are added.
   private resetHiddenComponents(diff) {
-    this.rendered!.componentCIDs(diff)
-      .filter((cid) => !this.hasComponent(cid))
-      .forEach((cid) => this.rendered!.resetRender(cid));
+    const cids = this.rendered!.componentCIDs(diff);
+    if (cids.length < 2) {
+      if (cids.length && !this.hasComponent(cids[0]))
+        this.rendered!.resetRender(cids[0]);
+      return;
+    }
+    // Collect the placements after patching once for the whole batch. A component
+    // may only be present in the copy or waiting for its destination to unlock.
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    const visible = new Set(
+      [
+        ...DOM.all(document, selector),
+        ...(this.clone?.all(selector) || []),
+        ...this.parkedElements(selector),
+      ].map((el) => this.componentID(el)),
+    );
+    for (const cid of cids)
+      if (!visible.has(cid)) this.rendered!.resetRender(cid);
   }
 
   // Remove the content of portals whose template is not on the page anymore.
@@ -1385,7 +1402,7 @@ export default class View {
           );
           return false;
         }
-        return !this.update(diff, events, true);
+        return !this.update(diff, events, { isPending: true });
       },
     );
     this.eachChild((child) => child.applyPendingUpdates());
@@ -1746,11 +1763,16 @@ export default class View {
           if (resp.diff) {
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
-                const update = () => this.update(diff, events);
                 if (ref !== null) {
-                  this.undoRefs(ref, payload.event, null, update);
+                  // A loading selector can lock elements in other views. Dispatch
+                  // after they catch up too. Queued diffs keep their own events.
+                  let applied = false;
+                  this.undoRefs(ref, payload.event, null, () => {
+                    applied = this.update(diff, events, { deferEvents: true });
+                  });
+                  if (applied) this.liveSocket.dispatchEvents(events);
                 } else {
-                  update();
+                  this.update(diff, events);
                 }
                 finish(reply);
               });
@@ -1819,13 +1841,8 @@ export default class View {
 
     // Release the locks and patch the page, then run the listeners. They expect
     // that the element is up to date.
-    const refs = Array.from(new Set(els)).map((el) => ({
-      el,
-      elRef: new ElementRef(el),
-    }));
-    refs.forEach(({ el, elRef }) => {
-      if (elRef.isLockUndoneBy(ref)) el.removeAttribute(PHX_REF_LOCK);
-    });
+    const refs = Array.from(new Set(els), (el) => new ElementRef(el));
+    refs.forEach((elRef) => elRef.release(ref));
     viewsWithClone.forEach((view) => (view.clone!.needsPatch = true));
     update?.();
     viewsWithClone.forEach((view) => {
@@ -1833,7 +1850,7 @@ export default class View {
         view.joinNewChildren();
       }
     });
-    refs.forEach(({ elRef }) => elRef.maybeUndo(ref, phxEvent));
+    refs.forEach((elRef) => elRef.dispatchUndoEvents(ref, phxEvent));
   }
 
   refSrc() {

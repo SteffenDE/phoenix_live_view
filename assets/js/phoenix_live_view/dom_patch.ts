@@ -209,7 +209,9 @@ export default class DOMPatch {
 
           // If ID was touched by JavaScript hook, use PHX_MAGIC_ID for matching.
           // This ensures morphdom can match elements even when JS modifies their IDs.
-          if (DOM.private(node, "clientsideIdAttribute")) {
+          if (
+            DOM.private(clone?.onPage(node) ?? node, "clientsideIdAttribute")
+          ) {
             return node.getAttribute(PHX_MAGIC_ID);
           }
 
@@ -716,7 +718,10 @@ export default class DOMPatch {
       node.getAttribute &&
       node.getAttribute(this.phxRemove) !== null
     ) {
-      this.pendingRemoves.push(node);
+      if (DOM.private(node, "removing") !== this.view.id) {
+        DOM.putPrivate(node, "removing", this.view.id);
+        this.pendingRemoves.push(node);
+      }
       return true;
     } else {
       return false;

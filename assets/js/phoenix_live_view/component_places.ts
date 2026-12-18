@@ -6,6 +6,7 @@ import type ViewClone from "./view_clone";
 /** Reuse components across all DOM patches for one diff. */
 export default class ComponentPlaces {
   private detached = new Map<number, Element>();
+  private index: Map<number, Element> | null = null;
 
   constructor(
     private view: View,
@@ -18,12 +19,18 @@ export default class ComponentPlaces {
   }
 
   private existing(cid: number) {
+    if (!this.index) {
+      this.index = new Map();
+      const components = this.clone
+        ? this.clone.all(this.selector)
+        : DOM.all(document, this.selector);
+      for (const el of components) {
+        const id = this.cidOf(el)!;
+        if (!this.index.has(id)) this.index.set(id, el);
+      }
+    }
     return (
-      this.detached.get(cid) ||
-      (this.clone
-        ? this.clone.findComponent(cid)
-        : DOM.findComponent(this.view.id, cid)) ||
-      this.pending.get(cid)
+      this.detached.get(cid) || this.index.get(cid) || this.pending.get(cid)
     );
   }
 
