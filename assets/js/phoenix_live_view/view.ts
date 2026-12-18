@@ -64,6 +64,7 @@ import {
 import Browser from "./browser";
 import DOM, { FormInputLike, QueryableNode } from "./dom";
 import ElementRef from "./element_ref";
+import LockedPatch from "./locked_patch";
 import DOMPatch from "./dom_patch";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
@@ -110,6 +111,9 @@ export default class View {
   private loaderTimer: ReturnType<typeof setTimeout> | null;
   private disconnectedTimer: ReturnType<typeof setTimeout> | null;
   private pendingDiffs: { diff: any; events: any; joinCount: number }[];
+  /** @internal */
+  lockedPatch: LockedPatch;
+  private waitingEls = new Set<Element>();
   private redirect: boolean;
   private href: string | null;
   private joinCount: number;
@@ -180,6 +184,7 @@ export default class View {
      */
     this.disconnectedTimer = null;
     this.pendingDiffs = [];
+    this.lockedPatch = new LockedPatch(el, this.binding(PHX_UPDATE));
     this.pendingForms = new Set();
     this.activeUploaders = new Set();
     this.destroyReports = new Map();
@@ -526,7 +531,10 @@ export default class View {
       el.removeAttribute(PHX_REF_LOADING);
       el.removeAttribute(PHX_REF_SRC);
       el.removeAttribute(PHX_REF_LOCK);
+      DOM.deletePrivate(el, PHX_REF_LOCK);
     });
+    this.waitingEls.forEach((el) => DOM.deletePrivate(el, PHX_REF_LOCK));
+    this.waitingEls.clear();
   }
 
   onJoinComplete({ live_patch }, html, streams, events) {
@@ -1621,19 +1629,44 @@ export default class View {
   undoElRef(el, ref, phxEvent) {
     const elRef = new ElementRef(el);
 
-    elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
-      // we need to perform a full patch on unlocked elements
-      // to perform all the necessary logic (like calling updated for hooks, etc.)
-      const patch = new DOMPatch(this, el, clonedTree, new Set(), null, {
-        undoRef: ref,
-      });
-      const phxChildrenAdded = this.performPatch(patch, true);
-      DOM.all(el, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (child) =>
-        this.undoElRef(child, ref, phxEvent),
-      );
-      if (phxChildrenAdded) {
-        this.joinNewChildren();
+    elRef.maybeUndo(ref, phxEvent, (pending?: Element) => {
+      if (pending && this.lockedPatch.isHeld(el)) {
+        // A locked element around this one still holds back its content.
+        DOM.putPrivate(el, PHX_REF_LOCK, pending);
+        this.waitingEls.add(el);
+      } else if (pending) {
+        this.applyPendingPatch(el, pending, ref);
       }
+      this.applyWaitingPatches(ref);
+    });
+  }
+
+  private applyPendingPatch(el: Element, pending: Element, ref: number) {
+    const patch = new DOMPatch(this, el, pending, new Set(), null, {
+      undoRef: ref,
+    });
+    if (this.performPatch(patch, true)) {
+      this.joinNewChildren();
+    }
+  }
+
+  // Applies the pending patches of elements that were unlocked inside a locked
+  // element. A patch for an outer element includes the inner ones, so it goes first.
+  private applyWaitingPatches(ref: number) {
+    if (this.waitingEls.size === 0) return;
+    const waiting = [...this.waitingEls]
+      .filter((el) => el.isConnected && LockedPatch.pending(el))
+      .sort((a, b) =>
+        a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING
+          ? -1
+          : 1,
+      );
+    this.waitingEls = new Set(waiting);
+    waiting.forEach((el) => {
+      if (this.lockedPatch.isHeld(el)) return;
+      this.waitingEls.delete(el);
+      const pending = LockedPatch.take(el);
+      if (pending) this.applyPendingPatch(el, pending, ref);
     });
   }
 
@@ -2793,21 +2826,6 @@ export default class View {
       }, Object.create(null));
   }
 
-  // Whether the component is on the page or in the clone that collects the
-  // updates for a locked element. Clones can be nested.
-  private findComponentOrClone(
-    cid: number,
-    root: Document | Element = document,
-  ): boolean {
-    if (DOM.findComponent(this.id, cid, root)) return true;
-    return DOM.all(root, `[${PHX_REF_LOCK}]`).some((lock) => {
-      const clone = DOM.private(lock, PHX_REF_LOCK);
-      // This view doesn't patch the clones of a parent LiveView (#4444).
-      const owned = root !== document || this.ownsElement(lock);
-      return clone && owned && this.findComponentOrClone(cid, clone);
-    });
-  }
-
   maybePushComponentsDestroyed(destroyedCIDs) {
     let willDestroyCIDs = destroyedCIDs.filter((cid) => {
       return DOM.findComponent(this.id, cid) === null;
@@ -2854,11 +2872,8 @@ export default class View {
             // rendered the component in between, and the reply with that render
             // may not have arrived yet. The DOM cannot tell us if the component
             // is gone, so we skip the cid and let the later message decide (#4543).
-            //
-            // A component can also be in the clone of a locked element, which
-            // replaces the element when the lock is released (#4546).
             let completelyDestroyCIDs = takeLatest().filter((cid) => {
-              return !this.findComponentOrClone(cid);
+              return DOM.findComponent(this.id, cid) === null;
             });
 
             if (completelyDestroyCIDs.length > 0) {

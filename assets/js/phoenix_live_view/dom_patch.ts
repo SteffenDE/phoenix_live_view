@@ -9,8 +9,6 @@ import {
   PHX_TRIGGER_ACTION,
   PHX_UPDATE,
   PHX_PATCH_FOCUSED,
-  PHX_REF_SRC,
-  PHX_REF_LOCK,
   PHX_STREAM,
   PHX_STREAM_REF,
   PHX_VIEWPORT_TOP,
@@ -25,6 +23,7 @@ import { detectDuplicateIds, detectInvalidStreamInserts } from "./utils";
 import ElementRef from "./element_ref";
 import DOM from "./dom";
 import DOMPostMorphRestorer from "./dom_post_morph_restorer";
+import LockedPatch from "./locked_patch";
 import morphdom from "morphdom";
 import View from "./view";
 import LiveSocket from "./live_socket";
@@ -139,15 +138,7 @@ export default class DOMPatch {
     const { view, liveSocket, html, container } = this;
     const reportError = (code, message, metadata, context?) =>
       view.logError(code, message, metadata, context);
-    let targetContainer = this.targetContainer;
-
-    if (this.targetCID) {
-      const componentTarget = this.componentPatchTarget(targetContainer);
-      // A deferred ancestor may already have removed this component. Don't
-      // apply its diff to the visible subtree that is waiting to be removed.
-      if (!componentTarget) return;
-      targetContainer = componentTarget;
-    }
+    const targetContainer = this.targetContainer;
 
     const focused = liveSocket.getActiveElement();
     const { selectionStart, selectionEnd } =
@@ -160,6 +151,12 @@ export default class DOMPatch {
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
+    const locked = view.lockedPatch;
+    const liveEls = locked.liveEls();
+    // Updates and removes the live elements in locked elements, see LockedPatch.
+    // This runs after the patch that found them, when every element that moves
+    // to another place has left them.
+    const afterMorph: Array<() => void> = [];
 
     // as the portal target itself could be at the end of the DOM,
     // it may not be present while morphing previous parts;
@@ -365,11 +362,6 @@ export default class DOMPatch {
           const focusedSelectChanged =
             isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
           if (this.skipCIDSibling(toEl)) {
-            // A skipped update returns before the normal update path below, so
-            // it must still perform the lock bookkeeping that keeps private
-            // cloned trees in sync.
-            this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
-            this.copyNestedPrivateLock(fromEl, toEl);
             // if this is a live component used in a stream, we may need to reorder it
             this.maybeReOrderStream(fromEl);
             return false;
@@ -408,21 +400,27 @@ export default class DOMPatch {
           ) {
             return false;
           }
-          // Transfer nested deferred updates before checking the live lock, so
-          // a still-locked child doesn't acquire another intermediate clone.
-          if (
-            !DOM.isPhxChild(toEl) &&
-            this.copyNestedPrivateLock(fromEl, toEl)
-          ) {
-            return false;
+          // A locked element keeps toEl as its pending patch until the ack
+          // (view.undoRefs) applies it. See LockedPatch.
+          if (this.holds(fromEl)) {
+            const updates = locked.liveUpdates(fromEl, toEl, liveEls);
+            if (updates) {
+              locked.hold(fromEl, toEl, updates);
+              afterMorph.push(() =>
+                locked
+                  .removed(fromEl, updates)
+                  .forEach((el) => this.removeEl(el)),
+              );
+              updates.forEach((to, live) => {
+                if (!this.skipCIDSibling(to)) {
+                  afterMorph.push(() => morph(live, to, true));
+                }
+              });
+              return false;
+            }
           }
-          // If the element has PHX_REF_SRC, it is loading or locked and awaiting an ack.
-          // If it's locked, we clone the fromEl tree and instruct morphdom to use
-          // the cloned tree as the source of the morph for this branch from here on out.
-          // We keep a reference to the cloned tree in the element's private data, and
-          // on ack (view.undoRefs), we morph the cloned tree with the true fromEl in the DOM to
-          // apply any changes that happened while the element was locked.
-          fromEl = this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
+          // toEl is newer than a pending patch
+          locked.merge(LockedPatch.take(fromEl), toEl);
 
           // nested view handling
           if (DOM.isPhxChild(toEl)) {
@@ -529,6 +527,9 @@ export default class DOMPatch {
       }
 
       morph(targetContainer, html);
+      for (let i = 0; i < afterMorph.length; i++) {
+        afterMorph[i]();
+      }
 
       // normal patch complete, teleport elements now
       // and handle nested teleportation up to depth 5
@@ -658,6 +659,14 @@ export default class DOMPatch {
     }
   }
 
+  private removeEl(el: Element) {
+    // only remove the element now if it has no phx-remove binding
+    if (!this.maybePendingRemove(el)) {
+      el.remove();
+      this.onNodeDiscarded(el);
+    }
+  }
+
   private removeStreamChildElement(child, force = false) {
     // make sure to only remove elements owned by the current view
     // see https://github.com/phoenixframework/phoenix_live_view/issues/3047
@@ -672,11 +681,7 @@ export default class DOMPatch {
       this.streamComponentRestore[child.id] = child;
       child.remove();
     } else {
-      // only remove the element now if it has no phx-remove binding
-      if (!this.maybePendingRemove(child)) {
-        child.remove();
-        this.onNodeDiscarded(child);
-      }
+      this.removeEl(child);
     }
   }
 
@@ -812,73 +817,13 @@ export default class DOMPatch {
     return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
   }
 
-  private componentPatchTarget(
-    target: Element,
-    boundary: Element | null = null,
-  ): Element | null {
-    let outermostLock: Element | null = null;
-    for (
-      let lock = target.parentElement?.closest(`[${PHX_REF_LOCK}]`);
-      lock && lock !== boundary;
-      lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`)
-    ) {
-      // Locks owned by a parent LiveView must not capture this view's patches:
-      // ancestor unlocks don't morph nested LiveViews (#4444).
-      if (boundary === null && !this.view.ownsElement(lock)) break;
-      outermostLock = lock;
-    }
-    if (!outermostLock) return target;
-
-    // Start at the outermost lock, then descend through the corresponding
-    // clones. The nearest live lock may have no clone because its deferred
-    // updates live inside an ancestor's clone instead. Create missing clones
-    // too, so component-only diffs can't bypass a lock before a full patch.
-    const clone = this.maybeCloneLockedElement(outermostLock, false);
-    const component = DOM.findComponent(this.view.id, this.targetCID!, clone);
-    return component ? this.componentPatchTarget(component, clone) : null;
-  }
-
-  private maybeCloneLockedElement(fromEl, isFocusedFormEl) {
-    if (!fromEl.hasAttribute(PHX_REF_SRC)) return fromEl;
-
-    const ref = new ElementRef(fromEl);
-    // Only perform the clone step while the element remains locked. lockRef and
-    // undoRef can be 0 for the first event, so compare against null explicitly.
-    if (
-      !fromEl.hasAttribute(PHX_REF_LOCK) ||
-      (this.undoRef !== null && ref.isLockUndoneBy(this.undoRef))
-    ) {
-      return fromEl;
-    }
-
-    DOM.applyStickyOperations(fromEl);
-    const clone = fromEl.hasAttribute(PHX_REF_LOCK)
-      ? DOM.private(fromEl, PHX_REF_LOCK) || fromEl.cloneNode(true)
-      : null;
-    if (!clone) return fromEl;
-
-    DOM.putPrivate(fromEl, PHX_REF_LOCK, clone);
-    return isFocusedFormEl ? fromEl : clone;
-  }
-
-  private copyNestedPrivateLock(fromEl, toEl) {
-    // During unlock morphs, toEl may contain a nested element with its own
-    // private clone. Transfer it, but don't morph the intermediate snapshot:
-    // stale attributes (such as phx-patch-focused) could overwrite client state
-    // before undoElRef applies the nested clone. If its lock is still pending,
-    // the live subtree must remain unchanged until its own ack instead.
-    // undoRef can be 0, so presence is checked against null.
-    if (this.undoRef === null || !DOM.private(toEl, PHX_REF_LOCK)) return false;
-
-    DOM.putPrivate(fromEl, PHX_REF_LOCK, DOM.private(toEl, PHX_REF_LOCK));
-    // The child may already have been unlocked in the live DOM while its
-    // ancestor remained locked. Restore only the clone's lock bookkeeping so
-    // undoElRef still visits it and reconciles its deferred subtree.
-    if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
-      fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
-      fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
-    }
-    return true;
+  // An unlock patch applies to all elements that its ref unlocks.
+  private holds(el: Element): boolean {
+    if (!this.view.lockedPatch.holds(el)) return false;
+    // The first client ref is 0, so compare against null.
+    return !(
+      this.undoRef !== null && new ElementRef(el).isLockUndoneBy(this.undoRef)
+    );
   }
 
   private teleport(el, morph) {

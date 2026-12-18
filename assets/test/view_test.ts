@@ -3195,7 +3195,7 @@ describe("View + Component", function () {
       [0, 1, false, false],
       [1, 0, false, false],
     ] as const)(
-      "nested clones reconcile once (parent %i, child %i, opt-in %s, focused %s)",
+      "nested pending patches apply once (parent %i, child %i, opt-in %s, focused %s)",
       (parentRef, childRef, patchFocused, focused) => {
         const liveSocket = new LiveSocket("/live", Socket);
         const el = rootContainer(
@@ -3204,6 +3204,14 @@ describe("View + Component", function () {
         const view = simulateJoinedView(el, liveSocket);
         const form = el.querySelector("form")!;
         const input = el.querySelector("input")!;
+        // The input held back an update before the form was locked. The pending
+        // patch of the form is newer.
+        const pendingInput = input.cloneNode(true) as HTMLInputElement;
+        pendingInput.setAttribute("value", "older");
+        const pendingForm = form.cloneNode(true) as HTMLFormElement;
+        const newInput = pendingForm.querySelector("input")!;
+        newInput.setAttribute("value", "server");
+        if (!patchFocused) newInput.removeAttribute("phx-patch-focused");
         for (const [node, ref] of [
           [form, parentRef],
           [input, childRef],
@@ -3212,14 +3220,8 @@ describe("View + Component", function () {
           node.setAttribute("data-phx-ref-lock", String(ref));
           node.setAttribute("data-phx-ref-loading", String(ref));
         }
-        input.value = "si";
-        const formClone = form.cloneNode(true) as HTMLFormElement;
-        const outerInput = formClone.querySelector("input")!;
-        const nestedInput = outerInput.cloneNode(true) as HTMLInputElement;
-        nestedInput.value = "server";
-        if (!patchFocused) nestedInput.removeAttribute("phx-patch-focused");
-        DOM.putPrivate(outerInput, "data-phx-ref-lock", nestedInput);
-        DOM.putPrivate(form, "data-phx-ref-lock", formClone);
+        DOM.putPrivate(input, "data-phx-ref-lock", pendingInput);
+        DOM.putPrivate(form, "data-phx-ref-lock", pendingForm);
         input.value = "silk";
         if (focused) input.focus();
         else input.blur();
@@ -3235,7 +3237,7 @@ describe("View + Component", function () {
         view.undoRefs(Math.max(parentRef, childRef), "q");
 
         expect(input.value).toBe(focused && !patchFocused ? "silk" : "server");
-        expect(values).not.toContain("si");
+        expect(values).not.toContain("older");
         expect(input.hasAttribute("phx-patch-focused")).toBe(patchFocused);
         expect(el.querySelector("[data-phx-ref-lock]")).toBeNull();
         expect(DOM.private(input, "data-phx-ref-lock")).toBeUndefined();
@@ -3294,10 +3296,10 @@ describe("View + Component", function () {
       );
       const toEl = tag("span", { class: "new" }, "world");
 
-      DOM.putPrivate(fromEl, "data-phx-ref-lock", toEl);
-
       el.appendChild(fromEl);
       const view = simulateJoinedView(el, liveSocket);
+      // a join drops the pending patches
+      DOM.putPrivate(fromEl, "data-phx-ref-lock", toEl);
 
       view.undoRefs(1, "");
       expect(el.innerHTML).toBe('<span class="new">world</span>');

@@ -101,10 +101,9 @@ describe("destroying components", () => {
   });
 
   // The server shows the component again before it handles cids_will_destroy.
-  // The diff arrives while an element around the component is locked, so the
-  // component is not in the DOM when the reply arrives. The client must not send
-  // cids_destroyed, because the server would delete a component that is on the
-  // page after the ack.
+  // The diff arrives while an element around the component is locked. A locked
+  // element does not hold back a new component, so it is in the DOM when the
+  // reply arrives, and the client does not send cids_destroyed.
   // https://github.com/phoenixframework/phoenix_live_view/issues/4546
   describe("keeps a component that is added back to a locked element", () => {
     const WRAPPER = ['<div id="wrapper">', "</div><p>", "</p>"];
@@ -117,9 +116,9 @@ describe("destroying components", () => {
     };
     const expectKept = async (ref: number) => {
       expect(sent()).toEqual([["cids_will_destroy", [pushes[0].cids[0]]]]);
+      expect(document.getElementById("item")).not.toBeNull();
       await reply(pushes[0]);
       expect(sent()).toHaveLength(1);
-      expect(document.getElementById("item")).toBeNull();
       view.undoRefs(ref, "slow");
       expect(document.getElementById("item")).not.toBeNull();
       // the view can still render
@@ -163,8 +162,6 @@ describe("destroying components", () => {
       await expectKept(ref);
     });
 
-    // The clone of the outer element holds the inner element, which gets a
-    // clone of its own.
     test("inside nested locks", async () => {
       update({
         0: conditional(1),
