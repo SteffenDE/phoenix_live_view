@@ -1828,9 +1828,11 @@ export default class View {
       return;
     } // exit if external form triggered
     const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
-    const viewsWithClone = this.liveSocket.viewsWithClone();
+    const views = this.liveSocket.views();
+    const viewsWithClone = views.filter((view) => view.clone);
+    // A hook can also push from a removed component before a copy exists.
     let els = DOM.all(document, selector).concat(
-      viewsWithClone.flatMap((view) => view.parkedElements(selector, true)),
+      views.flatMap((view) => view.parkedElements(selector, true)),
     );
 
     if (onlyEls) {

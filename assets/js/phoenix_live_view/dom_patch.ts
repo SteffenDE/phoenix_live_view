@@ -175,6 +175,10 @@ export default class DOMPatch {
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
+    // Elements that were reused in an added node, by that node. Like the elements that
+    // morphdom moves itself, they are updated once the node is on the page. Hooks and
+    // stream limits expect that.
+    const reused = new Map<Element, Array<[existing: Element, to: Element]>>();
 
     // as the portal target itself could be at the end of the DOM,
     // it may not be present while morphing previous parts;
@@ -188,6 +192,9 @@ export default class DOMPatch {
       const findExisting = (el: Element): Element | null =>
         this.places?.take(el, targetContainer) ?? null;
 
+      // Each recursive morph has its own callbacks. The outer morphdom walk
+      // still visits the children of a reused component after we patch it.
+      const reusedSubtrees = new WeakSet<Node>();
       const morphCallbacks: MorphdomOptions = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
         // does not include the LV attrs (data-phx-session, etc.)
@@ -267,14 +274,15 @@ export default class DOMPatch {
           // reuse elements that already exist in another place
           const existing = findExisting(el);
           if (existing) {
-            morph(existing, el, true);
+            reused.set(existing, [[existing, el]]);
             return existing;
           }
+          const inside: Array<[Element, Element]> = [];
           DOM.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
             const existing = el.contains(child) && findExisting(child);
             if (!existing) return;
             child.replaceWith(existing);
-            morph(existing, child, true);
+            inside.push([existing, child]);
           });
 
           let morphedEl = el;
@@ -284,13 +292,27 @@ export default class DOMPatch {
             delete this.streamComponentRestore[el.id];
             morph(morphedEl, el, true);
           }
+          if (inside.length > 0) reused.set(morphedEl, inside);
 
           return morphedEl;
         },
         onNodeAdded: (el) => {
+          if (el.parentNode && reusedSubtrees.has(el.parentNode)) {
+            reusedSubtrees.add(el);
+            return;
+          }
           if (!(el instanceof Element)) {
             added.push(el);
             return;
+          }
+
+          const waiting = reused.get(el);
+          if (waiting) {
+            reused.delete(el);
+            waiting.forEach(([existing, to]) => {
+              morph(existing, to, true);
+              reusedSubtrees.add(existing);
+            });
           }
 
           this.maybeReOrderStream(el, true);

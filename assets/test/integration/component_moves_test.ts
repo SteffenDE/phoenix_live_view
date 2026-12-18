@@ -1020,4 +1020,144 @@ describe("moving components", () => {
     await Promise.resolve();
     expect(calls).toEqual(["mounted text", "updated new", "destroyed new"]);
   });
+
+  describe("a card with a stream enters a new parent", () => {
+    let calls: string[];
+    const rows = () =>
+      Array.from(root.querySelectorAll("#rows > li"), ({ id }) => id);
+    const stream = (ids: string[], at: number, limit: number | null) => ({
+      k: { ...ids.map((id) => ({ 0: id })), kc: ids.length },
+      stream: ["rows", ids.map((id) => [id, at, limit, false]).reverse(), []],
+    });
+    const card = () => ({
+      0: { ...stream(["x", "y"], -1, null), s: ['<li id="', '"></li>'] },
+      s: [
+        '<section id="card" phx-hook="Hook"><ul id="rows" phx-update="stream">',
+        "</ul></section>",
+      ],
+      r: 1,
+    });
+    // adds a row at the top and keeps two rows
+    const insert = () => ({ 0: stream(["z"], 0, 2) });
+
+    beforeEach(() => {
+      calls = [];
+      const log = (event: string) =>
+        function (this: any) {
+          calls.push(`${event} ${this.el.isConnected ? "on" : "off"} the page`);
+        };
+      (socket as any).hooks = {
+        Hook: { beforeUpdate: log("beforeUpdate"), updated: log("updated") },
+      };
+    });
+
+    // The card is updated on the page, so the limit removes the last row.
+    const expectUpdated = () => {
+      expect(rows()).toEqual(["z", "x"]);
+      expect(calls).toEqual([
+        "beforeUpdate on the page",
+        "updated on the page",
+      ]);
+    };
+
+    test("from a removed element to a new one", () => {
+      const wrapped = () => ({ 0: 1, s: ["<article>", "</article>"] });
+      view.update(
+        {
+          0: wrapped(),
+          1: "",
+          s: ['<div id="a">', '</div><div id="b">', "</div>"],
+          c: { 1: card() },
+        },
+        [],
+      );
+      const el = root.querySelector("#card");
+      view.update({ 0: "", 1: wrapped(), c: { 1: insert() } }, []);
+      expect(root.querySelector("#b > article > #card")).toBe(el);
+      expectUpdated();
+    });
+
+    test.each([
+      { insert: ["u", "v"], expected: ["v", "u", "x", "y"] },
+      { insert: ["y"], expected: ["x", "y"] },
+    ])(
+      "applies the card's stream operations once on a move between streams ($insert)",
+      ({ insert, expected }) => {
+        const column = (ref: string, id?: string, deletes: string[] = []) => ({
+          k: id ? { 0: { 0: id, 1: 1 }, kc: 1 } : { kc: 0 },
+          stream: [ref, id ? [[id, -1, null, false]] : [], deletes],
+        });
+        const li = ['<li id="', '">', "</li>"];
+        view.update(
+          {
+            0: { ...column("a", "a-1"), s: li },
+            1: { ...column("b"), s: li },
+            s: [
+              '<ul id="a" phx-update="stream">',
+              '</ul><ul id="b" phx-update="stream">',
+              "</ul>",
+            ],
+            c: { 1: card() },
+          },
+          [],
+        );
+        const el = root.querySelector("#card");
+        view.update(
+          {
+            0: column("a", undefined, ["a-1"]),
+            1: column("b", "b-1"),
+            c: { 1: { 0: stream(insert, 0, null) } },
+          },
+          [],
+        );
+        expect(root.querySelector("#b > #b-1 > #card")).toBe(el);
+        expect(rows()).toEqual(expected);
+      },
+    );
+
+    test("a card waiting for a locked destination is connected before its hook runs", () => {
+      view.update(
+        {
+          0: 1,
+          1: "",
+          s: ['<div id="a">', '</div><div id="b">', "</div>"],
+          c: { 1: card() },
+        },
+        [],
+      );
+      const el = root.querySelector("#card")!;
+      const [ref] = view.putRef(
+        [{ el: root.querySelector("#b"), lock: true, loading: true }],
+        "move",
+        "click",
+      );
+      view.update({ 0: "", 1: 1, c: { 1: insert() } }, []);
+      expect(el.isConnected).toBe(false);
+      expect(calls).toEqual([]);
+      view.undoRefs(ref, "move");
+      expect(root.querySelector("#b > #card")).toBe(el);
+      expectUpdated();
+    });
+
+    test("from one parent component to another", () => {
+      const parent = (id: string, card: number | string) => ({
+        0: card,
+        s: [`<div id="${id}">`, "</div>"],
+        r: 1,
+      });
+      view.update(
+        {
+          0: 2,
+          1: 3,
+          s: ["", "", ""],
+          c: { 1: card(), 2: parent("a", 1), 3: parent("b", "") },
+        },
+        [],
+      );
+      const el = root.querySelector("#card");
+      view.update({ c: { 1: insert(), 2: { 0: "" }, 3: { 0: 1 } } }, []);
+      expect(root.querySelector("#b > #card")).toBe(el);
+      expectUpdated();
+    });
+  });
 });

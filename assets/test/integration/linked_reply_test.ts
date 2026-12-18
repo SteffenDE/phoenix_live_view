@@ -188,6 +188,46 @@ describe("linked replay and event replies", () => {
     expect(byId("modal")).toBeNull();
   });
 
+  test("a LiveComponent with phx-remove stays mounted when its removed parent returns", async () => {
+    const calls: string[] = [];
+    socket = new LiveSocket("/live", Socket, {
+      hooks: {
+        Card: {
+          mounted: () => calls.push("mounted"),
+          destroyed: () => calls.push("destroyed"),
+        },
+      },
+    });
+    const view = join("root");
+    const parent = () => ({ 0: 1, s: ['<div id="parent">', "</div>"] });
+    view.update(
+      {
+        0: parent(),
+        s: ['<button id="outside">click</button>', ""],
+        c: {
+          1: {
+            0: "old",
+            s: [
+              '<section id="card" phx-hook="Card" phx-remove="[]">',
+              "</section>",
+            ],
+            r: 1,
+          },
+        },
+      },
+      [],
+    );
+    const card = byId("card");
+    const reply = push(view, byId("outside"));
+    // Only the removed element itself fades. The card is kept like any other one.
+    view.update({ 0: "" }, []);
+    view.update({ 0: parent(), c: { 1: { 0: "new" } } }, []);
+    await reply();
+    expect(byId("card")).toBe(card);
+    expect(card.textContent).toBe("new");
+    expect(calls).toEqual(["mounted"]);
+  });
+
   test("a component that pushes while detached can still be updated on return", async () => {
     const view = join("root");
     view.update(
@@ -209,6 +249,37 @@ describe("linked replay and event replies", () => {
     expect(byId("card").getAttribute("data-phx-ref-lock")).toBeNull();
     expect(byId("card").textContent).toBe("final");
   });
+
+  // No update arrived since the push, so the view has no copy yet.
+  test.each([
+    ["arrives before any update", undefined],
+    ["adds the component back", { 0: 1 }],
+  ])(
+    "a detached component is released when the reply %s",
+    async (_name, diff) => {
+      const view = join("root");
+      view.update(
+        {
+          0: 1,
+          s: ["", ""],
+          c: {
+            1: { 0: "old", s: ['<section id="card">', "</section>"], r: 1 },
+          },
+        },
+        [],
+      );
+      const card = byId("card");
+      view.update({ 0: "" }, []);
+      const reply = push(view, card);
+      await reply(diff);
+      if (!diff) view.update({ 0: 1 }, []);
+      view.update({ c: { 1: { 0: "final" } } }, []);
+      expect(byId("card")).toBe(card);
+      expect(card.getAttribute("data-phx-ref-lock")).toBeNull();
+      expect(card.textContent).toBe("final");
+      expect(view.clone).toBeNull();
+    },
+  );
 
   test("a JS-assigned ID survives a patch while a different element is locked", async () => {
     const view = join("root", '<button id="lock">x</button><span>old</span>');

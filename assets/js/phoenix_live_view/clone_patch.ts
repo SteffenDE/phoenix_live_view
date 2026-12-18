@@ -40,6 +40,7 @@ export default class ClonePatch {
   private sources = new Map<Node, Node>();
   private withChildren = new Set<Node>();
   private added: Node[] = [];
+  private returning: [node: Node, onPage: Node][] = [];
   private unused: [node: ChildNode, parent: Node][] = [];
   private portals: [template: HTMLTemplateElement, onPage: Element][] = [];
 
@@ -212,7 +213,10 @@ export default class ClonePatch {
     if (existing) {
       // only adopted elements were visited just now
       if (this.clone.visited.has(node)) this.changes.add(node);
-      this.patch(node, existing);
+      // A component parked behind a lock may still be detached. Its hooks
+      // should see it in the document once the destination has been placed.
+      if (existing.isConnected) this.patch(node, existing);
+      else this.returning.push([node, existing]);
       return existing;
     }
     return node instanceof Element
@@ -248,6 +252,9 @@ export default class ClonePatch {
   }
 
   private notifyAdded() {
+    // A returning component can itself contain other returning components.
+    for (const [node, el] of this.returning) this.patch(node, el);
+    this.returning = [];
     const added = this.added;
     this.added = [];
     added.forEach((node) => this.callbacks.onNodeAdded(node));

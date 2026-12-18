@@ -1060,15 +1060,13 @@ export default class LiveSocket {
   }
 
   /** @internal */
-  viewsWithClone(): View[] {
-    return Object.values(this.roots)
-      .flatMap((root) => [
-        root,
-        ...Object.values(root.children || {}).flatMap((children) =>
-          Object.values(children as Record<string, View>),
-        ),
-      ])
-      .filter((view) => view.clone);
+  views(): View[] {
+    return Object.values(this.roots).flatMap((root) => [
+      root,
+      ...Object.values(root.children || {}).flatMap((children) =>
+        Object.values(children as Record<string, View>),
+      ),
+    ]);
   }
 
   /** @internal */

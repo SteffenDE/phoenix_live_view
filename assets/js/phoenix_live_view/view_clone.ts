@@ -179,20 +179,23 @@ export default class ViewClone {
     return true;
   }
 
-  /** Keep all parts of a removed element that are still in the copy. */
-  park(el: Element): boolean {
+  /**
+   * Keep all parts of a removed element that are still in the copy. Only the removed
+   * element itself runs phx-remove. It keeps the rest of its content while it fades.
+   */
+  park(el: Element, isInside = false): boolean {
     if (this.has(el)) {
       this.parked.set(ViewClone.keyOf(el)!, el);
       return true;
     }
-    const isFading = el.hasAttribute(this.view.binding("remove"));
+    const isFading = !isInside && el.hasAttribute(this.view.binding("remove"));
     if (!isFading && this.holdRemoved(el)) return true;
     DOM.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
       if (
         el.contains(child) &&
         this.view.ownsElement(child) &&
         (!isFading || this.has(child)) &&
-        this.park(child)
+        this.park(child, true)
       )
         child.remove();
     });
