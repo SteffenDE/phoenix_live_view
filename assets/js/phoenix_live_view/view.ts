@@ -1776,6 +1776,23 @@ export default class View {
     return cid ? parseInt(cid) : null;
   }
 
+  resetComponentRenders(elements: Element[]) {
+    if (!this.rendered) return;
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    for (const parent of elements) {
+      if (parent.getAttribute(PHX_VIEW_REF) === this.id) {
+        const cid = this.componentID(parent);
+        if (isCid(cid)) this.rendered.resetRender(cid as number);
+      }
+      if (parent.firstElementChild) {
+        for (const el of DOM.all(parent, selector)) {
+          const cid = this.componentID(el);
+          if (isCid(cid)) this.rendered.resetRender(cid as number);
+        }
+      }
+    }
+  }
+
   targetComponentID(target, targetCtx, opts: { [key: string]: any } = {}) {
     if (isCid(targetCtx)) {
       return targetCtx;

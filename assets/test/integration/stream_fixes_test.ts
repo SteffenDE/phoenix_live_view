@@ -812,4 +812,219 @@ describe("stream reconciliation fixes (N5-N10, N12, N14, multi-stream resets)", 
       expect(c2.isDestroyed()).toBe(true);
     },
   );
+
+  // Codex R2 #2:
+  // Imagine one shared container `<div id="shared" phx-update="stream">` with
+  // two stream comprehensions in template order `"0"` then `"1"`. Initially
+  // `"1"` owns `<p id="i">` (alongside sibling `s`). In one diff, `"0"` inserts
+  // `i` at `at: 0` while `"1"` deletes `i` (destination precedes source in
+  // template order). Processing ref-scoped resets/deletes before inserts in
+  // `simulateStream` keeps `i` at index 0 owned by `"0"`, so resetting `"0"`
+  // later removes it while resetting `"1"` leaves it alone.
+  test("destination-first cross-stream transfer in one shared container preserves and positions the row", () => {
+    update({
+      0: { k: { kc: 0 }, stream: ["0", [], []], s: ['<p id="', '">dest</p>'] },
+      1: {
+        k: { 0: { 0: "s" }, 1: { 0: "i" }, kc: 2 },
+        stream: [
+          "1",
+          [
+            ["i", -1, null, false],
+            ["s", -1, null, false],
+          ],
+          [],
+        ],
+        s: ['<p id="', '">src</p>'],
+      },
+      s: ['<div id="shared" phx-update="stream">', "", "</div>"],
+    });
+    expect(childIds("#shared")).toEqual(["s", "i"]);
+
+    update({
+      0: {
+        k: { 0: { 0: "i" }, kc: 1 },
+        stream: ["0", [["i", 0, null, false]], []],
+      },
+      1: { k: { kc: 0 }, stream: ["1", [], ["i"]] },
+    });
+    expect(childIds("#shared")).toEqual(["i", "s"]);
+    expect(find("#i").getAttribute("data-phx-stream")).toBe("0");
+
+    // Resetting stream "1" must only remove "s", leaving "i" (owned by "0").
+    update({ 1: { k: { kc: 0 }, stream: ["1", [], [], true] } });
+    expect(childIds("#shared")).toEqual(["i"]);
+
+    // Resetting stream "0" must now remove "i".
+    update({ 0: { k: { kc: 0 }, stream: ["0", [], [], true] } });
+    expect(childIds("#shared")).toEqual([]);
+  });
+
+  // Codex R2 #3:
+  // Imagine an outer stream appends row `i` (wrapping CID 1 whose template
+  // contains `<template data-phx-portal="#target">` wrapping CID 2) and row `j`
+  // with `limit: -1` in one diff. Both CID 1 AND portal CID 2 must be reported
+  // to `cids_will_destroy`.
+  test("evicting a never-shown row with a portal template reports portal CIDs too", () => {
+    update({
+      0: {
+        k: { kc: 0 },
+        stream: ["0", [], []],
+        s: ['<li id="', '">', "</li>"],
+      },
+      s: [
+        '<div id="target"></div><ul id="outer" phx-update="stream">',
+        "</ul>",
+      ],
+    });
+
+    update({
+      0: {
+        k: { 0: { 0: "i", 1: 1 }, 1: { 0: "j", 1: "kept" }, kc: 2 },
+        stream: [
+          "0",
+          [
+            ["j", -1, -1, false],
+            ["i", -1, null, false],
+          ],
+          [],
+        ],
+      },
+      c: {
+        1: {
+          0: 2,
+          r: 1,
+          s: [
+            '<div id="wrap"><template id="tmpl" data-phx-portal="#target"><div id="content">',
+            "</div></template></div>",
+          ],
+        },
+        2: { 0: "hi", r: 1, s: ['<p id="p2">', "</p>"] },
+      },
+    });
+
+    expect(childIds("#outer")).toEqual(["j"]);
+    expect([...pushed.flat()].sort()).toEqual([1, 2]);
+  });
+
+  // Claude R2-2:
+  // Imagine a LiveComponent IS a direct stream row (`<p id="i" phx-remove="[]">`).
+  // Diff 1 deletes `i` (starting its fade transition). Before the fade ends,
+  // Diff 2 re-inserts unchanged CID 1 into the same or another stream.
+  // Because `resetComponentRenders` clears change-tracking when the fade starts,
+  // Diff 2 renders the full body (never an empty `data-phx-skip` shell) and
+  // survives completion of the old fade without reporting CID 1 destroyed.
+  test.each(["same", "other"])(
+    "R2-2: re-inserting a fading LiveComponent row into %s list renders full content",
+    (dest) => {
+      const finish: (() => void)[] = [];
+      jest
+        .spyOn(socket, "transitionRemoves")
+        .mockImplementation((_nodes, _view, done) => {
+          finish.push(done);
+        });
+
+      update({
+        0: {
+          k: { 0: { 0: 1 }, kc: 1 },
+          stream: ["0", [["i", -1, null, false]], []],
+          s: ["", ""],
+        },
+        1: { k: { kc: 0 }, stream: ["1", [], []], s: ["", ""] },
+        c: {
+          1: { 0: "hello", r: 1, s: ['<p id="i" phx-remove="[]">', "</p>"] },
+        },
+        s: [
+          '<div id="a" phx-update="stream">',
+          '</div><div id="b" phx-update="stream">',
+          "</div>",
+        ],
+      });
+
+      update({ 0: { k: { kc: 0 }, stream: ["0", [], ["i"]] } });
+      if (dest === "same") {
+        update({
+          0: {
+            k: { 0: { 0: 1 }, kc: 1 },
+            stream: ["0", [["i", -1, null, false]], []],
+          },
+        });
+      } else {
+        update({
+          1: {
+            k: { 0: { 0: 1 }, kc: 1 },
+            stream: ["1", [["i", -1, null, false]], []],
+          },
+        });
+      }
+      finish.forEach((done) => done());
+
+      const targetId = dest === "same" ? "#a" : "#b";
+      expect(childIds(targetId)).toEqual(["i"]);
+      expect(find("#i").textContent).toBe("hello");
+      expect(find("#i").hasAttribute("data-phx-skip")).toBe(false);
+      expect(pushed).toEqual([]);
+    },
+  );
+
+  // Claude R2-4:
+  // Imagine `[a, b, c, d, e]` with `phx-remove="[]"`. Resetting to `[a, c, e]`
+  // starts fades on `b` and `d`. Skipping fading siblings when checking
+  // whether `a, c, e` are already in place keeps `[a, b, c, d, e]` in place
+  // during the fade with zero DOM moves.
+  test("R2-4: resetting a stream with phx-remove keeps fading rows in place", () => {
+    const finish: (() => void)[] = [];
+    jest
+      .spyOn(socket, "transitionRemoves")
+      .mockImplementation((_nodes, _view, done) => {
+        finish.push(done);
+      });
+
+    update({
+      0: {
+        k: {
+          0: { 0: "a" },
+          1: { 0: "b" },
+          2: { 0: "c" },
+          3: { 0: "d" },
+          4: { 0: "e" },
+          kc: 5,
+        },
+        stream: [
+          "0",
+          [
+            ["e", -1, null, false],
+            ["d", -1, null, false],
+            ["c", -1, null, false],
+            ["b", -1, null, false],
+            ["a", -1, null, false],
+          ],
+          [],
+        ],
+        s: ['<li id="', '" phx-remove="[]">item</li>'],
+      },
+      s: ['<ul id="list" phx-update="stream">', "</ul>"],
+    });
+
+    const insertSpy = jest.spyOn(find("#list"), "insertBefore");
+    update({
+      0: {
+        k: { 0: { 0: "a" }, 1: { 0: "c" }, 2: { 0: "e" }, kc: 3 },
+        stream: [
+          "0",
+          [
+            ["e", -1, null, false],
+            ["c", -1, null, false],
+            ["a", -1, null, false],
+          ],
+          [],
+          true,
+        ],
+      },
+    });
+    expect(insertSpy).not.toHaveBeenCalled();
+    expect(childIds("#list")).toEqual(["a", "b", "c", "d", "e"]);
+
+    finish.forEach((done) => done());
+    expect(childIds("#list")).toEqual(["a", "c", "e"]);
+  });
 });

@@ -184,6 +184,52 @@ export default class DOMPatch {
     const streamRestorables = new Map<string, Element>();
     const deferredStreamDiscards: Array<Element> = [];
     const ignoredContainers = new Set<Element>();
+    // Lazily indexed existing LiveComponents for O(1) lookups during bulk
+    // component-row stream inserts (avoids O(new rows * document size) scans).
+    let componentIndex: Map<number, Element> | null = null;
+    const findExistingComponent = (cid: number): Element | null => {
+      if (!componentIndex) {
+        componentIndex = new Map();
+        const root = targetContainer.isConnected ? document : targetContainer;
+        const selector = `[${PHX_VIEW_REF}="${view.id}"][${PHX_COMPONENT}]`;
+        for (const el of DOM.all(root, selector)) {
+          const id = view.componentID(el);
+          if (id !== null && !componentIndex.has(id)) {
+            componentIndex.set(id, el);
+          }
+        }
+      }
+      const existing = componentIndex.get(cid) || null;
+      return existing && existing.isConnected ? existing : null;
+    };
+
+    // Report components inside never-mounted evicted/unconsumed stream items,
+    // recursively entering `<template data-phx-portal>` fragments so portal-only
+    // LiveComponents are not leaked on the server (Codex R2 #3).
+    const discardUnmountedItem = (root: Element) => {
+      this.trackAfterDiscarded(root);
+      const walkPortals = (el: Element) => {
+        if (DOM.isPortalTemplate(el)) {
+          const content = el.content.firstElementChild;
+          if (content) {
+            this.trackAfterDiscarded(content);
+            walkPortals(content);
+          }
+        }
+        if (el.firstElementChild) {
+          DOM.all(el, `template[${PHX_PORTAL}]`, (tpl) => {
+            if (DOM.isPortalTemplate(tpl)) {
+              const content = tpl.content.firstElementChild;
+              if (content) {
+                this.trackAfterDiscarded(content);
+                walkPortals(content);
+              }
+            }
+          });
+        }
+      };
+      walkPortals(root);
+    };
 
     // Only cancel pending removals that were queued during THIS patch (whose
     // transitions have not started yet). An element already fading from an
@@ -254,11 +300,7 @@ export default class DOMPatch {
       }
       const cid = el.getAttribute(PHX_COMPONENT);
       if (cid && el.getAttribute(PHX_VIEW_REF) === view.id) {
-        const existing = DOM.findComponent(
-          view.id,
-          parseInt(cid, 10),
-          targetContainer.isConnected ? document : targetContainer,
-        );
+        const existing = findExistingComponent(parseInt(cid, 10));
         if (
           existing &&
           !containerEl.contains(existing) &&
@@ -683,7 +725,7 @@ export default class DOMPatch {
       // so newly mounted LiveComponents inside them are destroyed on the server.
       for (const [id, itemEl] of items) {
         if (!finalSet.has(id)) {
-          this.trackAfterDiscarded(itemEl);
+          discardUnmountedItem(itemEl);
         }
       }
 
@@ -771,12 +813,17 @@ export default class DOMPatch {
               !existing ||
               repositioned.has(id) ||
               node.parentElement !== liveContainer;
-            if (
-              shouldMove &&
-              (node.parentElement !== liveContainer ||
-                node.nextElementSibling !== anchor)
-            ) {
-              this.moveOrInsertBefore(liveContainer, node, anchor);
+            if (shouldMove) {
+              // Skip any fading siblings (from this diff or an earlier one)
+              // when checking whether `node` is already right before `anchor`,
+              // so reset/reposition does not shift surviving rows behind them (R2-4).
+              let next = node.nextElementSibling;
+              while (next && DOM.private(next, "pendingRemove")) {
+                next = next.nextElementSibling;
+              }
+              if (node.parentElement !== liveContainer || next !== anchor) {
+                this.moveOrInsertBefore(liveContainer, node, anchor);
+              }
             }
             anchor = node;
           }
@@ -868,7 +915,7 @@ export default class DOMPatch {
       // reaching the DOM).
       incomingStreams.forEach((ops) => {
         ops.forEach((op) => {
-          op.items.forEach((itemEl) => this.trackAfterDiscarded(itemEl));
+          op.items.forEach((itemEl) => discardUnmountedItem(itemEl));
         });
       });
 
@@ -1094,6 +1141,10 @@ export default class DOMPatch {
   private transitionPendingRemoves() {
     const { pendingRemoves, liveSocket } = this;
     if (pendingRemoves.length > 0) {
+      // Reset change-tracking for components inside fading rows: because
+      // already-fading elements are not reused, a re-insert before the fade
+      // ends must render full HTML rather than a `data-phx-skip` shell (R2-2).
+      this.view.resetComponentRenders(pendingRemoves);
       liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
         // A row reused by a later diff while fading out has its `"pendingRemove"`
         // marker cleared; skip it so the finished transition does not delete
