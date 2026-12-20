@@ -23,7 +23,7 @@ export default class ComponentPlaces {
       this.index = new Map();
       const components = this.clone
         ? this.clone.all(this.selector)
-        : DOM.all(document, this.selector);
+        : this.view.liveRoots().flatMap((root) => DOM.all(root, this.selector));
       for (const el of components) {
         const id = this.cidOf(el)!;
         if (!this.index.has(id)) this.index.set(id, el);
@@ -75,7 +75,9 @@ export default class ComponentPlaces {
       el.remove();
       return true;
     }
-    this.outermost(el).forEach((child) => this.detach(child));
+    if (el.firstElementChild) {
+      this.outermost(el).forEach((child) => this.detach(child));
+    }
     return false;
   }
 

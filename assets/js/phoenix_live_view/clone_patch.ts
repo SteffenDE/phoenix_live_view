@@ -173,22 +173,55 @@ export default class ClonePatch {
   private patchStream(onPage: Element, children: Node[]) {
     const isUsed = new Set(children);
     const others = `:scope > :not([${PHX_STREAM_REF}])`;
+    let firstOther: Node | null | undefined = undefined;
+    const getFirstOther = () => {
+      if (firstOther === undefined) {
+        firstOther = onPage.querySelector(others);
+      }
+      return firstOther;
+    };
+
     let next: Node | null = null;
-    for (const child of children.reverse()) {
+    let frag: DocumentFragment | null = null;
+    let fragAnchor: Node | null = null;
+    const flushFrag = () => {
+      if (!frag) return;
+      const firstInserted = frag.firstChild;
+      onPage.insertBefore(frag, fragAnchor);
+      if (firstInserted) next = firstInserted;
+      frag = null;
+      fragAnchor = null;
+    };
+
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i];
       const source = this.clone.inCopy(child)!;
       const isMoved = this.clone.moved.delete(source);
+      if (!child.parentNode) {
+        // Batch consecutive newly created stream items into a single
+        // DocumentFragment insertion (avoids O(N) individual layout hits
+        // when unlocking thousands of deferred inserts).
+        if (!frag) {
+          const isItem = (child as Element).hasAttribute?.(PHX_STREAM_REF);
+          frag = onPage.ownerDocument.createDocumentFragment();
+          fragAnchor = next || (isItem ? getFirstOther() : null);
+        }
+        frag.insertBefore(child, frag.firstChild);
+        continue;
+      }
+      flushFrag();
       if (child.parentNode !== onPage || isMoved) {
         if (child.contains(onPage)) onPage.remove();
         const isItem = (child as Element).hasAttribute?.(PHX_STREAM_REF);
         // items are before all other children
-        DOM.moveOrInsertBefore(
-          onPage,
-          child,
-          next || (isItem ? onPage.querySelector(others) : null),
-        );
+        const anchor = next || (isItem ? getFirstOther() : null);
+        if (child.parentNode !== onPage || child.nextSibling !== anchor) {
+          DOM.moveOrInsertBefore(onPage, child, anchor);
+        }
       }
       next = child;
     }
+    flushFrag();
     onPage.childNodes.forEach((child) => {
       if (!isUsed.has(child) && this.clone.inCopy(child))
         this.unused.push([child, onPage]);

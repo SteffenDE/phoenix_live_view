@@ -174,11 +174,21 @@ describe("parking a component while cids_will_destroy is pending", () => {
   );
   test("a detached edit is discarded if the card never returns", async () => {
     remove();
+    // Rendering a parked component on the server clears its deletion mark
+    // (C6 / diff.ex), so the client must re-report `cids_will_destroy` to
+    // prevent leaking the component if it never returns.
     change({ 3: { 0: "edited" } });
     expect(events).toEqual(["mount card"]);
-    await reply();
+    await reply(0);
+    // The earlier report was superseded by the re-report after the edit.
+    expect(events).toEqual(["mount card"]);
+    await reply(1);
     expect(events).toEqual(["mount card", "destroy card"]);
-    expect(sent()).toEqual(["cids_will_destroy", "cids_destroyed"]);
+    expect(sent()).toEqual([
+      "cids_will_destroy",
+      "cids_will_destroy",
+      "cids_destroyed",
+    ]);
     expect(view.clone).toBeNull();
   });
   test("a lock can begin in the gap", async () => {
