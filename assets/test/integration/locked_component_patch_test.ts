@@ -1,123 +1,95 @@
 import { Socket } from "phoenix";
 import LiveSocket from "phoenix_live_view/live_socket";
-import DOMPatch from "phoenix_live_view/dom_patch";
-import DOM from "phoenix_live_view/dom";
 import { rootContainer, simulateJoinedView } from "../test_helpers";
 
-// Component diffs must follow all ancestor clones, even if the nearest live
-// ancestor has no private clone or the component root is itself locked.
 describe("component patches inside nested locks", () => {
   let socket: LiveSocket;
+  let root: HTMLElement;
+  let view: any;
+
+  const find = (selector: string) => root.querySelector(selector)!;
+  const component = (label: string) => ({
+    c: { 1: { 0: label, s: ['<div id="component">', "</div>"], r: 1 } },
+  });
+  const lock = (el: Element, ref: number) => {
+    el.setAttribute("data-phx-ref-src", root.id);
+    el.setAttribute("data-phx-ref-lock", String(ref));
+    el.setAttribute("data-phx-ref-loading", String(ref));
+  };
+
+  beforeEach(() => {
+    socket = new LiveSocket("/live", Socket);
+    root = rootContainer("");
+    root.setAttribute("data-phx-session", "session");
+    view = simulateJoinedView(root, socket);
+    view.update(
+      {
+        0: 1,
+        s: ['<div id="outer"><div id="inner">', "</div></div>"],
+        ...component("old"),
+      },
+      [],
+    );
+  });
+
   afterEach(() => {
     socket.destroyAllViews();
     document.body.innerHTML = "";
   });
 
-  test("ignores a component diff when a nested clone has already removed its target", () => {
-    socket = new LiveSocket("/live", Socket);
-    const root = rootContainer(
-      '<div id="outer"><div id="inner"><div id="component" data-phx-component="1" data-phx-view="root">old</div></div></div>',
-    );
-    root.setAttribute("data-phx-session", "session");
-    const view = simulateJoinedView(root, socket);
-    const locks = [
-      root.querySelector("#outer")!,
-      root.querySelector("#inner")!,
-    ];
-    view.putRef(
-      locks.map((el) => ({ el, lock: true, loading: true })),
-      "hold",
-      "click",
-    );
-    view.performPatch(
-      new DOMPatch(
-        view,
-        root,
-        '<div id="root"><div id="outer"><div id="inner"></div></div></div>',
-        new Set(),
-        null,
-      ),
-      false,
-    );
-
-    view.performPatch(
-      new DOMPatch(
-        view,
-        root,
-        '<div id="component" data-phx-component="1" data-phx-view="root">new</div>',
-        new Set(),
-        1,
-      ),
-      false,
-    );
-    expect(root.querySelector("#component")!.textContent).toBe("old");
+  // Imagine the following DOM and sequence of events:
+  //   `<div id="outer"><div id="inner"><div id="component" data-phx-component="1">old</div></div></div>`
+  //   1. Both `#outer` and `#inner` are locked (ref 0).
+  //   2. A full diff removes `#component` from `#inner`. Because `#outer` is
+  //      locked, `#component` stays visible on screen ("old") while `#outer`'s
+  //      held pending `toEl` omits it.
+  //   3. Before ref 0 unlocks, a targeted component-only diff arrives for CID 1
+  //      ("new"). Even though `#component` is still on the frozen live DOM, we
+  //      must NOT apply "new" to it (and must call `resetRender(1)` in case it
+  //      comes back later).
+  //   4. Ref 0 unlocks -> `#outer`'s pending `toEl` removes `#component`.
+  test("ignores a component diff if the server already removed the component", () => {
+    lock(find("#outer"), 0);
+    lock(find("#inner"), 0);
+    view.update({ 0: "" }, []);
+    view.update(component("new"), []);
+    expect(find("#component").textContent).toBe("old");
     view.undoRefs(0, "hold");
-    expect(root.querySelector("#component")).toBeNull();
+    expect(find("#component")).toBeNull();
   });
 
-  for (const prepareClone of [false, true]) {
-    for (const lockComponent of [false, true]) {
-      test.each([
-        [0, 0],
-        [0, 1],
-        [1, 0],
-      ])(
-        `defers component patches (existing clone=${prepareClone}, component locked=${lockComponent}, refs=%i/%i)`,
-        (outerRef, innerRef) => {
-          const html =
-            '<div id="outer"><div id="inner"><div id="component" data-phx-component="1" data-phx-view="root">old</div></div></div>';
-          socket = new LiveSocket("/live", Socket);
-          const root = rootContainer(html);
-          root.setAttribute("data-phx-session", "session");
-          const view = simulateJoinedView(root, socket);
-          const outer = root.querySelector("#outer")!;
-          const inner = root.querySelector("#inner")!;
-          const component = root.querySelector("#component")!;
-          const locks = [outer, inner, ...(lockComponent ? [component] : [])];
-          view.putRef(
-            locks.map((el) => ({ el, lock: true, loading: true })),
-            "hold",
-            "click",
-          );
-          for (const el of locks) {
-            const ref = el === outer ? outerRef : innerRef;
-            el.setAttribute("data-phx-ref-lock", String(ref));
-            el.setAttribute("data-phx-ref-loading", String(ref));
-          }
-          if (prepareClone) {
-            view.performPatch(
-              new DOMPatch(
-                view,
-                root,
-                `<div id="root">${html}</div>`,
-                new Set(),
-                null,
-              ),
-              false,
-            );
-            expect(DOM.private(outer, "data-phx-ref-lock")).toBeDefined();
-          }
-          const patch = (label: string) =>
-            view.performPatch(
-              new DOMPatch(
-                view,
-                root,
-                `<div id="component" data-phx-component="1" data-phx-view="root">${label}</div>`,
-                new Set(),
-                1,
-              ),
-              false,
-            );
-          patch("first");
-          patch("new");
-          expect(component.textContent).toBe("old");
-          view.undoRefs(0, "hold");
-          if (outerRef !== innerRef) expect(component.textContent).toBe("old");
-          view.undoRefs(1, "hold");
-          expect(component.textContent).toBe("new");
-          expect(root.querySelector("[data-phx-ref-lock]")).toBeNull();
-        },
-      );
-    }
+  // Imagine the following DOM and sequence of events:
+  //   `<div id="outer"><div id="inner"><div id="component" data-phx-component="1">old</div></div></div>`
+  //   1. `#outer` is locked by `outerRef`, `#inner` by `innerRef` (and
+  //      optionally `#component` itself by `innerRef`).
+  //   2. Two consecutive component-only diffs update CID 1: `"old" -> "first" -> "new"`.
+  //      While any ancestor lock is held, the live `#component` stays `"old"`.
+  //   3. Ref 0 unlocks first. If `outerRef !== innerRef`, the remaining lock
+  //      still holds `#component` at `"old"`.
+  //   4. Ref 1 unlocks -> the same `#component` DOM node is morphed in place to
+  //      `"new"` and no stray `data-phx-ref-lock` remains.
+  for (const lockComponent of [false, true]) {
+    test.each([
+      [0, 0],
+      [0, 1],
+      [1, 0],
+    ])(
+      `defers component patches (component locked=${lockComponent}, refs=%i/%i)`,
+      (outerRef, innerRef) => {
+        const el = find("#component");
+        lock(find("#outer"), outerRef);
+        lock(find("#inner"), innerRef);
+        if (lockComponent) lock(el, innerRef);
+        view.update(component("first"), []);
+        view.update({ c: { 1: { 0: "new" } } }, []);
+        expect(el.textContent).toBe("old");
+        view.undoRefs(0, "hold");
+        if (outerRef !== innerRef) expect(el.textContent).toBe("old");
+        view.undoRefs(1, "hold");
+        expect(find("#component")).toBe(el);
+        expect(el.textContent).toBe("new");
+        expect(find("[data-phx-ref-lock]")).toBeNull();
+      },
+    );
   }
 });

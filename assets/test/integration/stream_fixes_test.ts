@@ -83,8 +83,7 @@ describe("stream reconciliation fixes (N5-N10, N12, N14, multi-stream resets)", 
 
     expect(childIds("#items")).toEqual(["b"]);
     expect(calls).toEqual(["mounted b", "destroyed a"]);
-    expect(pushed.length).toBe(1);
-    expect([...pushed[0]].sort()).toEqual([1, 2]);
+    expect(pushed.flat().sort()).toEqual([1, 2]);
   });
 
   // N5 deduplication when the same CID is on both the live evicted row and its

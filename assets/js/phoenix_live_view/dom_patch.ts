@@ -10,8 +10,6 @@ import {
   PHX_TRIGGER_ACTION,
   PHX_UPDATE,
   PHX_PATCH_FOCUSED,
-  PHX_REF_SRC,
-  PHX_REF_LOCK,
   PHX_STREAM,
   PHX_STREAM_ID,
   PHX_STREAM_REF,
@@ -24,10 +22,9 @@ import {
 } from "./constants";
 
 import { detectDuplicateIds, detectInvalidStreamInserts } from "./utils";
-import ElementRef from "./element_ref";
 import DOM from "./dom";
 import DOMPostMorphRestorer from "./dom_post_morph_restorer";
-import { extractStreams, simulateStream, StreamOp } from "./stream";
+import PendingPatch, { PendingStream } from "./pending_patch";
 import morphdom from "morphdom";
 import View from "./view";
 import LiveSocket from "./live_socket";
@@ -63,7 +60,7 @@ export default class DOMPatch {
   private afterDiscardedCallbacks: AfterDiscardedCallback[];
   private afterTransitionsDiscardedCallbacks: AfterTransitionsDiscardedCallback[];
   private withChildren: boolean;
-  private undoRef: number | null;
+  private streamsOnly: boolean;
 
   constructor(
     view: View,
@@ -71,7 +68,10 @@ export default class DOMPatch {
     html: string | Node,
     streams: Set<Stream>,
     targetCID: number | null,
-    opts: { withChildren?: boolean; undoRef?: number } = {},
+    opts: {
+      withChildren?: boolean;
+      streamsOnly?: boolean;
+    } = {},
   ) {
     this.view = view;
     this.liveSocket = view.liveSocket;
@@ -85,7 +85,7 @@ export default class DOMPatch {
     this.phxRemove = this.liveSocket.binding("remove");
     // If we patch a component, we always pass a string
     this.targetContainer = targetCID
-      ? DOM.getComponent(this.view.id, targetCID)
+      ? view.getComponent(targetCID)
       : container;
     this.beforeUpdatedCallbacks = [];
     this.afterAddedCallbacks = [];
@@ -93,12 +93,8 @@ export default class DOMPatch {
     this.afterPhxChildAddedCallbacks = [];
     this.afterDiscardedCallbacks = [];
     this.afterTransitionsDiscardedCallbacks = [];
-    // unlock patches pass undoRef and must morph the locked element itself, not
-    // only its children. The first client ref is 0, so this must check for the
-    // option's presence rather than truthiness.
-    this.withChildren =
-      opts.withChildren || opts.undoRef !== undefined || false;
-    this.undoRef = opts.undoRef ?? null;
+    this.withChildren = opts.withChildren ?? false;
+    this.streamsOnly = opts.streamsOnly ?? false;
   }
 
   beforeUpdated(callback: BeforeUpdatedCallback) {
@@ -140,31 +136,51 @@ export default class DOMPatch {
     const { view, liveSocket, html, container } = this;
     const reportError = (code, message, metadata, context?) =>
       view.logError(code, message, metadata, context);
-    let targetContainer = this.targetContainer;
-
-    if (this.targetCID) {
-      const componentTarget = this.componentPatchTarget(targetContainer);
-      // A deferred ancestor may already have removed this component. Don't
-      // apply its diff to the visible subtree that is waiting to be removed.
-      if (!componentTarget) return;
-      targetContainer = componentTarget;
-    }
+    const targetContainer = this.targetContainer;
+    const pending = view.pendingPatch;
 
     const rawHtml = typeof html === "string" ? html : "";
-    const toRoot = this.parseRoot(html);
-    if (!toRoot) return true;
+    const toRoot = this.streamsOnly ? null : this.parseRoot(html);
+    if (!this.streamsOnly && !toRoot) return true;
 
     const { byContainer: incomingStreams } =
       toRoot instanceof Element
-        ? extractStreams(toRoot, this.streams)
-        : { byContainer: new Map<string, StreamOp[]>() };
+        ? pending.extractStreams(toRoot, this.streams)
+        : { byContainer: new Map() };
+    // Snapshot every extracted stream item from this diff before any locked
+    // subtree moves ops into `pending.streams`. Passed to `pending.hold` so
+    // `markRemovedStreams` sees cards/streams that moved into another stream
+    // row in this same diff instead of manufacturing a bogus reset.
+    const allIncomingStreamItems: Element[] = [];
     incomingStreams.forEach((ops) => {
       ops.forEach((op) => {
         op.inserts.forEach((ins) => {
           this.streamInserts[ins.id] = ins;
         });
+        op.items.forEach((el) => allIncomingStreamItems.push(el));
       });
     });
+
+    // When the LiveView root itself is locked and patched with childrenOnly,
+    // morphdom never calls onBeforeElUpdated on targetContainer, so hold here.
+    if (
+      targetContainer === view.el &&
+      !this.withChildren &&
+      toRoot instanceof Element &&
+      pending.isLocked(targetContainer)
+    ) {
+      incomingStreams.forEach((ops, containerId) => {
+        ops.forEach((op) => {
+          pending
+            .queueStream(containerId, op)
+            .forEach((prev) => view.trackReplacedPending(prev));
+        });
+      });
+      pending
+        .hold(targetContainer, toRoot, toRoot, allIncomingStreamItems)
+        .forEach((prev) => view.trackReplacedPending(prev));
+      return true;
+    }
 
     const focused = liveSocket.getActiveElement();
     const { selectionStart, selectionEnd } =
@@ -177,10 +193,19 @@ export default class DOMPatch {
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
+    // `afterMorph` defers follow-up morphs until the outer morphdom pass has
+    // inserted restored nodes into the live DOM. Why? If a parked live node is
+    // restored inside `onBeforeNodeAdded`, it is NOT yet connected to
+    // `document` until morphdom actually inserts it; running `morph(restored,
+    // el, true)` immediately would fire hook `updated()` callbacks while
+    // `this.el.isConnected === false`. Deferring to `afterMorph` guarantees
+    // hooks always see connected elements.
     const afterMorph: Array<() => void> = [];
+    // Tracks pending trees replaced or subsumed earlier in *this* patch so a
+    // sibling/unlocked branch encountering `data-phx-skip` later in the same
+    // morph can still steal unapplied component updates from them.
+    const replacedPending: Array<Element> = [];
     const restoredNodes = new WeakSet<Node>();
-    const streamRestorables = new Map<string, Element>();
-    const deferredStreamDiscards: Array<Element> = [];
 
     // as the portal target itself could be at the end of the DOM,
     // it may not be present while morphing previous parts;
@@ -188,51 +213,6 @@ export default class DOMPatch {
     let portalCallbacks: Array<() => void> = [];
 
     let externalFormTriggered: Element | null = null;
-
-    const indexStreamRestorable = (root: Element) => {
-      const indexEl = (el: Element) => {
-        if (el.id) streamRestorables.set(el.id, el);
-        const magic = el.getAttribute(PHX_MAGIC_ID);
-        if (magic) streamRestorables.set(magic, el);
-      };
-      indexEl(root);
-      if (root.firstElementChild) {
-        DOM.all(root, `[id], [${PHX_MAGIC_ID}]`, indexEl);
-      }
-    };
-
-    const takeStreamRestorable = (
-      el: Element,
-      containerEl: Element,
-    ): Element | null => {
-      const magic = el.getAttribute(PHX_MAGIC_ID);
-      if (streamRestorables.size > 0) {
-        const staged =
-          (el.id && streamRestorables.get(el.id)) ||
-          (magic && streamRestorables.get(magic)) ||
-          null;
-        if (staged && !staged.isConnected) {
-          if (staged.id) streamRestorables.delete(staged.id);
-          const stagedMagic = staged.getAttribute(PHX_MAGIC_ID);
-          if (stagedMagic) streamRestorables.delete(stagedMagic);
-          return staged;
-        }
-      }
-      if (el.id) {
-        const existing = this.findLiveElement(el.id, targetContainer);
-        if (existing && !containerEl.contains(existing)) return existing;
-      }
-      const cid = el.getAttribute(PHX_COMPONENT);
-      if (cid && el.getAttribute(PHX_VIEW_REF) === view.id) {
-        const existing = DOM.findComponent(
-          view.id,
-          parseInt(cid, 10),
-          targetContainer.isConnected ? document : targetContainer,
-        );
-        if (existing && !containerEl.contains(existing)) return existing;
-      }
-      return null;
-    };
 
     const notifyAddedEl = (el: Node) => {
       if (restoredNodes.has(el)) return;
@@ -284,18 +264,27 @@ export default class DOMPatch {
       }
     };
 
-    const restoreStreamDescendants = (
+    const restoreDescendants = (
       el: Element,
-      containerEl: Element,
+      morphRoot: Element,
       doMorph: (target: Element, source: Node, withChildren?: boolean) => void,
     ) => {
-      const hasStaged = streamRestorables.size > 0;
+      const hasRestorables = view.hasRestorables();
+      if (!hasRestorables && morphRoot === view.el) return;
       let child = el.firstElementChild;
       while (child) {
         const current = child;
         const next = current.nextElementSibling;
-        if (hasStaged || current.id || current.hasAttribute(PHX_COMPONENT)) {
-          const restored = takeStreamRestorable(current, containerEl);
+        if (
+          hasRestorables ||
+          current.id ||
+          current.hasAttribute(PHX_COMPONENT)
+        ) {
+          const restored = this.takeRestorable(
+            current,
+            morphRoot,
+            restoredNodes,
+          );
           if (restored && restored.nodeName === current.nodeName) {
             current.replaceWith(restored);
             restoredNodes.add(restored);
@@ -304,26 +293,48 @@ export default class DOMPatch {
             continue;
           }
         }
+        if (current.firstElementChild && hasRestorables) {
+          // A locked parent will hold its incoming `toEl` instead of morphing
+          // immediately. Do not restore parked descendants into a locked
+          // parent's target tree prematurely (which would mix live DOM into
+          // the held target and risk replacing the descendant with a skip
+          // placeholder on a subsequent morph).
+          let live: Element | null = current.id
+            ? this.findLiveElement(current.id)
+            : null;
+          if (!live) {
+            const magic = current.getAttribute(PHX_MAGIC_ID);
+            if (magic) {
+              const found = document.querySelector(
+                `[${PHX_MAGIC_ID}="${CSS.escape(magic)}"]`,
+              );
+              if (found && this.view.ownsElement(found)) live = found;
+            }
+          }
+          if (live && pending.isLocked(live)) {
+            child = next;
+            continue;
+          }
+        }
         if (current.firstElementChild) {
-          restoreStreamDescendants(current, containerEl, doMorph);
+          restoreDescendants(current, morphRoot, doMorph);
         }
         child = next;
       }
     };
 
     const morph = (
-      targetContainer,
-      source,
+      morphTarget: Element,
+      source: Node | string,
       withChildren = this.withChildren,
     ) => {
       const morphCallbacks: MorphdomOptions = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
         // does not include the LV attrs (data-phx-session, etc.)
-        // when we are patching a live component, we do want to patch the root element as well;
-        // another case is the recursive patch of a stream item that was kept on reset (-> onBeforeNodeAdded)
+        // when we are patching a live component, we do want to patch the root element as well
         childrenOnly:
-          targetContainer.getAttribute(PHX_COMPONENT) === null && !withChildren,
-        keyedRoot: targetContainer.getAttribute(PHX_COMPONENT) != null,
+          morphTarget.getAttribute(PHX_COMPONENT) === null && !withChildren,
+        keyedRoot: morphTarget.getAttribute(PHX_COMPONENT) != null,
         getNodeKey: (node) => {
           if (!(node instanceof Element)) return null;
           if (DOM.isPhxDestroyed(node)) {
@@ -348,8 +359,10 @@ export default class DOMPatch {
           return from.getAttribute(phxUpdate) === PHX_STREAM;
         },
         onBeforeElChildrenUpdated: (fromEl, toEl) => {
-          // Stream items are reconciled by `applyStream`; skip walking
-          // existing stream children when `toEl` has no non-stream children.
+          // Stream items are reconciled by `applyStream`, not morphdom.
+          // Returning false when `toEl` has no non-stream children (like an
+          // empty-state row) prevents morphdom from walking or pruning existing
+          // stream rows or dead-render whitespace text nodes inside the stream.
           if (
             fromEl.getAttribute(phxUpdate) === PHX_STREAM &&
             toEl.children.length === 0
@@ -366,13 +379,48 @@ export default class DOMPatch {
             return false;
           }
 
-          DOM.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
-          return el;
+          const restored = this.takeRestorable(el, morphTarget, restoredNodes);
+          if (restored && restored.nodeName === el.nodeName) {
+            restoredNodes.add(restored);
+            afterMorph.push(() => morph(restored, el, true));
+            return restored;
+          }
+
+          let addedEl: Element = el;
+          if (this.skipCIDSibling(addedEl) && addedEl.hasAttribute(PHX_MAGIC_ID)) {
+            const stolen = pending.takeSkippedUpdate(
+              addedEl.getAttribute(PHX_MAGIC_ID)!,
+              replacedPending,
+            );
+            if (stolen) addedEl = stolen;
+          } else if (
+            pending.patches.size > 0 ||
+            pending.streams.size > 0 ||
+            replacedPending.length > 0
+          ) {
+            pending
+              .all(addedEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`)
+              .forEach((skipped) => {
+                if (skipped === addedEl) return;
+                const stolen = pending.takeSkippedUpdate(
+                  skipped.getAttribute(PHX_MAGIC_ID)!,
+                  replacedPending,
+                );
+                if (stolen) skipped.replaceWith(stolen);
+              });
+          }
+
+          DOM.maintainPrivateHooks(
+            addedEl,
+            addedEl,
+            phxViewportTop,
+            phxViewportBottom,
+          );
+          restoreDescendants(addedEl, morphTarget, morph);
+          return addedEl;
         },
-        onNodeAdded: (el) => {
-          notifyAddedEl(el);
-        },
-        onNodeDiscarded: (el) => this.onNodeDiscarded(el),
+        onNodeAdded: (el) => notifyAddedEl(el),
+        onNodeDiscarded: (el) => this.onNodeDiscarded(el, isJoinPatch),
         onBeforeNodeDiscarded: (el) => {
           // Non-element nodes can always be discarded
           if (!(el instanceof Element)) {
@@ -384,12 +432,12 @@ export default class DOMPatch {
           }
           if (
             el.parentElement !== null &&
-            el.id &&
-            DOM.isPhxUpdate(el.parentElement, phxUpdate, [
-              PHX_STREAM,
-              "append",
-              "prepend",
-            ])
+            (DOM.isPhxUpdate(el.parentElement, phxUpdate, [PHX_STREAM]) ||
+              (el.id &&
+                DOM.isPhxUpdate(el.parentElement, phxUpdate, [
+                  "append",
+                  "prepend",
+                ])))
           ) {
             return false;
           }
@@ -403,18 +451,14 @@ export default class DOMPatch {
           if (this.skipCIDSibling(el)) {
             return false;
           }
-
-          if (DOM.isPortalTemplate(el)) {
-            // if the portal template itself is removed, remove the teleported element as well;
-            // we also perform a check after morphdom is finished to catch parent removals
-            const teleportedEl = document.getElementById(
-              el.content.firstElementChild?.id || "",
-            );
-            if (teleportedEl) {
-              teleportedEl.remove();
-              morphCallbacks.onNodeDiscarded!(teleportedEl);
-              this.view.dropPortalElementId(teleportedEl.id);
-            }
+          // If an ancestor was already detached into the discard batch, keep
+          // nested keyed nodes inside it so moving/parking preserves nesting.
+          if (
+            this.afterDiscardedCallbacks.length > 0 &&
+            el.parentElement &&
+            !el.parentElement.isConnected
+          ) {
+            return false;
           }
 
           return true;
@@ -441,11 +485,54 @@ export default class DOMPatch {
           const focusedSelectChanged =
             isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
           if (this.skipCIDSibling(toEl)) {
-            // A skipped update returns before the normal update path below, so
-            // it must still perform the lock bookkeeping that keeps private
-            // cloned trees in sync.
-            this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
-            this.copyNestedPrivateLock(fromEl, toEl);
+            // `toEl` has `data-phx-skip`, meaning `Rendered` believes the DOM
+            // already has the latest markup for this `PHX_MAGIC_ID`. That
+            // assumption breaks when the component was previously updated while
+            // locked! Three cases:
+            //  1. `fromEl` is still locked: if a newer update for this magicId
+            //     was sitting in another pending tree (e.g., it moved from one
+            //     lock to this lock), steal and hold it on `fromEl`.
+            //  2. `fromEl` itself had a held pending patch: flush it now via
+            //     `afterMorph` (it just became unlocked or moved out).
+            //  3. Another pending tree (or `replacedPending` from earlier in
+            //     this morph) still holds an unapplied update for this magicId:
+            //     steal it and apply it via `afterMorph` so the unlocked branch
+            //     does not render stale content.
+            const magicId = toEl.getAttribute(PHX_MAGIC_ID);
+            if (pending.isLocked(fromEl)) {
+              if (magicId) {
+                const stolen = pending.takeSkippedUpdate(
+                  magicId,
+                  replacedPending,
+                );
+                if (stolen) {
+                  pending
+                    .hold(
+                      fromEl,
+                      stolen,
+                      stolen,
+                      allIncomingStreamItems,
+                      replacedPending,
+                    )
+                    .forEach((prev) => {
+                      replacedPending.push(prev);
+                      view.trackReplacedPending(prev);
+                    });
+                }
+              }
+              return false;
+            }
+            const held = pending.take(fromEl);
+            if (held) {
+              afterMorph.push(() => morph(fromEl, held, true));
+              return false;
+            }
+            if (magicId) {
+              const stolen = pending.takeSkippedUpdate(magicId, replacedPending);
+              if (stolen) {
+                afterMorph.push(() => morph(fromEl, stolen, true));
+              }
+            }
             return false;
           }
           if (DOM.isPhxSticky(fromEl)) {
@@ -463,6 +550,61 @@ export default class DOMPatch {
 
             return false;
           }
+          if (pending.isLocked(fromEl)) {
+            // `fromEl` is locked: stop morphdom from descending into it.
+            // 1. Any incoming stream ops whose container lives inside `toEl`
+            //    are queued in `pending.streams` so multiple stream diffs while
+            //    locked accumulate instead of being lost when `toEl` is replaced.
+            // 2. Store `toEl` on `fromEl` via `pending.hold(...)`, which merges
+            //    skipped magicIds from any older held tree and subsumes covered
+            //    descendant pending patches.
+            pending
+              .all(toEl, `[${phxUpdate}="${PHX_STREAM}"]`)
+              .forEach((streamEl) => {
+                if (streamEl.id && incomingStreams.has(streamEl.id)) {
+                  incomingStreams.get(streamEl.id)!.forEach((op) => {
+                    pending.queueStream(streamEl.id, op).forEach((prev) => {
+                      replacedPending.push(prev);
+                      view.trackReplacedPending(prev);
+                    });
+                  });
+                  incomingStreams.delete(streamEl.id);
+                }
+              });
+            pending
+              .hold(
+                fromEl,
+                toEl,
+                toRoot instanceof Element ? toRoot : toEl,
+                allIncomingStreamItems,
+                replacedPending,
+              )
+              .forEach((prev) => {
+                replacedPending.push(prev);
+                view.trackReplacedPending(prev);
+              });
+            return false;
+          }
+          // `fromEl` is unlocked and `toEl` is NOT skipped, so `toEl` is newer
+          // than any pending patch held on `fromEl` (or any stale non-skipped
+          // copy of the same magicId sitting in another pending tree). Merge
+          // any skipped inner magicIds from the older copy before morphing.
+          pending.mergeSkipped(pending.take(fromEl), toEl);
+          const freshMagicId = toEl.getAttribute(PHX_MAGIC_ID);
+          if (
+            freshMagicId &&
+            (pending.patches.size > 0 || pending.streams.size > 0)
+          ) {
+            const stale = pending.takeSkippedUpdate(freshMagicId);
+            if (stale) {
+              pending.mergeSkipped(stale, toEl);
+              // Keep `stale` available in `replacedPending` so a child that
+              // moved out of `fromEl` to a later sibling with `data-phx-skip`
+              // can still steal its unapplied edit during this same morph.
+              replacedPending.push(stale);
+            }
+          }
+
           if (
             DOM.isIgnored(fromEl, phxUpdate) ||
             (fromEl.form && fromEl.form.isSameNode(externalFormTriggered))
@@ -482,21 +624,6 @@ export default class DOMPatch {
           ) {
             return false;
           }
-          // Transfer nested deferred updates before checking the live lock, so
-          // a still-locked child doesn't acquire another intermediate clone.
-          if (
-            !DOM.isPhxChild(toEl) &&
-            this.copyNestedPrivateLock(fromEl, toEl)
-          ) {
-            return false;
-          }
-          // If the element has PHX_REF_SRC, it is loading or locked and awaiting an ack.
-          // If it's locked, we clone the fromEl tree and instruct morphdom to use
-          // the cloned tree as the source of the morph for this branch from here on out.
-          // We keep a reference to the cloned tree in the element's private data, and
-          // on ack (view.undoRefs), we morph the cloned tree with the true fromEl in the DOM to
-          // apply any changes that happened while the element was locked.
-          fromEl = this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
 
           // nested view handling
           if (DOM.isPhxChild(toEl)) {
@@ -516,8 +643,6 @@ export default class DOMPatch {
           // phx-portal handling
           if (DOM.isPortalTemplate(toEl)) {
             portalCallbacks.push(() => this.teleport(toEl, morph));
-            // for the magicId optimization we need to ensure that the template contents
-            // are properly updated as they are used when restoring a cloned tree
             // Note: we can't write fromEl.innerHTML = toEl.innerHTML because in Chrome
             // the HTML parser would drop nested forms, even when it should not.
             // https://issues.chromium.org/issues/490290430
@@ -562,10 +687,21 @@ export default class DOMPatch {
         },
       };
 
-      morphdom(targetContainer, source, morphCallbacks);
+      morphdom(morphTarget, source, morphCallbacks);
     };
 
-    const applyStream = (liveContainer: Element, ops: StreamOp[]) => {
+    // Reconciles a single unlocked stream container against one or more queued
+    // `StreamOp`s using `PendingPatch.simulateStream`.
+    //
+    // Walking `ids` from back to front with a moving `anchor` (starting at the
+    // first non-stream child, e.g. an empty-state row) puts every surviving
+    // item in its exact final position in one linear pass, uses `moveBefore`
+    // only when an item actually needs to move, and never touches or re-morphs
+    // stream rows outside `touched`.
+    const applyStream = (
+      liveContainer: Element,
+      pendingStream: PendingStream,
+    ) => {
       const liveMap = new Map<string, Element>();
       const initialIds: string[] = [];
       const initialRefById = new Map<string, string>();
@@ -585,34 +721,33 @@ export default class DOMPatch {
         }
       }
 
-      const { ids, touched, refById, items } = simulateStream(
+      const { ids, touched, refById, items } = PendingPatch.simulateStream(
         initialIds,
-        ops,
-        undefined,
+        pendingStream.ops,
+        pendingStream.items,
         initialRefById,
       );
       const finalSet = new Set(ids);
 
-      // 1. Detach deleted or evicted live stream items, deferring destruction
-      //    until all streams finish so cross-stream moves (N12) can reuse them.
+      // 1. Remove deleted or evicted live stream items
       for (const [id, child] of liveMap) {
         if (!finalSet.has(id)) {
-          if (!this.maybePendingRemove(child)) {
-            child.remove();
-            indexStreamRestorable(child);
-            deferredStreamDiscards.push(child);
-          }
+          this.removeEl(child);
         }
       }
-      // Report any incoming stream items evicted before reaching the DOM (N5)
-      // so newly mounted LiveComponents inside them are destroyed on the server.
+      // Report any queued/incoming items that did not survive in `finalSet`
+      // (including existing rows that received a new LiveComponent update and
+      // were then evicted by a limit before that update reached the live DOM).
       for (const [id, itemEl] of items) {
         if (!finalSet.has(id)) {
-          this.trackAfterDiscarded(itemEl);
+          replacedPending.push(itemEl);
+          view.trackReplacedPending(itemEl);
         }
       }
 
       // 2. Insert, update and position surviving stream items before non-stream children.
+      // Batch consecutive brand-new detached rows into a DocumentFragment so
+      // large bulk inserts (e.g. 8,000 rows) touch the live DOM once.
       let anchor: Element | null = nonStreamAnchor;
       let frag: DocumentFragment | null = null;
       let fragAdded: Element[] = [];
@@ -644,7 +779,11 @@ export default class DOMPatch {
         } else if (itemEl) {
           const ref = refById.get(id);
           if (ref) this.setStreamRef(itemEl, ref);
-          const restorable = takeStreamRestorable(itemEl, liveContainer);
+          const restorable = this.takeRestorable(
+            itemEl,
+            liveContainer,
+            restoredNodes,
+          );
           if (restorable && restorable.nodeName === itemEl.nodeName) {
             if (ref) this.setStreamRef(restorable, ref);
             afterMorph.push(() => morph(restorable, itemEl, true));
@@ -656,7 +795,7 @@ export default class DOMPatch {
               phxViewportTop,
               phxViewportBottom,
             );
-            restoreStreamDescendants(itemEl, liveContainer, morph);
+            restoreDescendants(itemEl, liveContainer, morph);
             node = itemEl;
             isNewDetached = true;
           }
@@ -685,16 +824,23 @@ export default class DOMPatch {
     this.trackBeforeUpdated(container, container);
 
     liveSocket.time("morphdom", () => {
-      // On join, remove dead-rendered stream items so connected mount limits
-      // apply cleanly, while staging reinserted items for DOM reuse.
+      // On join, dead-rendered stream items from the initial HTML do not have
+      // `data-phx-stream-ref` yet and may exceed a connected mount's `:limit`
+      // (or be omitted on mount). Remove them from the container before
+      // `applyStream` runs so connected mount limits apply cleanly, while
+      // staging items whose IDs *are* reinserted by the join diff via
+      // `stageRestorable` so `applyStream` reuses their existing DOM nodes
+      // instead of recreating them.
       if (isJoinPatch) {
         const nonStreamIds = new Set<string>();
         if (toRoot instanceof Element) {
-          DOM.all(toRoot, `[${phxUpdate}="${PHX_STREAM}"]`, (s) => {
-            for (let c = s.firstElementChild; c; c = c.nextElementSibling) {
-              if (c.id) nonStreamIds.add(c.id);
-            }
-          });
+          pending
+            .all(toRoot, `[${phxUpdate}="${PHX_STREAM}"]`)
+            .forEach((s) => {
+              Array.from(s.children).forEach((c) => {
+                if (c.id) nonStreamIds.add(c.id);
+              });
+            });
         }
         DOM.all(this.container, `[${phxUpdate}=${PHX_STREAM}]`)
           .filter((el) => this.view.ownsElement(el))
@@ -703,21 +849,41 @@ export default class DOMPatch {
               if (child.id && nonStreamIds.has(child.id)) return;
               if (child.id && this.streamInserts[child.id]) {
                 child.remove();
-                indexStreamRestorable(child);
-                deferredStreamDiscards.push(child);
-              } else if (!this.maybePendingRemove(child)) {
-                child.remove();
-                this.onNodeDiscarded(child);
+                this.view.stageRestorable(child);
+              } else {
+                this.removeEl(child);
               }
             });
           });
       }
 
-      morph(targetContainer, toRoot);
+      if (!this.streamsOnly && toRoot) {
+        morph(targetContainer, toRoot);
+      }
+      while (afterMorph.length > 0) {
+        const pendingAfter = afterMorph.splice(0);
+        pendingAfter.forEach((fn) => fn());
+      }
 
-      // Drain portals, incoming stream ops, and deferred post-restore morphs
-      // in a small fixed-point loop so nested streams and portals inside stream
-      // items settle together.
+      // Queue any remaining incoming stream ops, then drain all unlocked streams
+      // and portals (looping so nested streams / portals inside stream items settle).
+      incomingStreams.forEach((ops, containerId) => {
+        ops.forEach((op) => {
+          pending.queueStream(containerId, op).forEach((prev) => {
+            replacedPending.push(prev);
+            view.trackReplacedPending(prev);
+          });
+        });
+      });
+
+      // Drain unlocked portals, unlocked pending streams, and deferred
+      // `afterMorph` callbacks in a small fixed-point loop. Why a loop?
+      // - A stream item can contain a `<template phx-portal>` (which needs a
+      //   portal pass) or a nested stream container (which needs another stream
+      //   pass once its parent item is in the DOM).
+      // - A portal can teleport a stream container out of a locked element into
+      //   an unlocked target, or vice versa.
+      // Capped at 8 passes to guard against pathological cycles.
       let pass = 0;
       let progressed = true;
       while (progressed && pass < 8) {
@@ -729,14 +895,14 @@ export default class DOMPatch {
           copy.forEach((callback) => callback());
           progressed = true;
         }
-        for (const [containerId, ops] of Array.from(incomingStreams)) {
-          const liveContainer = this.findLiveElement(
-            containerId,
-            targetContainer,
-          );
+        for (const [containerId, pendingStream] of Array.from(pending.streams)) {
+          const liveContainer = this.findLiveElement(containerId);
           if (!liveContainer) continue;
-          incomingStreams.delete(containerId);
-          applyStream(liveContainer, ops);
+          if (pending.lockedAncestor(liveContainer, true)) {
+            continue;
+          }
+          pending.deleteStream(containerId);
+          applyStream(liveContainer, pendingStream);
           progressed = true;
         }
         if (afterMorph.length > 0) {
@@ -746,20 +912,15 @@ export default class DOMPatch {
         }
       }
 
-      for (const el of deferredStreamDiscards) {
-        if (!el.isConnected) {
-          this.onNodeDiscarded(el);
-        }
-      }
-
-      // check for any teleported elements that are not in the view any more
-      // and remove them
+      // check for any teleported elements whose portal template is gone
       this.view.portalElementIds.forEach((id) => {
         const el = document.getElementById(id);
         if (el) {
           const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
           if (srcId) {
-            const source = document.getElementById(srcId);
+            const source =
+              document.getElementById(srcId) ||
+              pending.findInParked(`#${CSS.escape(srcId)}`)[0];
             if (!source) {
               el.remove();
               this.onNodeDiscarded(el);
@@ -853,10 +1014,15 @@ export default class DOMPatch {
     this.afterTransitionsDiscardedCallbacks.forEach((cb) => cb(els));
   }
 
-  private onNodeDiscarded(el) {
-    // nested view handling
-    if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
-      this.liveSocket.destroyViewByEl(el);
+  private onNodeDiscarded(el, isJoinPatch = false) {
+    // Nested LiveView destruction is deferred to View's discard batch when
+    // running through performPatch, so moved or parked subtrees survive.
+    // On join patches (including live navigation), destroy immediately so
+    // hooks on reused IDs from removed sticky views re-mount cleanly (#3496).
+    if (isJoinPatch || this.afterDiscardedCallbacks.length === 0) {
+      if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
+        this.liveSocket.destroyViewByEl(el);
+      }
     }
     this.trackAfterDiscarded(el);
   }
@@ -873,61 +1039,17 @@ export default class DOMPatch {
     }
   }
 
+  private removeEl(el: Element) {
+    if (!this.maybePendingRemove(el)) {
+      el.remove();
+      this.onNodeDiscarded(el);
+    }
+  }
+
   private setStreamRef(el, ref) {
     DOM.putSticky(el, PHX_STREAM_REF, (el) =>
       el.setAttribute(PHX_STREAM_REF, ref),
     );
-  }
-
-  private parseRoot(input: string | Node): Node | null {
-    if (typeof input === "string") {
-      const tpl = document.createElement("template");
-      tpl.innerHTML = input.trim();
-      return tpl.content.firstChild;
-    }
-    if (input.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
-      return (input as DocumentFragment).firstChild;
-    }
-    return input;
-  }
-
-  private findLiveElement(id: string, root: Element): Element | null {
-    if (!root.isConnected) {
-      if (root.id === id) return root;
-      return root.querySelector(`#${CSS.escape(id)}`);
-    }
-    const byId = document.getElementById(id);
-    if (!byId || !this.view.ownsElement(byId)) return null;
-    // On `main`, locked elements defer updates into a private clone stored on
-    // the outermost locked ancestor. Route stream ops targeting a container
-    // inside a locked ancestor into that clone so they don't bypass the lock.
-    let target: Element = byId;
-    while (true) {
-      let outermostLock: Element | null = null;
-      for (
-        let lock = target.closest(`[${PHX_REF_LOCK}]`);
-        lock;
-        lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`) || null
-      ) {
-        if (target === byId && !this.view.ownsElement(lock)) break;
-        if (
-          this.undoRef !== null &&
-          new ElementRef(lock).isLockUndoneBy(this.undoRef)
-        ) {
-          continue;
-        }
-        if (DOM.private(lock, PHX_REF_LOCK)) {
-          outermostLock = lock;
-        }
-      }
-      if (!outermostLock) break;
-      const clone: Element = DOM.private(outermostLock, PHX_REF_LOCK);
-      const inClone =
-        clone.id === id ? clone : clone.querySelector(`#${CSS.escape(id)}`);
-      if (!inClone) return null;
-      target = inClone;
-    }
-    return target;
   }
 
   // Reorder a child within its parent. When supported, use the atomic
@@ -949,6 +1071,76 @@ export default class DOMPatch {
       }
     }
     parent.insertBefore(child, ref);
+  }
+
+  private parseRoot(input: string | Node): Node | null {
+    if (typeof input === "string") {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = input.trim();
+      return tpl.content.firstChild;
+    }
+    if (input.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+      return (input as DocumentFragment).firstChild;
+    }
+    return input;
+  }
+
+  private findLiveElement(id: string): Element | null {
+    const byId = document.getElementById(id);
+    if (byId && this.view.ownsElement(byId)) return byId;
+    if (!this.view.el.isConnected) {
+      return this.view.el.querySelector(`#${CSS.escape(id)}`);
+    }
+    return null;
+  }
+
+  private isInsideRestored(el: Element, restoredNodes: WeakSet<Node>): boolean {
+    for (let node = el.parentElement; node; node = node.parentElement) {
+      if (restoredNodes.has(node)) return true;
+    }
+    return false;
+  }
+
+  private takeRestorable(
+    el: Element,
+    morphRoot: Element,
+    restoredNodes: WeakSet<Node>,
+  ): Element | null {
+    // When morphRoot is view.el, morphdom's upfront indexTree already indexed
+    // all keyed nodes currently in view.el, so only restore from parked (not
+    // from batch-discarded nodes that belong to this same morphdom call).
+    const restored =
+      morphRoot === this.view.el
+        ? this.view.pendingPatch.takeParked(el)
+        : this.view.takeRestorable(el);
+    if (restored) return restored;
+    // For partial patches (component patches, unlock patches, stream inserts),
+    // morphdom's indexTree only saw morphRoot, so check for a live element in
+    // this view outside morphRoot (or inside a just-restored parked subtree).
+    const canSteal = (existing: Element) =>
+      !morphRoot.contains(existing) ||
+      this.isInsideRestored(existing, restoredNodes);
+    if (morphRoot === this.view.el && !this.view.hasRestorables()) {
+      // Even in a full-view patch, a just-restored parked subtree wasn't seen
+      // by morphdom's upfront indexTree.
+      if (el.id) {
+        const existing = this.findLiveElement(el.id);
+        if (existing && this.isInsideRestored(existing, restoredNodes)) {
+          return existing;
+        }
+      }
+      return null;
+    }
+    if (el.id) {
+      const existing = this.findLiveElement(el.id);
+      if (existing && canSteal(existing)) return existing;
+    }
+    const cid = el.getAttribute(PHX_COMPONENT);
+    if (cid && el.getAttribute(PHX_VIEW_REF) === this.view.id) {
+      const existing = this.view.findComponent(parseInt(cid, 10));
+      if (existing && canSteal(existing)) return existing;
+    }
+    return null;
   }
 
   private transitionPendingRemoves() {
@@ -985,75 +1177,6 @@ export default class DOMPatch {
 
   private skipCIDSibling(el) {
     return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
-  }
-
-  private componentPatchTarget(
-    target: Element,
-    boundary: Element | null = null,
-  ): Element | null {
-    let outermostLock: Element | null = null;
-    for (
-      let lock = target.parentElement?.closest(`[${PHX_REF_LOCK}]`);
-      lock && lock !== boundary;
-      lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`)
-    ) {
-      // Locks owned by a parent LiveView must not capture this view's patches:
-      // ancestor unlocks don't morph nested LiveViews (#4444).
-      if (boundary === null && !this.view.ownsElement(lock)) break;
-      outermostLock = lock;
-    }
-    if (!outermostLock) return target;
-
-    // Start at the outermost lock, then descend through the corresponding
-    // clones. The nearest live lock may have no clone because its deferred
-    // updates live inside an ancestor's clone instead. Create missing clones
-    // too, so component-only diffs can't bypass a lock before a full patch.
-    const clone = this.maybeCloneLockedElement(outermostLock, false);
-    const component = DOM.findComponent(this.view.id, this.targetCID!, clone);
-    return component ? this.componentPatchTarget(component, clone) : null;
-  }
-
-  private maybeCloneLockedElement(fromEl, isFocusedFormEl) {
-    if (!fromEl.hasAttribute(PHX_REF_SRC)) return fromEl;
-
-    const ref = new ElementRef(fromEl);
-    // Only perform the clone step while the element remains locked. lockRef and
-    // undoRef can be 0 for the first event, so compare against null explicitly.
-    if (
-      !fromEl.hasAttribute(PHX_REF_LOCK) ||
-      (this.undoRef !== null && ref.isLockUndoneBy(this.undoRef))
-    ) {
-      return fromEl;
-    }
-
-    DOM.applyStickyOperations(fromEl);
-    const clone = fromEl.hasAttribute(PHX_REF_LOCK)
-      ? DOM.private(fromEl, PHX_REF_LOCK) || fromEl.cloneNode(true)
-      : null;
-    if (!clone) return fromEl;
-
-    DOM.putPrivate(fromEl, PHX_REF_LOCK, clone);
-    return isFocusedFormEl ? fromEl : clone;
-  }
-
-  private copyNestedPrivateLock(fromEl, toEl) {
-    // During unlock morphs, toEl may contain a nested element with its own
-    // private clone. Transfer it, but don't morph the intermediate snapshot:
-    // stale attributes (such as phx-patch-focused) could overwrite client state
-    // before undoElRef applies the nested clone. If its lock is still pending,
-    // the live subtree must remain unchanged until its own ack instead.
-    // undoRef can be 0, so presence is checked against null.
-    if (this.undoRef === null || !DOM.private(toEl, PHX_REF_LOCK)) return false;
-
-    DOM.putPrivate(fromEl, PHX_REF_LOCK, DOM.private(toEl, PHX_REF_LOCK));
-    // The child may already have been unlocked in the live DOM while its
-    // ancestor remained locked. Restore only the clone's lock bookkeeping so
-    // undoElRef still visits it and reconciles its deferred subtree.
-    if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
-      fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
-      fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
-    }
-    return true;
   }
 
   private teleport(el, morph) {
