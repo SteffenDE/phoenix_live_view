@@ -140,6 +140,7 @@ var LiveView = (() => {
   var PHX_PATCH_FOCUSED = "patch-focused";
   var PHX_STREAM = "stream";
   var PHX_STREAM_REF = "data-phx-stream";
+  var PHX_STREAM_ID = "data-phx-stream-id";
   var PHX_PORTAL = "data-phx-portal";
   var PHX_TELEPORTED_REF = "data-phx-teleported";
   var PHX_TELEPORTED_SRC = "data-phx-teleported-src";
@@ -1804,32 +1805,46 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.lockRef = el.hasAttribute(PHX_REF_LOCK) ? parseInt(el.getAttribute(PHX_REF_LOCK), 10) : null;
     }
     // public
-    maybeUndo(ref, phxEvent, eachCloneCallback) {
+    // Removes lock/loading attributes and restores disabled/loading inputs when
+    // `ref` resolves this element's lock/loading ref.
+    //
+    // Why `deferEvent`? `View.releaseRefs` unlocks all matching elements *before*
+    // applying the reply diff and flushing `PendingPatch`, so the DOM patch sees
+    // the unlocked state in a single step. Custom events (`phx:undo-lock:*` and
+    // `phx:undo-loading:*`) are collected via `deferEvent` and dispatched *after*
+    // patching finishes so listeners (and re-entrant handlers) observe the final
+    // patched DOM rather than the stale pre-unlock DOM.
+    maybeUndo(ref, phxEvent, deferEvent) {
       if (!this.isWithin(ref)) {
         dom_default.updatePrivate(this.el, PHX_PENDING_REFS, [], (pendingRefs) => {
           pendingRefs.push(ref);
           return pendingRefs;
         });
-        return;
+        return false;
       }
-      this.undoLocks(ref, phxEvent, eachCloneCallback);
-      this.undoLoading(ref, phxEvent);
-      dom_default.updatePrivate(this.el, PHX_PENDING_REFS, [], (pendingRefs) => {
-        return pendingRefs.filter((pendingRef) => {
-          let opts = {
-            detail: { ref: pendingRef, event: phxEvent },
+      const emit = (name, detailRef) => {
+        const dispatch = () => this.el.dispatchEvent(
+          new CustomEvent(name, {
+            detail: { ref: detailRef, event: phxEvent },
             bubbles: true,
             cancelable: false
-          };
+          })
+        );
+        if (deferEvent) {
+          deferEvent(dispatch);
+        } else {
+          dispatch();
+        }
+      };
+      const unlocked = this.undoLocks(ref, emit);
+      this.undoLoading(ref, emit);
+      dom_default.updatePrivate(this.el, PHX_PENDING_REFS, [], (pendingRefs) => {
+        return pendingRefs.filter((pendingRef) => {
           if (this.loadingRef && this.loadingRef > pendingRef) {
-            this.el.dispatchEvent(
-              new CustomEvent(`phx:undo-loading:${pendingRef}`, opts)
-            );
+            emit(`phx:undo-loading:${pendingRef}`, pendingRef);
           }
           if (this.lockRef && this.lockRef > pendingRef) {
-            this.el.dispatchEvent(
-              new CustomEvent(`phx:undo-lock:${pendingRef}`, opts)
-            );
+            emit(`phx:undo-lock:${pendingRef}`, pendingRef);
           }
           return pendingRef > ref;
         });
@@ -1837,37 +1852,21 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (this.isFullyResolvedBy(ref)) {
         this.el.removeAttribute(PHX_REF_SRC);
       }
+      return unlocked;
     }
     // private
     isWithin(ref) {
       return !(this.loadingRef !== null && this.loadingRef > ref && this.lockRef !== null && this.lockRef > ref);
     }
-    // Check for cloned PHX_REF_LOCK element that has been morphed behind
-    // the scenes while this element was locked in the DOM.
-    // When we apply the cloned tree to the active DOM element, we must
-    //
-    //   1. execute pending mounted hooks for nodes now in the DOM
-    //   2. undo any ref inside the cloned tree that has since been ack'd
-    undoLocks(ref, phxEvent, eachCloneCallback) {
+    undoLocks(ref, emit) {
       if (!this.isLockUndoneBy(ref)) {
-        return;
-      }
-      const clonedTree = dom_default.private(this.el, PHX_REF_LOCK);
-      if (clonedTree) {
-        eachCloneCallback(clonedTree);
-        dom_default.deletePrivate(this.el, PHX_REF_LOCK);
+        return false;
       }
       this.el.removeAttribute(PHX_REF_LOCK);
-      const opts = {
-        detail: { ref, event: phxEvent },
-        bubbles: true,
-        cancelable: false
-      };
-      this.el.dispatchEvent(
-        new CustomEvent(`phx:undo-lock:${this.lockRef}`, opts)
-      );
+      emit(`phx:undo-lock:${this.lockRef}`, ref);
+      return true;
     }
-    undoLoading(ref, phxEvent) {
+    undoLoading(ref, emit) {
       if (!this.isLoadingUndoneBy(ref)) {
         if (this.canUndoLoading(ref) && this.el.classList.contains("phx-submit-loading")) {
           this.el.classList.remove("phx-change-loading");
@@ -1891,14 +1890,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           this.el.textContent = disableRestore;
           this.el.removeAttribute(PHX_DISABLE_WITH_RESTORE);
         }
-        const opts = {
-          detail: { ref, event: phxEvent },
-          bubbles: true,
-          cancelable: false
-        };
-        this.el.dispatchEvent(
-          new CustomEvent(`phx:undo-loading:${this.loadingRef}`, opts)
-        );
+        emit(`phx:undo-loading:${this.loadingRef}`, ref);
       }
       PHX_EVENT_CLASSES.forEach((name) => {
         if (name !== "phx-submit-loading" || this.canUndoLoading(ref)) {
@@ -1991,6 +1983,908 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           );
         });
       }
+    }
+  };
+
+  // js/phoenix_live_view/pending_patch.ts
+  var PendingPatch = class {
+    constructor(view, phxUpdate) {
+      this.view = view;
+      this.patches = /* @__PURE__ */ new Map();
+      this.streams = /* @__PURE__ */ new Map();
+      this.parked = /* @__PURE__ */ new Map();
+      /**
+       * Lazy index of non-skipped `PHX_MAGIC_ID`s currently held in `patches` or
+       * `streams`. Avoids scanning pending trees on every `data-phx-skip` node
+       * during a diff (e.g., 3,000 unchanged function-component rows while an
+       * unrelated button is locked). Invalidated on any mutation to `patches` or
+       * `streams`.
+       */
+      this.magicIds = null;
+      this.phxUpdate = phxUpdate;
+      this.streamSelector = `[${phxUpdate}="${PHX_STREAM}"]`;
+    }
+    // Read `this.view.el` dynamically rather than caching it: when a child
+    // LiveView joins or reconnects, `View` can replace `this.el` in place.
+    get viewEl() {
+      return this.view.el;
+    }
+    isEmpty() {
+      return this.patches.size === 0 && this.streams.size === 0 && this.parked.size === 0;
+    }
+    clear() {
+      this.patches.clear();
+      this.streams.clear();
+      this.parked.clear();
+      this.magicIds = null;
+    }
+    deleteStream(containerId) {
+      if (this.streams.delete(containerId)) {
+        this.magicIds = null;
+      }
+    }
+    get(el) {
+      return this.patches.get(el);
+    }
+    take(el) {
+      const pending = this.patches.get(el);
+      if (pending) {
+        this.patches.delete(el);
+        this.magicIds = null;
+      }
+      return pending;
+    }
+    /**
+     * Stores `toEl` as the pending server update for `fromEl`, preserving any
+     * previously held non-skipped `PHX_MAGIC_ID` subtrees that `toEl` now skips.
+     *
+     * Returns any previously held trees that were replaced or subsumed so callers
+     * can (a) still steal skipped component updates from them during the same
+     * morph and (b) report components that were created and removed inside a lock
+     * without ever reaching the live DOM.
+     *
+     * ## Why subsumption is selective
+     *
+     * Imagine the following DOM and sequence of events:
+     *   `<div id="outer"><div id="inner"><span data-phx-m="1">v0</span></div></div>`
+     *   1. `#inner` is locked. Diff 1 changes `m="1"` to `v1` -> held on `#inner`.
+     *   2. `#outer` is ALSO locked later.
+     *   3. Diff 2 changes `#outer` and updates `#inner`'s `m="1"` to `v2` (or
+     *      leaves `m="1"` skipped with `data-phx-skip`).
+     *      `toEl` for `#outer` now contains `#inner`:
+     *      - `mergeSkipped(descPending, toEl)` folds `#inner`'s unapplied `v1`
+     *        into `#outer`'s `toEl` if Diff 2 skipped `m="1"`.
+     *      - We delete `#inner`'s separate entry from `patches` so that if
+     *        `#inner` unlocks *before* `#outer`, `#inner` does not keep an older
+     *        copy or fight `#outer`'s newer `toEl` when `#outer` unlocks.
+     *   4. Conversely, what if Diff 2 *removed* `#inner` from `#outer`, OR `#inner`
+     *      lives inside a `phx-update="stream"`, `phx-update="ignore"`, or
+     *      `data-phx-skip` ancestor inside `#outer`?
+     *      Then `#outer`'s `toEl` does NOT contain `#inner`'s full markup! If we
+     *      deleted `#inner`'s pending patch, we would lose `#inner`'s `v1` update
+     *      (which `#inner` still needs if it lives in an existing stream item or
+     *      moves out with `data-phx-skip` before `#outer` unlocks). So we only
+     *      subsume descendants that are actually present in `toEl` and not
+     *      shielded by a stream / ignore / skipped ancestor.
+     */
+    hold(fromEl, toEl, fullRoot) {
+      const prev = this.take(fromEl);
+      this.markRemovedStreams(prev || fromEl, toEl, fullRoot || toEl);
+      this.mergeSkipped(prev, toEl);
+      const replaced = prev ? [prev] : [];
+      const skippedMagicIds = new Set(
+        this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`).map(
+          (el) => el.getAttribute(PHX_MAGIC_ID)
+        )
+      );
+      const toElKeys = /* @__PURE__ */ new Set();
+      this.all(toEl, `[id], [${PHX_MAGIC_ID}]`).forEach((el) => {
+        if (el.id)
+          toElKeys.add(el.id);
+        const magic = el.getAttribute(PHX_MAGIC_ID);
+        if (magic)
+          toElKeys.add(magic);
+      });
+      for (const [descEl, descPending] of Array.from(this.patches)) {
+        if (descEl === fromEl || !fromEl.contains(descEl))
+          continue;
+        if (this.isProtectedFromSubsumption(descEl, fromEl, skippedMagicIds)) {
+          continue;
+        }
+        const key = this.keyOf(descEl);
+        const magic = descEl.getAttribute(PHX_MAGIC_ID);
+        if (!(key && toElKeys.has(key) || magic && toElKeys.has(magic))) {
+          continue;
+        }
+        this.mergeSkipped(descPending, toEl);
+        this.patches.delete(descEl);
+        replaced.push(descPending);
+      }
+      PHX_PENDING_ATTRS.forEach((attr) => toEl.removeAttribute(attr));
+      PHX_EVENT_CLASSES.forEach((name) => dom_default.removeClass(toEl, name));
+      this.patches.set(fromEl, toEl);
+      this.magicIds = null;
+      return replaced;
+    }
+    isProtectedFromSubsumption(el, ancestor, skippedMagicIds) {
+      for (let node = this.parentOnPage(el); node && node !== ancestor; ) {
+        if (node.matches(this.streamSelector))
+          return true;
+        if (dom_default.isIgnored(node, this.phxUpdate))
+          return true;
+        const magic = node.getAttribute(PHX_MAGIC_ID);
+        if (magic && skippedMagicIds.has(magic))
+          return true;
+        node = this.parentOnPage(node);
+      }
+      return false;
+    }
+    componentCIDsIn(root) {
+      const cids = [];
+      this.all(
+        root,
+        `[${PHX_VIEW_REF}="${this.viewEl.id}"][${PHX_COMPONENT}]`
+      ).forEach((el) => {
+        const cid = parseInt(el.getAttribute(PHX_COMPONENT), 10);
+        if (!Number.isNaN(cid) && !cids.includes(cid))
+          cids.push(cid);
+      });
+      return cids;
+    }
+    /** Whether `el` itself has an active lock not undone by `undoRef`. */
+    isLocked(el, undoRef = null) {
+      if (!el.hasAttribute(PHX_REF_LOCK))
+        return false;
+      return !(undoRef !== null && new ElementRef(el).isLockUndoneBy(undoRef));
+    }
+    /**
+     * Returns the nearest locked element within this view (following portal
+     * templates), or null if none.
+     */
+    lockedAncestor(el, undoRef = null, includeSelf = false) {
+      let node = includeSelf ? el : this.parentOnPage(el);
+      while (node) {
+        if (this.isLocked(node, undoRef))
+          return node;
+        if (node === this.viewEl)
+          break;
+        node = this.parentOnPage(node);
+      }
+      return null;
+    }
+    isHeld(el, undoRef = null) {
+      return this.lockedAncestor(el, undoRef, false) !== null;
+    }
+    /**
+     * Returns all elements matching `selector` in `root`, including inside
+     * `<template phx-portal>` fragments.
+     */
+    all(root, selector) {
+      const matches = [];
+      if (root instanceof Element && root.matches(selector)) {
+        matches.push(root);
+      }
+      dom_default.all(root, selector, (el) => matches.push(el));
+      dom_default.all(root, `template[${PHX_PORTAL}]`, (tpl) => {
+        if (dom_default.isPortalTemplate(tpl)) {
+          matches.push(...this.all(tpl.content, selector));
+        }
+      });
+      return matches;
+    }
+    /**
+     * Copies non-skipped `PHX_MAGIC_ID` elements from `prev` into any matching
+     * `PHX_SKIP` placeholders in `next`.
+     *
+     * Imagine the following DOM and sequence of events:
+     *   `<div id="box" data-phx-ref-lock="1"><div data-phx-m="5">v0</div></div>`
+     *   1. Diff 1 updates component `m="5"` to `v1`. `Rendered` emits the full
+     *      `v1` markup and clears `rendered.newRender = false`. Because `#box` is
+     *      locked, `v1` is held in `patches.get(#box)` — never applied to the DOM.
+     *   2. Diff 2 changes a sibling inside `#box` but does NOT change `m="5"`.
+     *      `Rendered` assumes the DOM already has `v1`, so it emits
+     *      `<div data-phx-m="5" data-phx-skip></div>`.
+     *   3. If we simply replaced `patches.get(#box)` with Diff 2's `toEl`, `v1`
+     *      would be lost forever and `#box` would still show `v0` on unlock.
+     *      `mergeSkipped` splices `v1` from `prev` into `next`'s placeholder.
+     */
+    mergeSkipped(prev, next) {
+      if (!prev)
+        return;
+      const skipped = this.all(next, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`);
+      if (skipped.length === 0)
+        return;
+      const held = /* @__PURE__ */ new Map();
+      this.all(prev, `[${PHX_MAGIC_ID}]:not([${PHX_SKIP}])`).forEach((el) => {
+        held.set(el.getAttribute(PHX_MAGIC_ID), el);
+      });
+      if (held.size === 0)
+        return;
+      skipped.forEach((el) => {
+        const content = held.get(el.getAttribute(PHX_MAGIC_ID));
+        if (content) {
+          if (el === next)
+            return;
+          el.replaceWith(content);
+        }
+      });
+    }
+    getMagicIds() {
+      if (!this.magicIds) {
+        const ids = /* @__PURE__ */ new Set();
+        const selector = `[${PHX_MAGIC_ID}]:not([${PHX_SKIP}])`;
+        for (const root of this.pendingRoots()) {
+          this.all(root, selector).forEach((el) => {
+            ids.add(el.getAttribute(PHX_MAGIC_ID));
+          });
+        }
+        this.magicIds = ids;
+      }
+      return this.magicIds;
+    }
+    /**
+     * Steals an unapplied non-skipped `PHX_MAGIC_ID` subtree out of a pending
+     * patch, queued stream item, or `extraRoots` (trees replaced earlier in the
+     * same morph) when that component shows up with `data-phx-skip` on an
+     * unlocked branch.
+     *
+     * Imagine the following DOM and sequence of events:
+     *   `<div id="locked" data-phx-ref-lock="1"><div id="c" data-phx-m="7">v0</div></div>`
+     *   `<div id="open"></div>`
+     *   1. Diff 1 updates `#c` (`m="7"`) to `v1` while `#c` is inside `#locked`.
+     *      `Rendered` marks `m="7"` as up-to-date and `#locked` holds `v1`.
+     *   2. Diff 2 moves `#c` from `#locked` into `#open` without changing `#c`'s
+     *      assigns, so `#open`'s `toEl` contains `<div id="c" data-phx-m="7" data-phx-skip>`.
+     *   3. Morphdom moves the live `#c` (still showing `v0`!) into `#open` and
+     *      sees `data-phx-skip`. Without `takeSkippedUpdate`, `#c` would stay
+     *      stuck at `v0` even though it is now unlocked. Stealing `v1` from
+     *      `#locked`'s pending patch (or from `replacedPending`, if `#locked`
+     *      was already overwritten earlier in Diff 2) lets `#open` morph `#c` to
+     *      `v1` immediately, leaving a `data-phx-skip` placeholder behind.
+     */
+    takeSkippedUpdate(magicId, extraRoots = []) {
+      const hasPending = this.patches.size > 0 || this.streams.size > 0;
+      if (!hasPending && extraRoots.length === 0) {
+        return null;
+      }
+      const inPending = hasPending && this.getMagicIds().has(magicId);
+      if (!inPending && extraRoots.length === 0) {
+        return null;
+      }
+      const selector = `[${PHX_MAGIC_ID}="${CSS.escape(magicId)}"]:not([${PHX_SKIP}])`;
+      const search = (root) => {
+        const found = this.all(root, selector)[0];
+        if (!found)
+          return null;
+        if (found !== root) {
+          const placeholder = found.cloneNode(false);
+          placeholder.setAttribute(PHX_SKIP, "");
+          found.replaceWith(placeholder);
+        }
+        return found;
+      };
+      if (inPending) {
+        for (const root of this.pendingRoots()) {
+          const found = search(root);
+          if (found) {
+            this.magicIds = null;
+            return found;
+          }
+        }
+      }
+      for (const root of extraRoots) {
+        const found = search(root);
+        if (found)
+          return found;
+      }
+      return null;
+    }
+    /**
+     * Extracts stream operations from `root` using `<template data-phx-stream-id>`
+     * markers emitted by `Rendered.comprehensionToBuffer`.
+     *
+     * Why markers? LiveView's wire format sends stream ops separately from HTML
+     * (keyed by an opaque stream `ref` string, NOT the container's DOM ID), and
+     * a delete-only or reset-only stream emits zero `<li>` elements in the HTML.
+     * Emitting a tiny `<template data-phx-stream-id="ref">` inside the stream's
+     * comprehension tells us *which* container element owns *which* stream op
+     * even when there are no inserted children — with zero server changes.
+     *
+     * Strips the markers and any matched stream item children from `root`,
+     * leaving only non-stream children (such as CSS `:only-child` empty-state
+     * rows) for normal morphdom reconciliation.
+     */
+    extractStreams(root, rawStreams) {
+      const byContainer = /* @__PURE__ */ new Map();
+      if (rawStreams.size === 0)
+        return { byContainer, unattached: [] };
+      const rawByRef = /* @__PURE__ */ new Map();
+      rawStreams.forEach((stream) => rawByRef.set(String(stream[0]), stream));
+      const usedRefs = /* @__PURE__ */ new Set();
+      const markers = this.all(root, `[${PHX_STREAM_ID}]`);
+      for (const marker of markers) {
+        const ref = decodeURIComponent(marker.getAttribute(PHX_STREAM_ID));
+        const container = marker.parentElement;
+        marker.remove();
+        const raw = rawByRef.get(ref);
+        if (!raw || !container || !container.id)
+          continue;
+        usedRefs.add(ref);
+        const [_ref, rawInserts, rawDeletes, rawReset] = raw;
+        const optsById = /* @__PURE__ */ new Map();
+        for (const [id, at, limit, updateOnly] of rawInserts) {
+          optsById.set(id, {
+            id,
+            at,
+            limit: limit != null ? limit : null,
+            updateOnly: !!updateOnly
+          });
+        }
+        const inserts = [];
+        const items = /* @__PURE__ */ new Map();
+        for (const child of Array.from(container.children)) {
+          const opt = child.id ? optsById.get(child.id) : void 0;
+          if (opt) {
+            inserts.push(opt);
+            items.set(child.id, child);
+            child.remove();
+          }
+        }
+        const op = {
+          ref,
+          inserts,
+          deleteIds: Array.from(rawDeletes),
+          reset: rawReset !== void 0,
+          items
+        };
+        const list = byContainer.get(container.id) || [];
+        list.push(op);
+        byContainer.set(container.id, list);
+      }
+      const unattached = [];
+      rawStreams.forEach((stream) => {
+        if (!usedRefs.has(String(stream[0])))
+          unattached.push(stream);
+      });
+      return { byContainer, unattached };
+    }
+    /**
+     * Appends a stream operation to the pending queue for `containerId`.
+     *
+     * When a `reset: true` op arrives, we can normally discard all previously
+     * queued ops because the reset wipes the list. The one subtle exception is a
+     * reset that ALSO has `updateOnly: true` inserts in the same op: in LiveView,
+     * `stream_insert(..., update_only: true)` after `reset: true` only keeps an
+     * item if it existed *before* the reset (e.g. via prior queued inserts). In
+     * that case we must keep the earlier ops in `pending.ops` so `simulateStream`
+     * knows the pre-reset ID set when replaying.
+     */
+    queueStream(containerId, op) {
+      this.magicIds = null;
+      let pending = this.streams.get(containerId);
+      if (!pending) {
+        pending = { ops: [], items: /* @__PURE__ */ new Map() };
+        this.streams.set(containerId, pending);
+      }
+      if (op.reset && !op.inserts.some((ins) => ins.updateOnly)) {
+        op.items.forEach((el, id) => {
+          this.mergeSkipped(pending.items.get(id), el);
+        });
+        pending.ops = [op];
+        pending.items = new Map(op.items);
+      } else {
+        pending.ops.push(op);
+        if (op.reset) {
+          op.items.forEach((el, id) => {
+            this.mergeSkipped(pending.items.get(id), el);
+          });
+          pending.items = new Map(op.items);
+        } else {
+          for (const id of op.deleteIds) {
+            if (!op.items.has(id))
+              pending.items.delete(id);
+          }
+          op.items.forEach((el, id) => {
+            this.mergeSkipped(pending.items.get(id), el);
+            pending.items.set(id, el);
+          });
+        }
+      }
+    }
+    /**
+     * Simulates a sequence of stream operations on an ordered list of existing
+     * stream item IDs (excluding non-stream children like empty-state rows).
+     *
+     * Why a pure ID-array simulation instead of mutating DOM nodes directly?
+     * 1. When a stream is locked across multiple diffs (e.g. insert at 0, update
+     *    an item, delete another, apply a negative limit, then reset), replaying
+     *    the queued `StreamOp[]` against the container's *current* live stream IDs
+     *    computes the exact final order, survivors, and `touched` set in one pass.
+     * 2. Untouched rows (not in `touched`) are never re-morphed or destroyed, so
+     *    their client state and hooks stay intact.
+     * 3. The exact same simulator handles normal unlocked stream updates too (a
+     *    1-op list), eliminating duplicate stream ordering/limiting logic.
+     */
+    static simulateStream(initialIds, ops, mergedItems) {
+      let ids = initialIds.slice();
+      const touched = /* @__PURE__ */ new Set();
+      const refById = /* @__PURE__ */ new Map();
+      const items = new Map(mergedItems || []);
+      for (const op of ops) {
+        let prevIds = null;
+        if (op.reset) {
+          prevIds = new Set(ids);
+          ids = [];
+          touched.clear();
+        }
+        if (op.deleteIds.length > 0) {
+          const del = new Set(op.deleteIds);
+          ids = ids.filter((id) => !del.has(id));
+          del.forEach((id) => touched.delete(id));
+        }
+        op.items.forEach((el, id) => {
+          if (!mergedItems)
+            items.set(id, el);
+        });
+        for (const { id, at, limit, updateOnly } of op.inserts) {
+          const exists = ids.includes(id);
+          if (exists) {
+            touched.add(id);
+            refById.set(id, op.ref);
+          } else if (!updateOnly || (prevIds == null ? void 0 : prevIds.has(id))) {
+            if (at === 0) {
+              ids.unshift(id);
+            } else if (at === -1 || at >= ids.length) {
+              ids.push(id);
+            } else {
+              ids.splice(at, 0, id);
+            }
+            touched.add(id);
+            refById.set(id, op.ref);
+            if (limit !== null) {
+              if (limit < 0 && ids.length > -limit) {
+                const evicted = ids.slice(0, ids.length + limit);
+                ids = ids.slice(ids.length + limit);
+                evicted.forEach((evId) => touched.delete(evId));
+              } else if (limit >= 0 && ids.length > limit) {
+                const evicted = ids.slice(limit);
+                ids = ids.slice(0, limit);
+                evicted.forEach((evId) => touched.delete(evId));
+              }
+            }
+          }
+        }
+      }
+      return { ids, touched, refById, items };
+    }
+    /**
+     * Returns the pending element(s) for a LiveComponent CID if it currently
+     * lives inside any pending patch or queued stream item.
+     *
+     * Why update *every* matching occurrence instead of stopping at the first?
+     * Imagine the following DOM and sequence of events:
+     *   `<div id="outer"><div id="inner"><div data-phx-component="1">v0</div></div></div>`
+     *   1. `#inner` is locked. Diff 1 changes CID 1 to `v1` -> held in
+     *      `patches.get(#inner)`.
+     *   2. `#outer` is also locked, and a full diff updates `#outer` while
+     *      `#inner` stays protected (e.g., `#inner` is inside a stream item or
+     *      a separate locked branch). Both pending trees can reference CID 1.
+     *   3. A targeted component-only diff updates CID 1 to `v2`.
+     *   If `replace` only updated the first match (`#inner`) and left the outer
+     *   pending tree at `v1`, then unlocking `#outer` later would overwrite `v2`
+     *   with stale `v1`. Updating every occurrence keeps all pending trees in sync.
+     */
+    findComponent(cid) {
+      if (this.patches.size === 0 && this.streams.size === 0)
+        return null;
+      const selector = `[${PHX_VIEW_REF}="${this.viewEl.id}"][${PHX_COMPONENT}="${cid}"]`;
+      const matches = [];
+      for (const [liveEl, root] of this.patches) {
+        const found = this.all(root, selector)[0];
+        if (found) {
+          matches.push({
+            el: found,
+            apply: (next) => {
+              if (found === root) {
+                this.patches.set(liveEl, next);
+              } else {
+                found.replaceWith(next);
+              }
+            }
+          });
+        }
+      }
+      for (const pending of this.streams.values()) {
+        for (const [id, item] of pending.items) {
+          const found = this.all(item, selector)[0];
+          if (found) {
+            matches.push({
+              el: found,
+              apply: (next) => {
+                if (found === item) {
+                  pending.items.set(id, next);
+                } else {
+                  found.replaceWith(next);
+                }
+              }
+            });
+          }
+        }
+      }
+      if (matches.length === 0)
+        return null;
+      return {
+        el: matches[0].el,
+        replace: (next) => {
+          for (const m of matches) {
+            this.mergeSkipped(m.el, next);
+          }
+          matches.forEach((m, i) => {
+            m.apply(i === 0 ? next : next.cloneNode(true));
+          });
+          this.magicIds = null;
+        }
+      };
+    }
+    hasComponent(cid) {
+      return this.findComponent(cid) !== null;
+    }
+    /**
+     * Checks whether a live element `liveEl` inside a locked ancestor `lock` is
+     * still alive on the server even though it does not appear directly in
+     * `patches.get(lock)`.
+     *
+     * Imagine the following DOM and sequence of events:
+     *   `<div id="locked" data-phx-ref-lock="1">`
+     *     `<ul id="items" phx-update="stream">`
+     *       `<li id="item-1"><div data-phx-component="2">v0</div></li>`
+     *     `</ul>`
+     *   `</div>`
+     *   1. Diff 1 updates an unrelated header inside `#locked`. Because `#items`
+     *      is a stream, the server's `toEl` for `#locked` renders an *empty*
+     *      `<ul id="items" phx-update="stream"></ul>` (existing stream rows are
+     *      never re-sent).
+     *   2. Diff 2 is a component-only diff for CID 2 (`v1`).
+     *   3. `View.patchPendingComponent` looks for CID 2 inside `patches.get(#locked)`
+     *      and doesn't find it! Normally, absence from `patches.get(#locked)` means
+     *      Diff 1 removed CID 2 from `#locked` (so we should drop Diff 2 and call
+     *      `rendered.resetRender(2)`).
+     *   4. Here, however, CID 2 is still alive because it sits inside `#items` (a
+     *      stream container that *is* still present in `patches.get(#locked)`).
+     *      The same holds if an ancestor between `liveEl` and `lock` has
+     *      `phx-update="ignore"` or is represented as `data-phx-skip` in
+     *      `patches.get(#locked)`.
+     */
+    isProtectedInLockedAncestor(liveEl, lock) {
+      const pending = this.patches.get(lock);
+      if (!pending)
+        return true;
+      for (let node = liveEl; node && node !== lock; ) {
+        if (node.matches(this.streamSelector)) {
+          if (node.id && this.all(pending, `#${CSS.escape(node.id)}`).length > 0) {
+            return true;
+          }
+        }
+        if (dom_default.isIgnored(node, this.phxUpdate)) {
+          return true;
+        }
+        const magicId = node.getAttribute(PHX_MAGIC_ID);
+        if (magicId && this.all(
+          pending,
+          `[${PHX_MAGIC_ID}="${CSS.escape(magicId)}"][${PHX_SKIP}]`
+        ).length > 0) {
+          return true;
+        }
+        node = this.parentOnPage(node);
+      }
+      return false;
+    }
+    /** Key used for parking/restoring elements across pending boundaries. */
+    keyOf(el) {
+      if (dom_default.private(el, "clientsideIdAttribute")) {
+        return el.getAttribute(PHX_MAGIC_ID);
+      }
+      return el.id || el.getAttribute(PHX_MAGIC_ID);
+    }
+    /**
+     * Collects all element IDs and `PHX_MAGIC_ID`s currently referenced by
+     * *reachable* pending patches and queued stream items, and drops any
+     * unreachable detached pending patches.
+     *
+     * ## Why fixed-point reachability is needed
+     *
+     * Imagine two different scenarios where a locked element `#box` becomes
+     * detached (`!box.isConnected`) during a diff:
+     *
+     * Scenario A — Genuinely removed while locked:
+     *   `<div id="wrap"><div id="box" data-phx-ref-lock="1">v0</div></div>`
+     *   1. Diff 1 updates `#box` to `v1` -> `patches.set(#box, toEl_v1)`.
+     *   2. Diff 2 removes `#box` from `#wrap` (`#wrap` is unlocked, so morphdom
+     *      detaches `#box`).
+     *   Notice that `toEl_v1` in `patches.get(#box)` STILL has `id="box"`! If we
+     *   blindly treated every entry in `this.patches` as a root of `refs`, `#box`
+     *   would keep *itself* alive in `parked` forever — a self-referential leak!
+     *
+     * Scenario B — Detached locked element that moved into *another* lock:
+     *   `<div id="a"><div id="box" data-phx-ref-lock="1">v0</div></div>`
+     *   `<div id="b" data-phx-ref-lock="2"></div>`
+     *   1. Diff 1 updates `#box` to `v1` -> `patches.set(#box, toEl_v1)`.
+     *   2. Diff 2 moves `#box` from unlocked `#a` into locked `#b`.
+     *      Morphdom detaches `#box` from `#a`, while `#b` (still connected!)
+     *      holds a `toEl` that references `id="box"`.
+     *
+     * Starting from *connected* patches/streams and expanding to detached patches
+     * only when the detached element (or one of its parked ancestors) is already
+     * in `refs` keeps Scenario B alive (along with anything `toEl_v1` references)
+     * while cleanly dropping and discarding Scenario A.
+     */
+    reachablePending() {
+      const refs = /* @__PURE__ */ new Set();
+      const addKeysFrom = (root) => {
+        this.all(root, `[id], [${PHX_MAGIC_ID}]`).forEach((el) => {
+          if (el.id)
+            refs.add(el.id);
+          const magic = el.getAttribute(PHX_MAGIC_ID);
+          if (magic)
+            refs.add(magic);
+        });
+      };
+      const visitedPatches = /* @__PURE__ */ new Set();
+      const detachedPatches = [];
+      for (const [liveEl, root] of this.patches) {
+        if (liveEl.isConnected) {
+          visitedPatches.add(liveEl);
+          addKeysFrom(root);
+        } else {
+          detachedPatches.push([liveEl, root]);
+        }
+      }
+      for (const [containerId, pending] of this.streams) {
+        const live = document.getElementById(containerId) || (!this.viewEl.isConnected ? this.viewEl.querySelector(`#${CSS.escape(containerId)}`) : null);
+        if (live || refs.has(containerId)) {
+          for (const item of pending.items.values())
+            addKeysFrom(item);
+        }
+      }
+      const isReferencedOrNested = (el) => {
+        for (let node = el; node; node = node.parentElement) {
+          const key = this.keyOf(node);
+          const magic = node.getAttribute(PHX_MAGIC_ID);
+          if (key && refs.has(key) || magic && refs.has(magic))
+            return true;
+        }
+        return false;
+      };
+      let grew = true;
+      while (grew && detachedPatches.length > 0) {
+        grew = false;
+        for (const [liveEl, root] of detachedPatches) {
+          if (visitedPatches.has(liveEl))
+            continue;
+          if (isReferencedOrNested(liveEl)) {
+            visitedPatches.add(liveEl);
+            addKeysFrom(root);
+            grew = true;
+          }
+        }
+      }
+      const dropped = [];
+      for (const [liveEl, root] of detachedPatches) {
+        if (!visitedPatches.has(liveEl)) {
+          this.patches.delete(liveEl);
+          this.magicIds = null;
+          dropped.push(root);
+        }
+      }
+      return { refs, dropped };
+    }
+    /** Collects all keys currently referenced in pending patches and stream items. */
+    referencedKeys() {
+      return this.reachablePending().refs;
+    }
+    park(el) {
+      const key = this.keyOf(el);
+      if (!key)
+        return;
+      el.remove();
+      this.parked.set(key, el);
+      const magic = el.getAttribute(PHX_MAGIC_ID);
+      if (magic && magic !== key)
+        this.parked.set(magic, el);
+    }
+    /**
+     * Restores a previously parked live element matching `el`'s ID or magic ID.
+     *
+     * Checks both top-level parked entries and descendants of parked subtrees:
+     * imagine a parent `#p` and its child `#c` both moved into a locked region
+     * (so `#p` was parked as a whole subtree, carrying `#c` inside it), and then
+     * a later diff moves `#c` out to an unlocked parent while `#p` stays parked.
+     * Finding `#c` inside `#p` and detaching it lets `#c` keep its live DOM node
+     * and hook state on the unlocked branch.
+     */
+    takeParked(el) {
+      if (this.parked.size === 0)
+        return null;
+      const key = this.keyOf(el);
+      const magic = el.getAttribute(PHX_MAGIC_ID);
+      const direct = key && this.parked.get(key) || magic && this.parked.get(magic) || null;
+      if (direct) {
+        this.deleteParked(direct);
+        return direct;
+      }
+      const selectors = [];
+      if (el.id)
+        selectors.push(`#${CSS.escape(el.id)}`);
+      if (magic)
+        selectors.push(`[${PHX_MAGIC_ID}="${CSS.escape(magic)}"]`);
+      if (selectors.length === 0)
+        return null;
+      const found = this.findInParked(selectors.join(","))[0] || null;
+      if (found)
+        found.remove();
+      return found;
+    }
+    deleteParked(el) {
+      for (const [k, v] of this.parked) {
+        if (v === el)
+          this.parked.delete(k);
+      }
+    }
+    /**
+     * Finds `el` or its outermost descendants whose keys are in `refs`, detaching
+     * and parking them so they survive removal of an unreferenced wrapper.
+     */
+    parkReferenced(el, refs) {
+      if (refs.size === 0)
+        return false;
+      const key = this.keyOf(el);
+      const magic = el.getAttribute(PHX_MAGIC_ID);
+      if (key && refs.has(key) || magic && refs.has(magic)) {
+        this.park(el);
+        return true;
+      }
+      for (const child of Array.from(el.children)) {
+        this.parkReferenced(child, refs);
+      }
+      return false;
+    }
+    /**
+     * Discards any parked elements whose keys are no longer referenced by any
+     * pending patch or queued stream item.
+     */
+    gcParked(onDiscard) {
+      if (this.parked.size === 0)
+        return;
+      const refs = this.referencedKeys();
+      const seen = /* @__PURE__ */ new Set();
+      for (const el of this.parked.values()) {
+        if (seen.has(el))
+          continue;
+        seen.add(el);
+        const key = this.keyOf(el);
+        const magic = el.getAttribute(PHX_MAGIC_ID);
+        if (key && refs.has(key) || magic && refs.has(magic))
+          continue;
+        this.deleteParked(el);
+        onDiscard(el);
+      }
+    }
+    /**
+     * Returns live elements with pending patches that are no longer held by any
+     * lock, ordered outermost-first so an outer patch subsumes inner ones.
+     */
+    readyPatches(undoRef = null) {
+      if (this.patches.size === 0)
+        return [];
+      const ready = [];
+      for (const el of this.patches.keys()) {
+        if (!el.isConnected)
+          continue;
+        if (!this.lockedAncestor(el, undoRef, true)) {
+          ready.push(el);
+        }
+      }
+      ready.sort(
+        (a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1
+      );
+      return ready;
+    }
+    /** Finds elements matching `selector` inside all parked subtrees. */
+    findInParked(selector) {
+      if (this.parked.size === 0)
+        return [];
+      const seen = /* @__PURE__ */ new Set();
+      const results = [];
+      for (const el of this.parked.values()) {
+        if (seen.has(el))
+          continue;
+        seen.add(el);
+        results.push(...this.all(el, selector));
+      }
+      return results;
+    }
+    /**
+     * Injects a synthetic `reset: true` into a stream's pending queue when that
+     * stream container existed in `prev` (the frozen DOM or previous pending
+     * `toEl`) and is absent from `next`.
+     *
+     * Imagine the following DOM and sequence of events:
+     *   `<div id="locked" data-phx-ref-lock="1">`
+     *     `<ul id="feed" phx-update="stream"><li id="feed-1">old</li></ul>`
+     *   `</div>`
+     *   1. Diff 1 hides `#feed` (`:if={@show}` becomes `false`). Because `#locked`
+     *      is frozen, `#feed` and `#feed-1` remain on the live DOM.
+     *   2. Diff 2 shows `#feed` again (`:if={@show}` becomes `true`) and streams
+     *      a single new item `#feed-2` (no explicit `reset: true` on the wire
+     *      because on the server `#feed` was freshly mounted!).
+     *   3. `#locked` unlocks. Morphdom matches the live `<ul id="feed">` (which
+     *      still contains `#feed-1`!) against Diff 2's `<ul id="feed">`.
+     *      Without the synthetic `reset: true` queued in step 1, `applyStream`
+     *      would append `#feed-2` next to stale `#feed-1`.
+     *
+     * Two cases where absence from `next` does NOT mean the stream was removed:
+     * - The stream moved out of `#locked` to another part of the same diff
+     *   (`fullRoot` still contains `#feed`).
+     * - The stream lives inside a `data-phx-skip` component or `phx-update="ignore"`
+     *   ancestor in `next` (so `next` simply omitted its inner markup).
+     */
+    markRemovedStreams(prev, next, fullRoot) {
+      const prevStreams = this.all(prev, this.streamSelector);
+      if (prevStreams.length === 0)
+        return;
+      const nextIds = new Set(
+        [
+          ...this.all(next, this.streamSelector),
+          ...fullRoot !== next ? this.all(fullRoot, this.streamSelector) : []
+        ].map((el) => el.id).filter(Boolean)
+      );
+      const skippedMagicIds = new Set(
+        [
+          ...this.all(next, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`),
+          ...fullRoot !== next ? this.all(fullRoot, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`) : []
+        ].map((el) => el.getAttribute(PHX_MAGIC_ID))
+      );
+      const isSkippedInNext = (el) => {
+        for (let node = el; node && node !== prev; ) {
+          const magic = node.getAttribute(PHX_MAGIC_ID);
+          if (magic && skippedMagicIds.has(magic))
+            return true;
+          if (dom_default.isIgnored(node, this.phxUpdate))
+            return true;
+          node = node.parentElement;
+        }
+        return false;
+      };
+      for (const s of prevStreams) {
+        if (s.id && !nextIds.has(s.id) && !isSkippedInNext(s)) {
+          this.queueStream(s.id, {
+            ref: "",
+            inserts: [],
+            deleteIds: [],
+            reset: true,
+            items: /* @__PURE__ */ new Map()
+          });
+        }
+      }
+    }
+    isInsideParked(el) {
+      for (const parkedEl of this.parked.values()) {
+        if (parkedEl === el || parkedEl.contains(el))
+          return true;
+      }
+      return false;
+    }
+    *pendingRoots() {
+      for (const root of this.patches.values())
+        yield root;
+      for (const pending of this.streams.values()) {
+        for (const item of pending.items.values())
+          yield item;
+      }
+    }
+    parentOnPage(el) {
+      const portal = el.getAttribute(PHX_TELEPORTED_SRC);
+      return portal ? document.getElementById(portal) : el.parentElement;
     }
   };
 
@@ -2362,6 +3256,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         var curToNodeKey;
         var curFromNodeKey;
         var fromNextSibling;
+        var visitedFromNodeChild;
         var toNextSibling;
         var matchingFromEl;
         outer:
@@ -2370,6 +3265,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             curToNodeKey = getNodeKey(curToNodeChild);
             while (!skipFrom && curFromNodeChild) {
               fromNextSibling = curFromNodeChild.nextSibling;
+              visitedFromNodeChild = curFromNodeChild;
               if (curToNodeChild.isSameNode && curToNodeChild.isSameNode(curFromNodeChild)) {
                 curToNodeChild = toNextSibling;
                 curFromNodeChild = fromNextSibling;
@@ -2410,6 +3306,9 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
                   isCompatible = isCompatible !== false && compareNodeNames(curFromNodeChild, curToNodeChild);
                   if (isCompatible) {
                     morphEl(curFromNodeChild, curToNodeChild);
+                    if (fromNextSibling && fromNextSibling.parentNode !== fromEl) {
+                      fromNextSibling = (visitedFromNodeChild.parentNode === fromEl ? visitedFromNodeChild : curFromNodeChild).nextSibling;
+                    }
                   }
                 } else if (curFromNodeType === TEXT_NODE || curFromNodeType == COMMENT_NODE) {
                   isCompatible = true;
@@ -2535,7 +3434,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
   // js/phoenix_live_view/dom_patch.ts
   var DOMPatch = class {
     constructor(view, container, html, streams, targetCID, opts = {}) {
-      var _a;
+      var _a, _b, _c;
       this.view = view;
       this.liveSocket = view.liveSocket;
       this.container = container;
@@ -2543,19 +3442,19 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.html = html;
       this.streams = streams;
       this.streamInserts = {};
-      this.streamComponentRestore = {};
       this.targetCID = targetCID;
       this.pendingRemoves = [];
       this.phxRemove = this.liveSocket.binding("remove");
-      this.targetContainer = targetCID ? dom_default.getComponent(this.view.id, targetCID) : container;
+      this.targetContainer = targetCID ? view.getComponent(targetCID) : container;
       this.beforeUpdatedCallbacks = [];
       this.afterAddedCallbacks = [];
       this.afterUpdatedCallbacks = [];
       this.afterPhxChildAddedCallbacks = [];
       this.afterDiscardedCallbacks = [];
       this.afterTransitionsDiscardedCallbacks = [];
-      this.withChildren = opts.withChildren || opts.undoRef !== void 0 || false;
-      this.undoRef = (_a = opts.undoRef) != null ? _a : null;
+      this.withChildren = (_a = opts.withChildren) != null ? _a : opts.undoRef !== void 0 && container !== view.el;
+      this.undoRef = (_b = opts.undoRef) != null ? _b : null;
+      this.streamsOnly = (_c = opts.streamsOnly) != null ? _c : false;
     }
     beforeUpdated(callback) {
       this.beforeUpdatedCallbacks.push(callback);
@@ -2588,12 +3487,26 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     perform(isJoinPatch) {
       const { view, liveSocket, html, container } = this;
       const reportError = (code, message, metadata, context) => view.logError(code, message, metadata, context);
-      let targetContainer = this.targetContainer;
-      if (this.targetCID) {
-        const componentTarget = this.componentPatchTarget(targetContainer);
-        if (!componentTarget)
-          return;
-        targetContainer = componentTarget;
+      const targetContainer = this.targetContainer;
+      const pending = view.pendingPatch;
+      const rawHtml = typeof html === "string" ? html : "";
+      const toRoot = this.streamsOnly ? null : this.parseRoot(html);
+      if (!this.streamsOnly && !toRoot)
+        return true;
+      const { byContainer: incomingStreams } = toRoot instanceof Element ? pending.extractStreams(toRoot, this.streams) : { byContainer: /* @__PURE__ */ new Map() };
+      incomingStreams.forEach((ops) => {
+        ops.forEach((op) => {
+          op.inserts.forEach((ins) => {
+            this.streamInserts[ins.id] = ins;
+          });
+        });
+      });
+      if (targetContainer === view.el && !this.withChildren && toRoot instanceof Element && pending.isLocked(targetContainer, this.undoRef)) {
+        incomingStreams.forEach((ops, containerId) => {
+          ops.forEach((op) => pending.queueStream(containerId, op));
+        });
+        pending.hold(targetContainer, toRoot).forEach((prev) => view.trackReplacedPending(prev));
+        return true;
       }
       const focused = liveSocket.getActiveElement();
       const { selectionStart, selectionEnd } = focused && dom_default.hasSelectionRange(focused) ? focused : {};
@@ -2605,16 +3518,69 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const added = [];
       const updates = [];
       const appendPrependUpdates = [];
+      const afterMorph = [];
+      const replacedPending = [];
+      const restoredNodes = /* @__PURE__ */ new WeakSet();
       let portalCallbacks = [];
       let externalFormTriggered = null;
-      const morph = (targetContainer2, source, withChildren = this.withChildren) => {
+      const notifyAddedEl = (el) => {
+        if (restoredNodes.has(el))
+          return;
+        if (!(el instanceof Element)) {
+          added.push(el);
+          return;
+        }
+        if (dom_default.isPortalTemplate(el)) {
+          portalCallbacks.push(() => this.teleport(el, morph));
+        }
+        if (el instanceof HTMLImageElement && el.srcset) {
+          el.srcset = el.srcset;
+        } else if (el instanceof HTMLVideoElement && el.autoplay) {
+          el.play();
+        }
+        if (dom_default.isNowTriggerFormExternal(el, phxTriggerExternal)) {
+          externalFormTriggered = el;
+        }
+        if (dom_default.isPhxChild(el) && view.ownsElement(el) || dom_default.isPhxSticky(el) && view.ownsElement(el.parentNode)) {
+          this.trackAfterPhxChildAdded(el);
+        }
+        if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
+          el = this.handleRuntimeHook(el, rawHtml);
+        }
+        added.push(el);
+      };
+      const notifyAddedTree = (root) => {
+        if (restoredNodes.has(root))
+          return;
+        notifyAddedEl(root);
+        let child = root.firstChild;
+        while (child) {
+          const next = child.nextSibling;
+          notifyAddedTree(child);
+          child = next;
+        }
+      };
+      const restoreDescendants = (el, morphRoot, doMorph) => {
+        if (!view.hasRestorables() && morphRoot === view.el)
+          return;
+        for (const child of Array.from(el.children)) {
+          const restored = this.takeRestorable(child, morphRoot, restoredNodes);
+          if (restored && restored.nodeName === child.nodeName) {
+            child.replaceWith(restored);
+            restoredNodes.add(restored);
+            afterMorph.push(() => doMorph(restored, child, true));
+          } else {
+            restoreDescendants(child, morphRoot, doMorph);
+          }
+        }
+      };
+      const morph = (morphTarget, source, withChildren = this.withChildren) => {
         const morphCallbacks = {
           // normally, we are running with childrenOnly, as the patch HTML for a LV
           // does not include the LV attrs (data-phx-session, etc.)
-          // when we are patching a live component, we do want to patch the root element as well;
-          // another case is the recursive patch of a stream item that was kept on reset (-> onBeforeNodeAdded)
-          childrenOnly: targetContainer2.getAttribute(PHX_COMPONENT) === null && !withChildren,
-          keyedRoot: targetContainer2.getAttribute(PHX_COMPONENT) != null,
+          // when we are patching a live component, we do want to patch the root element as well
+          childrenOnly: morphTarget.getAttribute(PHX_COMPONENT) === null && !withChildren,
+          keyedRoot: morphTarget.getAttribute(PHX_COMPONENT) != null,
           getNodeKey: (node) => {
             if (!(node instanceof Element))
               return null;
@@ -2633,87 +3599,67 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           skipFromChildren: (from) => {
             return from.getAttribute(phxUpdate) === PHX_STREAM;
           },
-          // tell morphdom how to add a child
-          addChild: (parent, child) => {
-            var _a;
-            const { ref, streamAt } = this.getStreamInsert(child);
-            if (ref === void 0) {
-              return parent.appendChild(child);
+          onBeforeElChildrenUpdated: (fromEl, toEl) => {
+            if (fromEl.getAttribute(phxUpdate) === PHX_STREAM && toEl.children.length === 0) {
+              return false;
             }
-            this.setStreamRef(child, ref);
-            if (streamAt === 0) {
-              parent.insertAdjacentElement("afterbegin", child);
-            } else if (streamAt === -1) {
-              const lastChild = parent.lastElementChild;
-              if (lastChild && !lastChild.hasAttribute(PHX_STREAM_REF)) {
-                const nonStreamChild = parent.querySelector(
-                  `:scope > :not([${PHX_STREAM_REF}])`
-                );
-                parent.insertBefore(child, nonStreamChild);
-              } else {
-                parent.appendChild(child);
-              }
-            } else if (streamAt > 0) {
-              const sibling = (_a = parent.children[streamAt]) != null ? _a : null;
-              parent.insertBefore(child, sibling);
-            }
+            return true;
           },
           onBeforeNodeAdded: (el) => {
-            var _a;
             if (!(el instanceof Element)) {
               return el;
             }
-            if (((_a = this.getStreamInsert(el)) == null ? void 0 : _a.updateOnly) && !this.streamComponentRestore[el.id]) {
+            if (el.hasAttribute(PHX_STREAM_ID)) {
               return false;
             }
-            dom_default.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
-            let morphedEl = el;
-            if (this.streamComponentRestore[el.id]) {
-              morphedEl = this.streamComponentRestore[el.id];
-              delete this.streamComponentRestore[el.id];
-              morph(morphedEl, el, true);
+            const restored = this.takeRestorable(el, morphTarget, restoredNodes);
+            if (restored && restored.nodeName === el.nodeName) {
+              restoredNodes.add(restored);
+              afterMorph.push(() => morph(restored, el, true));
+              return restored;
             }
-            return morphedEl;
+            let addedEl = el;
+            if (this.skipCIDSibling(addedEl) && addedEl.hasAttribute(PHX_MAGIC_ID)) {
+              const stolen = pending.takeSkippedUpdate(
+                addedEl.getAttribute(PHX_MAGIC_ID),
+                replacedPending
+              );
+              if (stolen)
+                addedEl = stolen;
+            } else if (pending.patches.size > 0 || pending.streams.size > 0 || replacedPending.length > 0) {
+              pending.all(addedEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`).forEach((skipped) => {
+                if (skipped === addedEl)
+                  return;
+                const stolen = pending.takeSkippedUpdate(
+                  skipped.getAttribute(PHX_MAGIC_ID),
+                  replacedPending
+                );
+                if (stolen)
+                  skipped.replaceWith(stolen);
+              });
+            }
+            dom_default.maintainPrivateHooks(
+              addedEl,
+              addedEl,
+              phxViewportTop,
+              phxViewportBottom
+            );
+            restoreDescendants(addedEl, morphTarget, morph);
+            return addedEl;
           },
-          onNodeAdded: (el) => {
-            if (!(el instanceof Element)) {
-              added.push(el);
-              return;
-            }
-            this.maybeReOrderStream(el, true);
-            if (dom_default.isPortalTemplate(el)) {
-              portalCallbacks.push(() => this.teleport(el, morph));
-            }
-            if (el instanceof HTMLImageElement && el.srcset) {
-              el.srcset = el.srcset;
-            } else if (el instanceof HTMLVideoElement && el.autoplay) {
-              el.play();
-            }
-            if (dom_default.isNowTriggerFormExternal(el, phxTriggerExternal)) {
-              externalFormTriggered = el;
-            }
-            if (dom_default.isPhxChild(el) && view.ownsElement(el) || dom_default.isPhxSticky(el) && view.ownsElement(el.parentNode)) {
-              this.trackAfterPhxChildAdded(el);
-            }
-            if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
-              el = this.handleRuntimeHook(el, source);
-            }
-            added.push(el);
-          },
-          onNodeDiscarded: (el) => this.onNodeDiscarded(el),
+          onNodeAdded: (el) => notifyAddedEl(el),
+          onNodeDiscarded: (el) => this.onNodeDiscarded(el, isJoinPatch),
           onBeforeNodeDiscarded: (el) => {
-            var _a;
             if (!(el instanceof Element)) {
               return true;
             }
             if (el.getAttribute(PHX_PRUNE) !== null) {
               return true;
             }
-            if (el.parentElement !== null && el.id && dom_default.isPhxUpdate(el.parentElement, phxUpdate, [
-              PHX_STREAM,
+            if (el.parentElement !== null && (dom_default.isPhxUpdate(el.parentElement, phxUpdate, [PHX_STREAM]) || el.id && dom_default.isPhxUpdate(el.parentElement, phxUpdate, [
               "append",
               "prepend"
-            ])) {
+            ]))) {
               return false;
             }
             if (el.getAttribute(PHX_TELEPORTED_REF)) {
@@ -2725,15 +3671,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             if (this.skipCIDSibling(el)) {
               return false;
             }
-            if (dom_default.isPortalTemplate(el)) {
-              const teleportedEl = document.getElementById(
-                ((_a = el.content.firstElementChild) == null ? void 0 : _a.id) || ""
-              );
-              if (teleportedEl) {
-                teleportedEl.remove();
-                morphCallbacks.onNodeDiscarded(teleportedEl);
-                this.view.dropPortalElementId(teleportedEl.id);
-              }
+            if (this.afterDiscardedCallbacks.length > 0 && el.parentElement && !el.parentElement.isConnected) {
+              return false;
             }
             return true;
           },
@@ -2742,7 +3681,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               externalFormTriggered = el;
             }
             updates.push(el);
-            this.maybeReOrderStream(el, false);
           },
           onBeforeElUpdated: (fromEl, toEl) => {
             dom_default.syncPendingAttrs(fromEl, toEl);
@@ -2756,9 +3694,33 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             const isFocusedFormEl = focused && fromEl.isSameNode(focused) && dom_default.isEditableInput(fromEl);
             const focusedSelectChanged = isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
             if (this.skipCIDSibling(toEl)) {
-              this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
-              this.copyNestedPrivateLock(fromEl, toEl);
-              this.maybeReOrderStream(fromEl);
+              const magicId = toEl.getAttribute(PHX_MAGIC_ID);
+              if (pending.isLocked(fromEl, this.undoRef)) {
+                if (magicId) {
+                  const stolen = pending.takeSkippedUpdate(
+                    magicId,
+                    replacedPending
+                  );
+                  if (stolen) {
+                    pending.hold(fromEl, stolen, stolen).forEach((prev) => {
+                      replacedPending.push(prev);
+                      view.trackReplacedPending(prev);
+                    });
+                  }
+                }
+                return false;
+              }
+              const held = pending.take(fromEl);
+              if (held) {
+                afterMorph.push(() => morph(fromEl, held, true));
+                return false;
+              }
+              if (magicId) {
+                const stolen = pending.takeSkippedUpdate(magicId, replacedPending);
+                if (stolen) {
+                  afterMorph.push(() => morph(fromEl, stolen, true));
+                }
+              }
               return false;
             }
             if (dom_default.isPhxSticky(fromEl)) {
@@ -2773,6 +3735,30 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               });
               return false;
             }
+            if (pending.isLocked(fromEl, this.undoRef)) {
+              pending.all(toEl, `[${phxUpdate}="${PHX_STREAM}"]`).forEach((streamEl) => {
+                if (streamEl.id && incomingStreams.has(streamEl.id)) {
+                  incomingStreams.get(streamEl.id).forEach((op) => pending.queueStream(streamEl.id, op));
+                  incomingStreams.delete(streamEl.id);
+                }
+              });
+              pending.hold(
+                fromEl,
+                toEl,
+                toRoot instanceof Element ? toRoot : toEl
+              ).forEach((prev) => {
+                replacedPending.push(prev);
+                view.trackReplacedPending(prev);
+              });
+              return false;
+            }
+            pending.mergeSkipped(pending.take(fromEl), toEl);
+            const freshMagicId = toEl.getAttribute(PHX_MAGIC_ID);
+            if (freshMagicId && (pending.patches.size > 0 || pending.streams.size > 0)) {
+              const stale = pending.takeSkippedUpdate(freshMagicId);
+              if (stale)
+                pending.mergeSkipped(stale, toEl);
+            }
             if (dom_default.isIgnored(fromEl, phxUpdate) || fromEl.form && fromEl.form.isSameNode(externalFormTriggered)) {
               this.trackBeforeUpdated(fromEl, toEl);
               dom_default.mergeAttrs(fromEl, toEl, {
@@ -2785,10 +3771,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             if (fromEl.type === "number" && fromEl.validity && fromEl.validity.badInput) {
               return false;
             }
-            if (!dom_default.isPhxChild(toEl) && this.copyNestedPrivateLock(fromEl, toEl)) {
-              return false;
-            }
-            fromEl = this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
             if (dom_default.isPhxChild(toEl)) {
               const prevSession = fromEl.getAttribute(PHX_SESSION);
               dom_default.mergeAttrs(fromEl, toEl, { exclude: [PHX_STATIC] });
@@ -2832,47 +3814,149 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             }
           }
         };
-        index_default(targetContainer2, source, morphCallbacks);
+        index_default(morphTarget, source, morphCallbacks);
+      };
+      const applyStream = (liveContainer, pendingStream) => {
+        const liveMap = /* @__PURE__ */ new Map();
+        const initialIds = [];
+        let nonStreamAnchor = null;
+        for (const child of Array.from(liveContainer.children)) {
+          if (child.hasAttribute(PHX_STREAM_REF)) {
+            initialIds.push(child.id);
+            liveMap.set(child.id, child);
+          } else if (!nonStreamAnchor) {
+            nonStreamAnchor = child;
+          }
+        }
+        const { ids, touched, refById, items } = PendingPatch.simulateStream(
+          initialIds,
+          pendingStream.ops,
+          pendingStream.items
+        );
+        const finalSet = new Set(ids);
+        for (const [id, child] of liveMap) {
+          if (!finalSet.has(id)) {
+            this.removeEl(child);
+          }
+        }
+        let anchor = nonStreamAnchor;
+        for (let i = ids.length - 1; i >= 0; i--) {
+          const id = ids[i];
+          const existing = liveMap.get(id);
+          const itemEl = items.get(id);
+          let node = existing;
+          if (existing) {
+            if (touched.has(id) && itemEl) {
+              const ref = refById.get(id);
+              if (ref)
+                this.setStreamRef(existing, ref);
+              morph(existing, itemEl, true);
+            }
+          } else if (itemEl) {
+            const ref = refById.get(id);
+            if (ref)
+              this.setStreamRef(itemEl, ref);
+            const restorable = this.takeRestorable(
+              itemEl,
+              liveContainer,
+              restoredNodes
+            );
+            if (restorable && restorable.nodeName === itemEl.nodeName) {
+              if (ref)
+                this.setStreamRef(restorable, ref);
+              afterMorph.push(() => morph(restorable, itemEl, true));
+              node = restorable;
+            } else {
+              dom_default.maintainPrivateHooks(
+                itemEl,
+                itemEl,
+                phxViewportTop,
+                phxViewportBottom
+              );
+              restoreDescendants(itemEl, liveContainer, morph);
+              node = itemEl;
+            }
+          }
+          if (node) {
+            if (node.parentElement !== liveContainer || node.nextElementSibling !== anchor) {
+              this.moveOrInsertBefore(liveContainer, node, anchor);
+            }
+            if (!existing && node === itemEl) {
+              notifyAddedTree(node);
+            }
+            anchor = node;
+          }
+        }
       };
       this.trackBeforeUpdated(container, container);
       liveSocket.time("morphdom", () => {
-        this.streams.forEach(([ref, inserts, deleteIds, reset]) => {
-          inserts.forEach(([key, streamAt, limit, updateOnly]) => {
-            this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
-          });
-          if (reset !== void 0) {
-            dom_default.all(document, `[${PHX_STREAM_REF}="${ref}"]`, (child) => {
-              this.removeStreamChildElement(child);
+        if (isJoinPatch) {
+          const nonStreamIds = /* @__PURE__ */ new Set();
+          if (toRoot instanceof Element) {
+            pending.all(toRoot, `[${phxUpdate}="${PHX_STREAM}"]`).forEach((s) => {
+              Array.from(s.children).forEach((c) => {
+                if (c.id)
+                  nonStreamIds.add(c.id);
+              });
             });
           }
-          deleteIds.forEach((id) => {
-            const child = document.getElementById(id);
-            if (child) {
-              this.removeStreamChildElement(child);
-            }
-          });
-        });
-        if (isJoinPatch) {
           dom_default.all(this.container, `[${phxUpdate}=${PHX_STREAM}]`).filter((el) => this.view.ownsElement(el)).forEach((el) => {
             Array.from(el.children).forEach((child) => {
-              this.removeStreamChildElement(child, true);
+              if (child.id && nonStreamIds.has(child.id))
+                return;
+              if (child.id && this.streamInserts[child.id]) {
+                child.remove();
+                this.view.stageRestorable(child);
+              } else {
+                this.removeEl(child);
+              }
             });
           });
         }
-        morph(targetContainer, html);
-        let teleportCount = 0;
-        while (portalCallbacks.length > 0 && teleportCount < 5) {
-          const copy = portalCallbacks.slice();
-          portalCallbacks = [];
-          copy.forEach((callback) => callback());
-          teleportCount++;
+        if (!this.streamsOnly && toRoot) {
+          morph(targetContainer, toRoot);
+        }
+        while (afterMorph.length > 0) {
+          const pendingAfter = afterMorph.splice(0);
+          pendingAfter.forEach((fn) => fn());
+        }
+        incomingStreams.forEach((ops, containerId) => {
+          ops.forEach((op) => pending.queueStream(containerId, op));
+        });
+        let pass = 0;
+        let progressed = true;
+        while (progressed && pass < 8) {
+          progressed = false;
+          pass++;
+          while (portalCallbacks.length > 0) {
+            const copy = portalCallbacks.slice();
+            portalCallbacks = [];
+            copy.forEach((callback) => callback());
+            progressed = true;
+          }
+          for (const [containerId, pendingStream] of Array.from(pending.streams)) {
+            const liveContainer = this.findLiveElement(containerId);
+            if (!liveContainer)
+              continue;
+            if (pending.lockedAncestor(liveContainer, this.undoRef, true)) {
+              continue;
+            }
+            pending.deleteStream(containerId);
+            applyStream(liveContainer, pendingStream);
+            progressed = true;
+          }
+          if (afterMorph.length > 0) {
+            const pendingAfter = afterMorph.splice(0);
+            pendingAfter.forEach((fn) => fn());
+            progressed = true;
+          }
         }
         this.view.portalElementIds.forEach((id) => {
           const el = document.getElementById(id);
           if (el) {
             const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
             if (srcId) {
-              const source = document.getElementById(srcId);
+              const source = document.getElementById(srcId) || pending.findInParked(`#${CSS.escape(srcId)}`)[0];
               if (!source) {
                 el.remove();
                 this.onNodeDiscarded(el);
@@ -2948,37 +4032,30 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     trackAfterTransitionsDiscarded(els) {
       this.afterTransitionsDiscardedCallbacks.forEach((cb) => cb(els));
     }
-    onNodeDiscarded(el) {
-      if (dom_default.isPhxChild(el) || dom_default.isPhxSticky(el)) {
-        this.liveSocket.destroyViewByEl(el);
+    onNodeDiscarded(el, isJoinPatch = false) {
+      if (isJoinPatch || this.afterDiscardedCallbacks.length === 0) {
+        if (dom_default.isPhxChild(el) || dom_default.isPhxSticky(el)) {
+          this.liveSocket.destroyViewByEl(el);
+        }
       }
       this.trackAfterDiscarded(el);
     }
     maybePendingRemove(node) {
       if (node.getAttribute && node.getAttribute(this.phxRemove) !== null) {
-        this.pendingRemoves.push(node);
+        if (!dom_default.private(node, "pendingRemove")) {
+          dom_default.putPrivate(node, "pendingRemove", true);
+          this.pendingRemoves.push(node);
+        }
         return true;
       } else {
         return false;
       }
     }
-    removeStreamChildElement(child, force = false) {
-      if (!force && !this.view.ownsElement(child)) {
-        return;
+    removeEl(el) {
+      if (!this.maybePendingRemove(el)) {
+        el.remove();
+        this.onNodeDiscarded(el);
       }
-      if (this.streamInserts[child.id]) {
-        this.streamComponentRestore[child.id] = child;
-        child.remove();
-      } else {
-        if (!this.maybePendingRemove(child)) {
-          child.remove();
-          this.onNodeDiscarded(child);
-        }
-      }
-    }
-    getStreamInsert(el) {
-      const insert = el.id ? this.streamInserts[el.id] : {};
-      return insert || {};
     }
     setStreamRef(el, ref) {
       dom_default.putSticky(
@@ -2986,44 +4063,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         PHX_STREAM_REF,
         (el2) => el2.setAttribute(PHX_STREAM_REF, ref)
       );
-    }
-    maybeReOrderStream(el, isNew = false) {
-      const { ref, streamAt, reset } = this.getStreamInsert(el);
-      if (streamAt === void 0) {
-        return;
-      }
-      this.setStreamRef(el, ref);
-      if (!reset && !isNew) {
-        return;
-      }
-      if (!el.parentElement) {
-        return;
-      }
-      if (streamAt === 0) {
-        this.moveOrInsertBefore(
-          el.parentElement,
-          el,
-          el.parentElement.firstElementChild
-        );
-      } else if (streamAt > 0) {
-        const children = Array.from(el.parentElement.children);
-        const oldIndex = children.indexOf(el);
-        if (streamAt >= children.length - 1) {
-          this.moveOrInsertBefore(el.parentElement, el, null);
-        } else {
-          const sibling = children[streamAt];
-          if (oldIndex > streamAt) {
-            this.moveOrInsertBefore(el.parentElement, el, sibling);
-          } else {
-            this.moveOrInsertBefore(
-              el.parentElement,
-              el,
-              sibling.nextElementSibling
-            );
-          }
-        }
-      }
-      this.maybeLimitStream(el);
     }
     // Reorder a child within its parent. When supported, use the atomic
     // moveBefore (https://developer.mozilla.org/en-US/docs/Web/API/Node/moveBefore)
@@ -3041,16 +4080,59 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
       parent.insertBefore(child, ref);
     }
-    maybeLimitStream(el) {
-      const { limit } = this.getStreamInsert(el);
-      if (limit !== null) {
-        const children = Array.from(el.parentElement.children);
-        if (limit < 0 && children.length > limit * -1) {
-          children.slice(0, children.length + limit).forEach((child) => this.removeStreamChildElement(child));
-        } else if (limit >= 0 && children.length > limit) {
-          children.slice(limit).forEach((child) => this.removeStreamChildElement(child));
-        }
+    parseRoot(input) {
+      if (typeof input === "string") {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = input.trim();
+        return tpl.content.firstChild;
       }
+      if (input.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+        return input.firstChild;
+      }
+      return input;
+    }
+    findLiveElement(id) {
+      const byId = document.getElementById(id);
+      if (byId && this.view.ownsElement(byId))
+        return byId;
+      if (!this.view.el.isConnected) {
+        return this.view.el.querySelector(`#${CSS.escape(id)}`);
+      }
+      return null;
+    }
+    isInsideRestored(el, restoredNodes) {
+      for (let node = el.parentElement; node; node = node.parentElement) {
+        if (restoredNodes.has(node))
+          return true;
+      }
+      return false;
+    }
+    takeRestorable(el, morphRoot, restoredNodes) {
+      const restored = morphRoot === this.view.el ? this.view.pendingPatch.takeParked(el) : this.view.takeRestorable(el);
+      if (restored)
+        return restored;
+      const canSteal = (existing) => !morphRoot.contains(existing) || this.isInsideRestored(existing, restoredNodes);
+      if (morphRoot === this.view.el && !this.view.hasRestorables()) {
+        if (el.id) {
+          const existing = this.findLiveElement(el.id);
+          if (existing && this.isInsideRestored(existing, restoredNodes)) {
+            return existing;
+          }
+        }
+        return null;
+      }
+      if (el.id) {
+        const existing = this.findLiveElement(el.id);
+        if (existing && canSteal(existing))
+          return existing;
+      }
+      const cid = el.getAttribute(PHX_COMPONENT);
+      if (cid && el.getAttribute(PHX_VIEW_REF) === this.view.id) {
+        const existing = this.view.findComponent(parseInt(cid, 10));
+        if (existing && canSteal(existing))
+          return existing;
+      }
+      return null;
     }
     transitionPendingRemoves() {
       const { pendingRemoves, liveSocket } = this;
@@ -3079,44 +4161,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     skipCIDSibling(el) {
       return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
-    }
-    componentPatchTarget(target, boundary = null) {
-      var _a, _b;
-      let outermostLock = null;
-      for (let lock = (_a = target.parentElement) == null ? void 0 : _a.closest(`[${PHX_REF_LOCK}]`); lock && lock !== boundary; lock = (_b = lock.parentElement) == null ? void 0 : _b.closest(`[${PHX_REF_LOCK}]`)) {
-        if (boundary === null && !this.view.ownsElement(lock))
-          break;
-        outermostLock = lock;
-      }
-      if (!outermostLock)
-        return target;
-      const clone2 = this.maybeCloneLockedElement(outermostLock, false);
-      const component = dom_default.findComponent(this.view.id, this.targetCID, clone2);
-      return component ? this.componentPatchTarget(component, clone2) : null;
-    }
-    maybeCloneLockedElement(fromEl, isFocusedFormEl) {
-      if (!fromEl.hasAttribute(PHX_REF_SRC))
-        return fromEl;
-      const ref = new ElementRef(fromEl);
-      if (!fromEl.hasAttribute(PHX_REF_LOCK) || this.undoRef !== null && ref.isLockUndoneBy(this.undoRef)) {
-        return fromEl;
-      }
-      dom_default.applyStickyOperations(fromEl);
-      const clone2 = fromEl.hasAttribute(PHX_REF_LOCK) ? dom_default.private(fromEl, PHX_REF_LOCK) || fromEl.cloneNode(true) : null;
-      if (!clone2)
-        return fromEl;
-      dom_default.putPrivate(fromEl, PHX_REF_LOCK, clone2);
-      return isFocusedFormEl ? fromEl : clone2;
-    }
-    copyNestedPrivateLock(fromEl, toEl) {
-      if (this.undoRef === null || !dom_default.private(toEl, PHX_REF_LOCK))
-        return false;
-      dom_default.putPrivate(fromEl, PHX_REF_LOCK, dom_default.private(toEl, PHX_REF_LOCK));
-      if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
-        fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
-        fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
-      }
-      return true;
     }
     teleport(el, morph) {
       const targetSelector = el.getAttribute(PHX_PORTAL);
@@ -3759,8 +4803,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
       if (rendered[STREAM]) {
         const stream = rendered[STREAM];
-        const [_ref, _inserts, deleteIds, reset] = stream;
+        const [ref, _inserts, deleteIds, reset] = stream;
         if (rendered[KEYED][KEYED_COUNT] > 0 || deleteIds.length > 0 || reset) {
+          output.buffer.write(
+            `<template ${PHX_STREAM_ID}="${encodeURIComponent(ref)}"></template>`
+          );
           delete rendered[STREAM];
           rendered[KEYED] = {
             [KEYED_COUNT]: 0
@@ -4703,11 +5750,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     return baseKey;
   };
   var View = class _View {
-    static closestView(el) {
-      const liveViewEl = el.closest(PHX_VIEW_SELECTOR);
-      return liveViewEl ? dom_default.private(liveViewEl, "view") : null;
-    }
     constructor(el, liveSocket, parentView, flash = null, liveReferer = null) {
+      this.discardBatch = null;
       this.rendered = null;
       this.isDead = false;
       this.liveSocket = liveSocket;
@@ -4740,6 +5784,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.loaderTimer = null;
       this.disconnectedTimer = null;
       this.pendingDiffs = [];
+      this.pendingPatch = new PendingPatch(this, this.binding(PHX_UPDATE));
       this.pendingForms = /* @__PURE__ */ new Set();
       this.activeUploaders = /* @__PURE__ */ new Set();
       this.destroyReports = /* @__PURE__ */ new Map();
@@ -4773,6 +5818,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         };
       });
       this.portalElementIds = /* @__PURE__ */ new Set();
+    }
+    static closestView(el) {
+      const liveViewEl = el.closest(PHX_VIEW_SELECTOR);
+      return liveViewEl ? dom_default.private(liveViewEl, "view") : null;
     }
     setHref(href) {
       this.href = href;
@@ -4816,6 +5865,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.destroyed = true;
       this.activeUploaders.forEach((uploader) => uploader.cancel());
       this.activeUploaders.clear();
+      this.pendingPatch.clear();
       dom_default.deletePrivate(this.el, "view");
       delete this.root.children[this.id];
       if (this.parent) {
@@ -5022,6 +6072,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         el.removeAttribute(PHX_REF_SRC);
         el.removeAttribute(PHX_REF_LOCK);
       });
+      const parked = Array.from(new Set(this.pendingPatch.parked.values()));
+      this.pendingPatch.clear();
+      if (parked.length > 0) {
+        this.finalizeRemoved(parked, false);
+      }
     }
     onJoinComplete({ live_patch }, html, streams, events) {
       if (this.joinCount > 1 || this.parent && !this.parent.isJoinPending()) {
@@ -5207,16 +6262,196 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       });
       patch.afterDiscarded((el) => {
         if (el.nodeType === Node.ELEMENT_NODE) {
-          removedEls.push(el);
+          if (this.discardBatch) {
+            this.discardBatch.removed.add(el);
+            this.indexRestorable(el);
+          } else {
+            removedEls.push(el);
+          }
         }
       });
       patch.afterTransitionsDiscarded(
-        (els) => this.afterElementsRemoved(els, pruneCids)
+        (els) => this.finalizeRemoved(els, pruneCids)
       );
-      patch.perform(isJoinPatch);
-      this.afterElementsRemoved(removedEls, pruneCids);
+      this.withDiscardBatch(pruneCids, () => {
+        patch.perform(isJoinPatch);
+      });
+      if (removedEls.length > 0) {
+        this.finalizeRemoved(removedEls, pruneCids);
+      }
       this.liveSocket.triggerDOM("onPatchEnd", [patch.targetContainer]);
       return phxChildrenAdded;
+    }
+    /**
+     * Batches DOM removals across one or more `DOMPatch` runs (including nested
+     * unlocks or reply + flush pairs) so elements moving into a locked region or
+     * across component/stream boundaries are parked instead of destroyed.
+     *
+     * Imagine the following DOM and sequence of events:
+     *   `<div id="open"><div id="item" phx-hook="H">hello</div></div>`
+     *   `<div id="locked" data-phx-ref-lock="1"></div>`
+     *   1. A diff moves `#item` from `#open` into `#locked`.
+     *   2. Morphdom patches `#open` first and discards `#item` (putting it in
+     *      `batch.removed` instead of running hook `destroyed()` immediately).
+     *   3. Morphdom then hits `#locked` and holds `#locked`'s `toEl` (which
+     *      contains `<div id="item">`) in `pendingPatch.patches`.
+     *   4. When `withDiscardBatch` finishes in `finally`:
+     *      - `reachablePending()` collects all IDs/magicIds referenced by live
+     *        pending patches and queued streams (`refs` includes `"item"`).
+     *      - `#item` is parked off-DOM (`pendingPatch.parkReferenced`) instead of
+     *        destroyed, keeping its hook/input/child-view state alive.
+     *      - Any genuinely removed elements not in `refs` are finalized now.
+     *      - Previously parked elements no longer in `refs` are GC'd.
+     *      - Any LiveComponent CIDs that only lived inside a replaced/dropped
+     *        pending tree have `rendered.resetRender(cid)` called (so a later
+     *        re-insertion won't emit `data-phx-skip` for a never-rendered state)
+     *        and are reported via `maybePushComponentsDestroyed`.
+     */
+    withDiscardBatch(pruneCids, fn) {
+      if (this.discardBatch) {
+        if (pruneCids)
+          this.discardBatch.pruneCids = true;
+        return fn();
+      }
+      const batch = {
+        removed: /* @__PURE__ */ new Set(),
+        restorable: /* @__PURE__ */ new Map(),
+        replacedPending: [],
+        pruneCids
+      };
+      this.discardBatch = batch;
+      try {
+        return fn();
+      } finally {
+        this.discardBatch = null;
+        const toDestroy = [];
+        const hasPending = this.pendingPatch.patches.size > 0 || this.pendingPatch.streams.size > 0;
+        const { refs, dropped } = hasPending ? this.pendingPatch.reachablePending() : { refs: /* @__PURE__ */ new Set(), dropped: [] };
+        dropped.forEach((root) => batch.replacedPending.push(root));
+        batch.removed.forEach((el) => {
+          if (el.isConnected || this.pendingPatch.isInsideParked(el))
+            return;
+          if (refs.size > 0 && this.pendingPatch.parkReferenced(el, refs)) {
+            return;
+          }
+          toDestroy.push(el);
+        });
+        if (toDestroy.length > 0) {
+          this.finalizeRemoved(toDestroy, batch.pruneCids);
+        }
+        this.pendingPatch.gcParked(
+          (parkedEl) => this.finalizeRemoved([parkedEl], batch.pruneCids)
+        );
+        if (batch.pruneCids && batch.replacedPending.length > 0) {
+          const cids = /* @__PURE__ */ new Set();
+          batch.replacedPending.forEach(
+            (prev) => this.pendingPatch.componentCIDsIn(prev).forEach((cid) => cids.add(cid))
+          );
+          if (cids.size > 0) {
+            cids.forEach((cid) => {
+              if (!this.pendingPatch.hasComponent(cid)) {
+                const live = this.findComponent(cid);
+                if (!live || this.pendingPatch.lockedAncestor(live, null, true)) {
+                  this.rendered.resetRender(cid);
+                }
+              }
+            });
+            this.maybePushComponentsDestroyed(Array.from(cids));
+          }
+        }
+      }
+    }
+    /** @internal */
+    trackReplacedPending(prev) {
+      if (this.discardBatch) {
+        this.discardBatch.replacedPending.push(prev);
+      } else {
+        const cids = this.pendingPatch.componentCIDsIn(prev);
+        if (cids.length > 0)
+          this.maybePushComponentsDestroyed(cids);
+      }
+    }
+    /** @internal */
+    stageRestorable(el) {
+      if (this.discardBatch) {
+        this.discardBatch.removed.add(el);
+        this.indexRestorable(el);
+      }
+    }
+    indexRestorable(root) {
+      if (!this.discardBatch)
+        return;
+      const indexEl = (el) => {
+        const key = this.pendingPatch.keyOf(el);
+        if (key)
+          this.discardBatch.restorable.set(key, el);
+        const magic = el.getAttribute(PHX_MAGIC_ID);
+        if (magic && magic !== key)
+          this.discardBatch.restorable.set(magic, el);
+      };
+      indexEl(root);
+      dom_default.all(root, `[id], [${PHX_MAGIC_ID}]`, indexEl);
+    }
+    /** @internal */
+    hasRestorables() {
+      return this.pendingPatch.parked.size > 0 || this.discardBatch !== null && this.discardBatch.restorable.size > 0;
+    }
+    /** @internal */
+    takeRestorable(el) {
+      if (this.discardBatch && this.discardBatch.restorable.size > 0) {
+        const key = this.pendingPatch.keyOf(el);
+        const magic = el.getAttribute(PHX_MAGIC_ID);
+        const found = key && this.discardBatch.restorable.get(key) || magic && this.discardBatch.restorable.get(magic) || null;
+        if (found && !found.isConnected) {
+          for (const [k, v] of this.discardBatch.restorable) {
+            if (v === found)
+              this.discardBatch.restorable.delete(k);
+          }
+          return found;
+        }
+      }
+      return this.pendingPatch.takeParked(el);
+    }
+    /** @internal */
+    findComponent(cid) {
+      return dom_default.findComponent(this.id, cid) || (!this.el.isConnected ? dom_default.findComponent(this.id, cid, this.el) : null);
+    }
+    /** @internal */
+    getComponent(cid) {
+      const el = this.findComponent(cid);
+      if (!el) {
+        throw new Error(
+          `no component found matching viewId ${this.id} and cid ${cid}`
+        );
+      }
+      return el;
+    }
+    finalizeRemoved(elements, pruneCids) {
+      const detached = elements.filter((el) => !el.isConnected);
+      if (detached.length === 0)
+        return;
+      const droppedPendingCids = [];
+      detached.forEach((el) => {
+        for (const [liveEl, pendingTree] of Array.from(this.pendingPatch.patches)) {
+          if (liveEl === el || el.contains(liveEl)) {
+            this.pendingPatch.patches.delete(liveEl);
+            this.pendingPatch.componentCIDsIn(pendingTree).forEach((cid) => droppedPendingCids.push(cid));
+          }
+        }
+        if (dom_default.isPhxChild(el) || dom_default.isPhxSticky(el)) {
+          this.liveSocket.destroyViewByEl(el);
+        }
+        dom_default.findPhxChildren(el, this.id).forEach(
+          (child) => this.liveSocket.destroyViewByEl(child)
+        );
+        dom_default.findPhxSticky(el).forEach(
+          (child) => this.liveSocket.destroyViewByEl(child)
+        );
+      });
+      this.afterElementsRemoved(detached, pruneCids);
+      if (pruneCids && droppedPendingCids.length > 0) {
+        this.maybePushComponentsDestroyed(droppedPendingCids);
+      }
     }
     afterElementsRemoved(elements, pruneCids) {
       const destroyedCIDs = [];
@@ -5368,33 +6603,132 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
       this.rendered.mergeDiff(diff);
       let phxChildrenAdded = false;
-      if (this.rendered.isComponentOnlyDiff(diff)) {
-        this.liveSocket.time("component patch complete", () => {
-          const parentCids = dom_default.findExistingParentCIDs(
-            this.id,
-            this.rendered.componentCIDs(diff)
-          );
-          parentCids.forEach((parentCID) => {
-            if (this.componentPatch(
-              this.rendered.getComponent(diff, parentCID),
-              parentCID
-            )) {
-              phxChildrenAdded = true;
+      this.withDiscardBatch(true, () => {
+        if (this.rendered.isComponentOnlyDiff(diff)) {
+          this.liveSocket.time("component patch complete", () => {
+            const cids = this.rendered.componentCIDs(diff);
+            const { targets, absent } = this.resolveComponentTargets(cids);
+            targets.forEach(({ cid, inPending, liveEl }) => {
+              if (inPending) {
+                this.patchPendingComponent(cid, inPending.replace);
+              } else if (liveEl) {
+                const lock = this.pendingPatch.lockedAncestor(
+                  liveEl,
+                  null,
+                  false
+                );
+                if (lock) {
+                  if (this.pendingPatch.isProtectedInLockedAncestor(liveEl, lock)) {
+                    this.holdComponentPatch(cid, liveEl);
+                  } else {
+                    this.rendered.resetRender(cid);
+                  }
+                } else if (this.componentPatch(
+                  this.rendered.getComponent(diff, cid),
+                  cid
+                )) {
+                  phxChildrenAdded = true;
+                }
+              }
+            });
+            if (absent.length > 0) {
+              this.maybePushComponentsDestroyed(absent);
             }
           });
-        });
-      } else if (!isEmpty(diff)) {
-        this.liveSocket.time("full patch complete", () => {
-          const [html, streams] = this.renderContainer(diff, "update");
-          const patch = new DOMPatch(this, this.el, html, streams, null);
-          phxChildrenAdded = this.performPatch(patch, true);
-        });
+        } else if (!isEmpty(diff)) {
+          this.liveSocket.time("full patch complete", () => {
+            const [html, streams] = this.renderContainer(diff, "update");
+            const patch = new DOMPatch(this, this.el, html, streams, null);
+            phxChildrenAdded = this.performPatch(patch, true);
+          });
+        }
+      });
+      if (this.pendingPatch.patches.size > 0) {
+        this.withDiscardBatch(true, () => this.flushPending());
       }
       this.liveSocket.dispatchEvents(events);
       if (phxChildrenAdded) {
         this.joinNewChildren();
       }
       return true;
+    }
+    /**
+     * Resolves targeted component-only diff CIDs across both the live DOM and
+     * `pendingPatch` trees/streams, then filters out child CIDs whose parent CID
+     * is also being patched (so each subtree is only patched once).
+     *
+     * Priority order for a CID:
+     *  1. Unlocked live DOM element (`!lockedAncestor`) -> patch live DOM directly.
+     *  2. Element inside a pending patch or queued stream (`pendingPatch.findComponent`)
+     *     -> update every pending copy in place (even if the component also still
+     *     exists on the frozen live DOM inside a locked ancestor).
+     *  3. Live element inside a locked ancestor not found in pending -> caller
+     *     checks `isProtectedInLockedAncestor` to either hold or drop+resetRender.
+     *  4. Neither live nor pending -> genuinely absent, report destroyed.
+     */
+    resolveComponentTargets(cids) {
+      const found = /* @__PURE__ */ new Map();
+      const absent = [];
+      for (const cid of cids) {
+        const liveEl = this.findComponent(cid);
+        if (liveEl && !this.pendingPatch.lockedAncestor(liveEl, null, false)) {
+          found.set(cid, { cid, el: liveEl, inPending: null, liveEl });
+          continue;
+        }
+        const inPending = this.pendingPatch.findComponent(cid);
+        if (inPending) {
+          found.set(cid, { cid, el: inPending.el, inPending, liveEl: null });
+          continue;
+        }
+        if (liveEl) {
+          found.set(cid, { cid, el: liveEl, inPending: null, liveEl });
+        } else {
+          absent.push(cid);
+        }
+      }
+      const childCids = /* @__PURE__ */ new Set();
+      const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+      found.forEach(({ cid, el }) => {
+        this.pendingPatch.all(el, selector).forEach((child) => {
+          if (child === el)
+            return;
+          const childCid = parseInt(child.getAttribute(PHX_COMPONENT), 10);
+          if (childCid !== cid)
+            childCids.add(childCid);
+        });
+      });
+      const targets = [];
+      found.forEach((entry, cid) => {
+        if (!childCids.has(cid))
+          targets.push(entry);
+      });
+      return {
+        targets,
+        absent: absent.filter((cid) => !childCids.has(cid))
+      };
+    }
+    renderPendingComponent(cid) {
+      const { buffer: html, streams } = this.rendered.componentToString(cid);
+      const tpl = document.createElement("template");
+      tpl.innerHTML = html.trim();
+      const toEl = tpl.content.firstElementChild;
+      if (!toEl)
+        return null;
+      const { byContainer } = this.pendingPatch.extractStreams(toEl, streams);
+      byContainer.forEach((ops, containerId) => {
+        ops.forEach((op) => this.pendingPatch.queueStream(containerId, op));
+      });
+      return toEl;
+    }
+    patchPendingComponent(cid, replace) {
+      const toEl = this.renderPendingComponent(cid);
+      if (toEl)
+        replace(toEl);
+    }
+    holdComponentPatch(cid, liveEl) {
+      const toEl = this.renderPendingComponent(cid);
+      if (toEl)
+        this.pendingPatch.hold(liveEl, toEl);
     }
     renderContainer(diff, kind) {
       return this.liveSocket.time(`toString diff (${kind})`, () => {
@@ -5825,10 +7159,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             if (resp.diff) {
               this.liveSocket.requestDOMUpdate(() => {
                 this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
-                  if (ref !== null) {
-                    this.undoRefs(ref, payload.event);
-                  }
-                  this.update(diff, events);
+                  const afterUndo = ref !== null ? this.releaseRefs(ref, payload.event) : null;
+                  this.withDiscardBatch(true, () => {
+                    this.update(diff, []);
+                    afterUndo == null ? void 0 : afterUndo.flush();
+                  });
+                  afterUndo == null ? void 0 : afterUndo.emitEvents();
+                  this.liveSocket.dispatchEvents(events);
                   finish(reply);
                 });
               });
@@ -5875,44 +7212,148 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         });
       });
     }
-    undoRefs(ref, phxEvent, onlyEls) {
+    undoRefs(ref, phxEvent, onlyEls, onReply) {
       if (!this.isConnected()) {
         return;
       }
+      const afterUndo = this.releaseRefs(ref, phxEvent, onlyEls);
+      this.withDiscardBatch(true, () => {
+        if (onReply)
+          onReply();
+        afterUndo.flush();
+      });
+      afterUndo.emitEvents();
+    }
+    releaseRefs(ref, phxEvent, onlyEls) {
+      const undoEvents = [];
+      const affectedViews = /* @__PURE__ */ new Set([this]);
+      if (!this.isConnected()) {
+        return { flush: () => {
+        }, emitEvents: () => {
+        } };
+      }
       const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
+      const matches = /* @__PURE__ */ new Set();
+      const collect = (root) => {
+        dom_default.all(root, selector, (el) => matches.add(el));
+      };
+      collect(document);
+      this.allTreeViews().forEach((view) => {
+        view.pendingPatch.findInParked(selector).forEach((el) => matches.add(el));
+      });
+      const releaseEl = (el) => {
+        const elRef = new ElementRef(el);
+        const unlocked = elRef.maybeUndo(
+          ref,
+          phxEvent,
+          (dispatch) => undoEvents.push(dispatch)
+        );
+        if (unlocked) {
+          const owner = this.ownerView(el);
+          if (owner)
+            affectedViews.add(owner);
+        }
+      };
       if (onlyEls) {
-        onlyEls = new Set(onlyEls);
-        dom_default.all(document, selector, (parent) => {
-          if (onlyEls && !onlyEls.has(parent)) {
+        const onlySet = new Set(onlyEls);
+        matches.forEach((parent) => {
+          if (!onlySet.has(parent))
             return;
-          }
-          dom_default.all(
-            parent,
-            selector,
-            (child) => this.undoElRef(child, ref, phxEvent)
-          );
-          this.undoElRef(parent, ref, phxEvent);
+          dom_default.all(parent, selector, (child) => releaseEl(child));
+          releaseEl(parent);
         });
       } else {
-        dom_default.all(document, selector, (el) => this.undoElRef(el, ref, phxEvent));
+        matches.forEach((el) => releaseEl(el));
+      }
+      return {
+        flush: () => {
+          affectedViews.forEach((view) => view.flushPending(ref));
+        },
+        emitEvents: () => {
+          undoEvents.forEach((fn) => fn());
+        }
+      };
+    }
+    /**
+     * Flushes all pending patches and queued streams that are no longer blocked
+     * by any active lock (or whose lock is undone by `undoRef`).
+     *
+     * Runs in a loop because flushing an outer pending patch can restore a
+     * previously parked element or move a child out of a locked region, which
+     * makes additional pending patches or streams eligible to flush in the next
+     * iteration.
+     */
+    flushPending(undoRef = null) {
+      if (this.pendingPatch.isEmpty())
+        return;
+      let phxChildrenAdded = false;
+      let progressed = true;
+      while (progressed) {
+        progressed = false;
+        const ready = this.pendingPatch.readyPatches(undoRef);
+        for (const el of ready) {
+          if (!el.isConnected)
+            continue;
+          if (this.pendingPatch.lockedAncestor(el, undoRef, true))
+            continue;
+          const pending = this.pendingPatch.take(el);
+          if (!pending)
+            continue;
+          const patch = new DOMPatch(this, el, pending, /* @__PURE__ */ new Set(), null, {
+            undoRef: undoRef != null ? undoRef : void 0,
+            withChildren: el !== this.el
+          });
+          if (this.performPatch(patch, true)) {
+            phxChildrenAdded = true;
+          }
+          progressed = true;
+        }
+        if (this.hasUnlockedPendingStream(undoRef)) {
+          const patch = new DOMPatch(this, this.el, "", /* @__PURE__ */ new Set(), null, {
+            undoRef: undoRef != null ? undoRef : void 0,
+            streamsOnly: true
+          });
+          if (this.performPatch(patch, true)) {
+            phxChildrenAdded = true;
+          }
+          progressed = true;
+        }
+      }
+      if (phxChildrenAdded) {
+        this.joinNewChildren();
       }
     }
-    undoElRef(el, ref, phxEvent) {
-      const elRef = new ElementRef(el);
-      elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
-        const patch = new DOMPatch(this, el, clonedTree, /* @__PURE__ */ new Set(), null, {
-          undoRef: ref
-        });
-        const phxChildrenAdded = this.performPatch(patch, true);
-        dom_default.all(
-          el,
-          `[${PHX_REF_SRC}="${this.refSrc()}"]`,
-          (child) => this.undoElRef(child, ref, phxEvent)
-        );
-        if (phxChildrenAdded) {
-          this.joinNewChildren();
+    hasUnlockedPendingStream(undoRef) {
+      if (this.pendingPatch.streams.size === 0)
+        return false;
+      for (const containerId of this.pendingPatch.streams.keys()) {
+        const liveContainer = document.getElementById(containerId) || (!this.el.isConnected ? this.el.querySelector(`#${CSS.escape(containerId)}`) : null);
+        if (liveContainer && this.ownsElement(liveContainer) && !this.pendingPatch.lockedAncestor(liveContainer, undoRef, true)) {
+          return true;
         }
-      });
+      }
+      return false;
+    }
+    ownerView(el) {
+      const portal = el.getAttribute(PHX_TELEPORTED_REF);
+      if (portal) {
+        const portalViewEl = document.getElementById(portal);
+        if (portalViewEl)
+          return dom_default.private(portalViewEl, "view") || null;
+      }
+      return _View.closestView(el);
+    }
+    allTreeViews() {
+      const views = [this.root];
+      const children = this.root.children;
+      if (children) {
+        for (const parentId in children) {
+          for (const childId in children[parentId]) {
+            views.push(children[parentId][childId]);
+          }
+        }
+      }
+      return views;
     }
     refSrc() {
       return this.el.id;
@@ -6810,20 +8251,12 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         return acc;
       }, /* @__PURE__ */ Object.create(null));
     }
-    // Whether the component is on the page or in the clone that collects the
-    // updates for a locked element. Clones can be nested.
-    findComponentOrClone(cid, root = document) {
-      if (dom_default.findComponent(this.id, cid, root))
-        return true;
-      return dom_default.all(root, `[${PHX_REF_LOCK}]`).some((lock) => {
-        const clone2 = dom_default.private(lock, PHX_REF_LOCK);
-        const owned = root !== document || this.ownsElement(lock);
-        return clone2 && owned && this.findComponentOrClone(cid, clone2);
-      });
+    hasComponent(cid) {
+      return this.findComponent(cid) !== null || this.pendingPatch.hasComponent(cid);
     }
     maybePushComponentsDestroyed(destroyedCIDs) {
       let willDestroyCIDs = destroyedCIDs.filter((cid) => {
-        return dom_default.findComponent(this.id, cid) === null;
+        return !this.hasComponent(cid);
       });
       const onError = (result, cids) => {
         if (!this.isDestroyed()) {
@@ -6851,7 +8284,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           if (result.type === "ok") {
             this.liveSocket.requestDOMUpdate(() => {
               let completelyDestroyCIDs = takeLatest().filter((cid) => {
-                return !this.findComponentOrClone(cid);
+                return !this.hasComponent(cid);
               });
               if (completelyDestroyCIDs.length > 0) {
                 this.pushWithReply(null, "cids_destroyed", {

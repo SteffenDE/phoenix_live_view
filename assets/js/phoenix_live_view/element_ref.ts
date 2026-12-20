@@ -46,7 +46,16 @@ export default class ElementRef {
 
   // public
 
-  maybeUndo(ref, phxEvent, eachCloneCallback) {
+  // Removes lock/loading attributes and restores disabled/loading inputs when
+  // `ref` resolves this element's lock/loading ref.
+  //
+  // Why `deferEvent`? `View.releaseRefs` unlocks all matching elements *before*
+  // applying the reply diff and flushing `PendingPatch`, so the DOM patch sees
+  // the unlocked state in a single step. Custom events (`phx:undo-lock:*` and
+  // `phx:undo-loading:*`) are collected via `deferEvent` and dispatched *after*
+  // patching finishes so listeners (and re-entrant handlers) observe the final
+  // patched DOM rather than the stale pre-unlock DOM.
+  maybeUndo(ref, phxEvent, deferEvent?: (dispatch: () => void) => void): boolean {
     if (!this.isWithin(ref)) {
       // we cannot undo the lock / loading now, as there is a newer one already set;
       // we need to store the original ref we tried to send the undo event later
@@ -54,33 +63,40 @@ export default class ElementRef {
         pendingRefs.push(ref);
         return pendingRefs;
       });
-      return;
+      return false;
     }
 
-    // undo locks and apply clones
-    this.undoLocks(ref, phxEvent, eachCloneCallback);
+    const emit = (name: string, detailRef: number) => {
+      const dispatch = () =>
+        this.el.dispatchEvent(
+          new CustomEvent(name, {
+            detail: { ref: detailRef, event: phxEvent },
+            bubbles: true,
+            cancelable: false,
+          }),
+        );
+      if (deferEvent) {
+        deferEvent(dispatch);
+      } else {
+        dispatch();
+      }
+    };
+
+    // undo locks
+    const unlocked = this.undoLocks(ref, emit);
 
     // undo loading states
-    this.undoLoading(ref, phxEvent);
+    this.undoLoading(ref, emit);
 
     // ensure undo events are fired for pending refs that
     // are resolved by the current ref, otherwise we'd leak event listeners
     DOM.updatePrivate(this.el, PHX_PENDING_REFS, [], (pendingRefs) => {
       return pendingRefs.filter((pendingRef) => {
-        let opts = {
-          detail: { ref: pendingRef, event: phxEvent },
-          bubbles: true,
-          cancelable: false,
-        };
         if (this.loadingRef && this.loadingRef > pendingRef) {
-          this.el.dispatchEvent(
-            new CustomEvent(`phx:undo-loading:${pendingRef}`, opts),
-          );
+          emit(`phx:undo-loading:${pendingRef}`, pendingRef);
         }
         if (this.lockRef && this.lockRef > pendingRef) {
-          this.el.dispatchEvent(
-            new CustomEvent(`phx:undo-lock:${pendingRef}`, opts),
-          );
+          emit(`phx:undo-lock:${pendingRef}`, pendingRef);
         }
         return pendingRef > ref;
       });
@@ -90,6 +106,8 @@ export default class ElementRef {
     if (this.isFullyResolvedBy(ref)) {
       this.el.removeAttribute(PHX_REF_SRC);
     }
+
+    return unlocked;
   }
 
   // private
@@ -103,35 +121,17 @@ export default class ElementRef {
     );
   }
 
-  // Check for cloned PHX_REF_LOCK element that has been morphed behind
-  // the scenes while this element was locked in the DOM.
-  // When we apply the cloned tree to the active DOM element, we must
-  //
-  //   1. execute pending mounted hooks for nodes now in the DOM
-  //   2. undo any ref inside the cloned tree that has since been ack'd
-  private undoLocks(ref, phxEvent, eachCloneCallback) {
+  private undoLocks(ref, emit: (name: string, detailRef: number) => void): boolean {
     if (!this.isLockUndoneBy(ref)) {
-      return;
+      return false;
     }
 
-    const clonedTree = DOM.private(this.el, PHX_REF_LOCK);
-    if (clonedTree) {
-      eachCloneCallback(clonedTree);
-      DOM.deletePrivate(this.el, PHX_REF_LOCK);
-    }
     this.el.removeAttribute(PHX_REF_LOCK);
-
-    const opts = {
-      detail: { ref: ref, event: phxEvent },
-      bubbles: true,
-      cancelable: false,
-    };
-    this.el.dispatchEvent(
-      new CustomEvent(`phx:undo-lock:${this.lockRef}`, opts),
-    );
+    emit(`phx:undo-lock:${this.lockRef}`, ref);
+    return true;
   }
 
-  private undoLoading(ref, phxEvent) {
+  private undoLoading(ref, emit: (name: string, detailRef: number) => void) {
     if (!this.isLoadingUndoneBy(ref)) {
       if (
         this.canUndoLoading(ref) &&
@@ -162,14 +162,7 @@ export default class ElementRef {
         this.el.removeAttribute(PHX_DISABLE_WITH_RESTORE);
       }
 
-      const opts = {
-        detail: { ref: ref, event: phxEvent },
-        bubbles: true,
-        cancelable: false,
-      };
-      this.el.dispatchEvent(
-        new CustomEvent(`phx:undo-loading:${this.loadingRef}`, opts),
-      );
+      emit(`phx:undo-loading:${this.loadingRef}`, ref);
     }
 
     // remove classes

@@ -24,6 +24,7 @@ import {
   PHX_REF_LOADING,
   PHX_REF_SRC,
   PHX_REF_LOCK,
+  PHX_MAGIC_ID,
   PHX_ROOT_ID,
   PHX_SESSION,
   PHX_STATIC,
@@ -65,6 +66,7 @@ import Browser from "./browser";
 import DOM, { FormInputLike, QueryableNode } from "./dom";
 import ElementRef from "./element_ref";
 import DOMPatch from "./dom_patch";
+import PendingPatch from "./pending_patch";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
 import Rendered from "./rendered";
@@ -110,6 +112,14 @@ export default class View {
   private loaderTimer: ReturnType<typeof setTimeout> | null;
   private disconnectedTimer: ReturnType<typeof setTimeout> | null;
   private pendingDiffs: { diff: any; events: any; joinCount: number }[];
+  /** @internal */
+  pendingPatch: PendingPatch;
+  private discardBatch: {
+    removed: Set<Element>;
+    restorable: Map<string, Element>;
+    replacedPending: Element[];
+    pruneCids: boolean;
+  } | null = null;
   private redirect: boolean;
   private href: string | null;
   private joinCount: number;
@@ -180,6 +190,7 @@ export default class View {
      */
     this.disconnectedTimer = null;
     this.pendingDiffs = [];
+    this.pendingPatch = new PendingPatch(this, this.binding(PHX_UPDATE));
     this.pendingForms = new Set();
     this.activeUploaders = new Set();
     this.destroyReports = new Map();
@@ -270,6 +281,7 @@ export default class View {
     this.destroyed = true;
     this.activeUploaders.forEach((uploader) => uploader.cancel());
     this.activeUploaders.clear();
+    this.pendingPatch.clear();
     DOM.deletePrivate(this.el, "view");
     delete this.root.children![this.id];
     if (this.parent) {
@@ -527,6 +539,11 @@ export default class View {
       el.removeAttribute(PHX_REF_SRC);
       el.removeAttribute(PHX_REF_LOCK);
     });
+    const parked = Array.from(new Set(this.pendingPatch.parked.values()));
+    this.pendingPatch.clear();
+    if (parked.length > 0) {
+      this.finalizeRemoved(parked, false);
+    }
   }
 
   onJoinComplete({ live_patch }, html, streams, events) {
@@ -760,18 +777,218 @@ export default class View {
 
     patch.afterDiscarded((el) => {
       if (el.nodeType === Node.ELEMENT_NODE) {
-        removedEls.push(el);
+        if (this.discardBatch) {
+          this.discardBatch.removed.add(el as Element);
+          this.indexRestorable(el as Element);
+        } else {
+          removedEls.push(el);
+        }
       }
     });
 
     patch.afterTransitionsDiscarded((els) =>
-      this.afterElementsRemoved(els, pruneCids),
+      this.finalizeRemoved(els, pruneCids),
     );
-    patch.perform(isJoinPatch);
-    this.afterElementsRemoved(removedEls, pruneCids);
+    this.withDiscardBatch(pruneCids, () => {
+      patch.perform(isJoinPatch);
+    });
+    if (removedEls.length > 0) {
+      this.finalizeRemoved(removedEls, pruneCids);
+    }
 
     this.liveSocket.triggerDOM("onPatchEnd", [patch.targetContainer]);
     return phxChildrenAdded;
+  }
+
+  /**
+   * Batches DOM removals across one or more `DOMPatch` runs (including nested
+   * unlocks or reply + flush pairs) so elements moving into a locked region or
+   * across component/stream boundaries are parked instead of destroyed.
+   *
+   * Imagine the following DOM and sequence of events:
+   *   `<div id="open"><div id="item" phx-hook="H">hello</div></div>`
+   *   `<div id="locked" data-phx-ref-lock="1"></div>`
+   *   1. A diff moves `#item` from `#open` into `#locked`.
+   *   2. Morphdom patches `#open` first and discards `#item` (putting it in
+   *      `batch.removed` instead of running hook `destroyed()` immediately).
+   *   3. Morphdom then hits `#locked` and holds `#locked`'s `toEl` (which
+   *      contains `<div id="item">`) in `pendingPatch.patches`.
+   *   4. When `withDiscardBatch` finishes in `finally`:
+   *      - `reachablePending()` collects all IDs/magicIds referenced by live
+   *        pending patches and queued streams (`refs` includes `"item"`).
+   *      - `#item` is parked off-DOM (`pendingPatch.parkReferenced`) instead of
+   *        destroyed, keeping its hook/input/child-view state alive.
+   *      - Any genuinely removed elements not in `refs` are finalized now.
+   *      - Previously parked elements no longer in `refs` are GC'd.
+   *      - Any LiveComponent CIDs that only lived inside a replaced/dropped
+   *        pending tree have `rendered.resetRender(cid)` called (so a later
+   *        re-insertion won't emit `data-phx-skip` for a never-rendered state)
+   *        and are reported via `maybePushComponentsDestroyed`.
+   */
+  private withDiscardBatch<T>(pruneCids: boolean, fn: () => T): T {
+    if (this.discardBatch) {
+      if (pruneCids) this.discardBatch.pruneCids = true;
+      return fn();
+    }
+    const batch = {
+      removed: new Set<Element>(),
+      restorable: new Map<string, Element>(),
+      replacedPending: [] as Element[],
+      pruneCids,
+    };
+    this.discardBatch = batch;
+    try {
+      return fn();
+    } finally {
+      this.discardBatch = null;
+      const toDestroy: Element[] = [];
+      const hasPending =
+        this.pendingPatch.patches.size > 0 ||
+        this.pendingPatch.streams.size > 0;
+      const { refs, dropped } = hasPending
+        ? this.pendingPatch.reachablePending()
+        : { refs: new Set<string>(), dropped: [] as Element[] };
+      dropped.forEach((root) => batch.replacedPending.push(root));
+      batch.removed.forEach((el) => {
+        if (el.isConnected || this.pendingPatch.isInsideParked(el)) return;
+        if (refs.size > 0 && this.pendingPatch.parkReferenced(el, refs)) {
+          return;
+        }
+        toDestroy.push(el);
+      });
+      if (toDestroy.length > 0) {
+        this.finalizeRemoved(toDestroy, batch.pruneCids);
+      }
+      this.pendingPatch.gcParked((parkedEl) =>
+        this.finalizeRemoved([parkedEl], batch.pruneCids),
+      );
+      if (batch.pruneCids && batch.replacedPending.length > 0) {
+        const cids = new Set<number>();
+        batch.replacedPending.forEach((prev) =>
+          this.pendingPatch.componentCIDsIn(prev).forEach((cid) => cids.add(cid)),
+        );
+        if (cids.size > 0) {
+          cids.forEach((cid) => {
+            if (!this.pendingPatch.hasComponent(cid)) {
+              const live = this.findComponent(cid);
+              // If the component only survives on the page inside a locked
+              // ancestor that dropped it, reset change tracking so a later
+              // re-insertion renders its latest state instead of PHX_SKIP.
+              if (!live || this.pendingPatch.lockedAncestor(live, null, true)) {
+                this.rendered!.resetRender(cid);
+              }
+            }
+          });
+          this.maybePushComponentsDestroyed(Array.from(cids));
+        }
+      }
+    }
+  }
+
+  /** @internal */
+  trackReplacedPending(prev: Element) {
+    if (this.discardBatch) {
+      this.discardBatch.replacedPending.push(prev);
+    } else {
+      const cids = this.pendingPatch.componentCIDsIn(prev);
+      if (cids.length > 0) this.maybePushComponentsDestroyed(cids);
+    }
+  }
+
+  /** @internal */
+  stageRestorable(el: Element) {
+    if (this.discardBatch) {
+      this.discardBatch.removed.add(el);
+      this.indexRestorable(el);
+    }
+  }
+
+  private indexRestorable(root: Element) {
+    if (!this.discardBatch) return;
+    const indexEl = (el: Element) => {
+      const key = this.pendingPatch.keyOf(el);
+      if (key) this.discardBatch!.restorable.set(key, el);
+      const magic = el.getAttribute(PHX_MAGIC_ID);
+      if (magic && magic !== key) this.discardBatch!.restorable.set(magic, el);
+    };
+    indexEl(root);
+    DOM.all(root, `[id], [${PHX_MAGIC_ID}]`, indexEl);
+  }
+
+  /** @internal */
+  hasRestorables(): boolean {
+    return (
+      this.pendingPatch.parked.size > 0 ||
+      (this.discardBatch !== null && this.discardBatch.restorable.size > 0)
+    );
+  }
+
+  /** @internal */
+  takeRestorable(el: Element): Element | null {
+    if (this.discardBatch && this.discardBatch.restorable.size > 0) {
+      const key = this.pendingPatch.keyOf(el);
+      const magic = el.getAttribute(PHX_MAGIC_ID);
+      const found =
+        (key && this.discardBatch.restorable.get(key)) ||
+        (magic && this.discardBatch.restorable.get(magic)) ||
+        null;
+      if (found && !found.isConnected) {
+        for (const [k, v] of this.discardBatch.restorable) {
+          if (v === found) this.discardBatch.restorable.delete(k);
+        }
+        return found;
+      }
+    }
+    return this.pendingPatch.takeParked(el);
+  }
+
+  /** @internal */
+  findComponent(cid: number): Element | null {
+    return (
+      DOM.findComponent(this.id, cid) ||
+      (!this.el.isConnected ? DOM.findComponent(this.id, cid, this.el) : null)
+    );
+  }
+
+  /** @internal */
+  getComponent(cid: number): Element {
+    const el = this.findComponent(cid);
+    if (!el) {
+      throw new Error(
+        `no component found matching viewId ${this.id} and cid ${cid}`,
+      );
+    }
+    return el;
+  }
+
+  private finalizeRemoved(elements: Element[], pruneCids: boolean) {
+    const detached = elements.filter((el) => !el.isConnected);
+    if (detached.length === 0) return;
+    const droppedPendingCids: number[] = [];
+    detached.forEach((el) => {
+      // Collect any pending patches attached to this removed subtree (C4/C5).
+      for (const [liveEl, pendingTree] of Array.from(this.pendingPatch.patches)) {
+        if (liveEl === el || el.contains(liveEl)) {
+          this.pendingPatch.patches.delete(liveEl);
+          this.pendingPatch
+            .componentCIDsIn(pendingTree)
+            .forEach((cid) => droppedPendingCids.push(cid));
+        }
+      }
+      if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
+        this.liveSocket.destroyViewByEl(el);
+      }
+      DOM.findPhxChildren(el, this.id).forEach((child) =>
+        this.liveSocket.destroyViewByEl(child),
+      );
+      DOM.findPhxSticky(el).forEach((child) =>
+        this.liveSocket.destroyViewByEl(child),
+      );
+    });
+    this.afterElementsRemoved(detached, pruneCids);
+    if (pruneCids && droppedPendingCids.length > 0) {
+      this.maybePushComponentsDestroyed(droppedPendingCids);
+    }
   }
 
   afterElementsRemoved(elements, pruneCids) {
@@ -992,29 +1209,67 @@ export default class View {
     // When the diff only contains component diffs, then walk components
     // and patch only the parent component containers found in the diff.
     // Otherwise, patch entire LV container.
-    if (this.rendered!.isComponentOnlyDiff(diff)) {
-      this.liveSocket.time("component patch complete", () => {
-        const parentCids = DOM.findExistingParentCIDs(
-          this.id,
-          this.rendered!.componentCIDs(diff),
-        );
-        parentCids.forEach((parentCID) => {
-          if (
-            this.componentPatch(
-              this.rendered!.getComponent(diff, parentCID),
-              parentCID,
-            )
-          ) {
-            phxChildrenAdded = true;
+    this.withDiscardBatch(true, () => {
+      if (this.rendered!.isComponentOnlyDiff(diff)) {
+        this.liveSocket.time("component patch complete", () => {
+          const cids = this.rendered!.componentCIDs(diff);
+          const { targets, absent } = this.resolveComponentTargets(cids);
+          targets.forEach(({ cid, inPending, liveEl }) => {
+            if (inPending) {
+              this.patchPendingComponent(cid, inPending.replace);
+            } else if (liveEl) {
+              const lock = this.pendingPatch.lockedAncestor(
+                liveEl,
+                null,
+                false,
+              );
+              if (lock) {
+                if (
+                  this.pendingPatch.isProtectedInLockedAncestor(liveEl, lock)
+                ) {
+                  // `liveEl` is inside a locked ancestor, but shielded by a
+                  // stream, `phx-update="ignore"`, or `data-phx-skip` so it
+                  // didn't appear in `pendingPatch.patches.get(lock)`. Hold
+                  // this component's rendered `toEl` directly on `liveEl`.
+                  this.holdComponentPatch(cid, liveEl);
+                } else {
+                  // `liveEl` is still visible on the frozen DOM inside `lock`,
+                  // yet `pendingPatch.patches.get(lock)` does NOT contain `cid`
+                  // (an earlier diff removed it while `lock` was held). Drop
+                  // this diff — and crucially call `rendered.resetRender(cid)`!
+                  // Why? `Rendered.mergeDiff` already merged the diff into
+                  // `this.rendered`. If the server adds `cid` back before
+                  // `lock` unlocks without changing its assigns again, `Rendered`
+                  // would otherwise emit `data-phx-skip` and leave the stale
+                  // pre-lock DOM on screen (the original PR #4525 bug).
+                  this.rendered!.resetRender(cid);
+                }
+              } else if (
+                this.componentPatch(
+                  this.rendered!.getComponent(diff, cid),
+                  cid,
+                )
+              ) {
+                phxChildrenAdded = true;
+              }
+            }
+          });
+          if (absent.length > 0) {
+            this.maybePushComponentsDestroyed(absent);
           }
         });
-      });
-    } else if (!isEmpty(diff)) {
-      this.liveSocket.time("full patch complete", () => {
-        const [html, streams] = this.renderContainer(diff, "update");
-        const patch = new DOMPatch(this, this.el, html, streams, null);
-        phxChildrenAdded = this.performPatch(patch, true);
-      });
+      } else if (!isEmpty(diff)) {
+        this.liveSocket.time("full patch complete", () => {
+          const [html, streams] = this.renderContainer(diff, "update");
+          const patch = new DOMPatch(this, this.el, html, streams, null);
+          phxChildrenAdded = this.performPatch(patch, true);
+        });
+      }
+    });
+    // If a node with a pending patch moved out of a locked ancestor during
+    // this update, flush it now (after the discard batch parked moved nodes).
+    if (this.pendingPatch.patches.size > 0) {
+      this.withDiscardBatch(true, () => this.flushPending());
     }
 
     this.liveSocket.dispatchEvents(events);
@@ -1023,6 +1278,98 @@ export default class View {
     }
 
     return true;
+  }
+
+  /**
+   * Resolves targeted component-only diff CIDs across both the live DOM and
+   * `pendingPatch` trees/streams, then filters out child CIDs whose parent CID
+   * is also being patched (so each subtree is only patched once).
+   *
+   * Priority order for a CID:
+   *  1. Unlocked live DOM element (`!lockedAncestor`) -> patch live DOM directly.
+   *  2. Element inside a pending patch or queued stream (`pendingPatch.findComponent`)
+   *     -> update every pending copy in place (even if the component also still
+   *     exists on the frozen live DOM inside a locked ancestor).
+   *  3. Live element inside a locked ancestor not found in pending -> caller
+   *     checks `isProtectedInLockedAncestor` to either hold or drop+resetRender.
+   *  4. Neither live nor pending -> genuinely absent, report destroyed.
+   */
+  private resolveComponentTargets(cids: number[]) {
+    const found = new Map<
+      number,
+      {
+        cid: number;
+        el: Element;
+        inPending: { el: Element; replace: (next: Element) => void } | null;
+        liveEl: Element | null;
+      }
+    >();
+    const absent: number[] = [];
+
+    for (const cid of cids) {
+      const liveEl = this.findComponent(cid);
+      if (liveEl && !this.pendingPatch.lockedAncestor(liveEl, null, false)) {
+        found.set(cid, { cid, el: liveEl, inPending: null, liveEl });
+        continue;
+      }
+      const inPending = this.pendingPatch.findComponent(cid);
+      if (inPending) {
+        found.set(cid, { cid, el: inPending.el, inPending, liveEl: null });
+        continue;
+      }
+      if (liveEl) {
+        found.set(cid, { cid, el: liveEl, inPending: null, liveEl });
+      } else {
+        absent.push(cid);
+      }
+    }
+
+    const childCids = new Set<number>();
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    found.forEach(({ cid, el }) => {
+      this.pendingPatch.all(el, selector).forEach((child) => {
+        if (child === el) return;
+        const childCid = parseInt(child.getAttribute(PHX_COMPONENT)!, 10);
+        if (childCid !== cid) childCids.add(childCid);
+      });
+    });
+
+    const targets: Array<{
+      cid: number;
+      inPending: { el: Element; replace: (next: Element) => void } | null;
+      liveEl: Element | null;
+    }> = [];
+    found.forEach((entry, cid) => {
+      if (!childCids.has(cid)) targets.push(entry);
+    });
+
+    return {
+      targets,
+      absent: absent.filter((cid) => !childCids.has(cid)),
+    };
+  }
+
+  private renderPendingComponent(cid: number): Element | null {
+    const { buffer: html, streams } = this.rendered!.componentToString(cid);
+    const tpl = document.createElement("template");
+    tpl.innerHTML = html.trim();
+    const toEl = tpl.content.firstElementChild;
+    if (!toEl) return null;
+    const { byContainer } = this.pendingPatch.extractStreams(toEl, streams);
+    byContainer.forEach((ops, containerId) => {
+      ops.forEach((op) => this.pendingPatch.queueStream(containerId, op));
+    });
+    return toEl;
+  }
+
+  private patchPendingComponent(cid: number, replace: (next: Element) => void) {
+    const toEl = this.renderPendingComponent(cid);
+    if (toEl) replace(toEl);
+  }
+
+  private holdComponentPatch(cid: number, liveEl: Element) {
+    const toEl = this.renderPendingComponent(cid);
+    if (toEl) this.pendingPatch.hold(liveEl, toEl);
   }
 
   renderContainer(diff, kind) {
@@ -1544,10 +1891,23 @@ export default class View {
           if (resp.diff) {
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
-                if (ref !== null) {
-                  this.undoRefs(ref, payload.event);
-                }
-                this.update(diff, events);
+                // Single-step reply-with-diff:
+                // 1. Strip lock/loading attrs first (`releaseRefs`) without
+                //    flushing pending patches or dispatching undo events yet.
+                // 2. Apply the reply diff AND flush any remaining unlocked
+                //    pending patches inside one `withDiscardBatch` so elements
+                //    never flicker through an intermediate pre-reply state and
+                //    moved nodes can be restored across the two steps.
+                // 3. Dispatch deferred `phx:undo-lock` / `phx:undo-loading`
+                //    events and server events once the final DOM has settled.
+                const afterUndo =
+                  ref !== null ? this.releaseRefs(ref, payload.event) : null;
+                this.withDiscardBatch(true, () => {
+                  this.update(diff, []);
+                  afterUndo?.flush();
+                });
+                afterUndo?.emitEvents();
+                this.liveSocket.dispatchEvents(events);
                 finish(reply);
               });
             });
@@ -1595,46 +1955,154 @@ export default class View {
     });
   }
 
-  undoRefs(ref, phxEvent, onlyEls?) {
+  undoRefs(ref, phxEvent, onlyEls?, onReply?) {
     if (!this.isConnected()) {
       return;
     } // exit if external form triggered
+    const afterUndo = this.releaseRefs(ref, phxEvent, onlyEls);
+    this.withDiscardBatch(true, () => {
+      if (onReply) onReply();
+      afterUndo.flush();
+    });
+    afterUndo.emitEvents();
+  }
+
+  private releaseRefs(ref, phxEvent, onlyEls?) {
+    const undoEvents: Array<() => void> = [];
+    const affectedViews = new Set<View>([this]);
+    if (!this.isConnected()) {
+      return { flush: () => {}, emitEvents: () => {} };
+    }
     const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
+    const matches = new Set<Element>();
+    const collect = (root: Document | Element) => {
+      DOM.all(root, selector, (el) => matches.add(el));
+    };
+    collect(document);
+    // Also release refs on elements currently parked in any view of this tree.
+    this.allTreeViews().forEach((view) => {
+      view.pendingPatch
+        .findInParked(selector)
+        .forEach((el) => matches.add(el));
+    });
+
+    const releaseEl = (el: Element) => {
+      const elRef = new ElementRef(el);
+      const unlocked = elRef.maybeUndo(ref, phxEvent, (dispatch) =>
+        undoEvents.push(dispatch),
+      );
+      if (unlocked) {
+        const owner = this.ownerView(el);
+        if (owner) affectedViews.add(owner);
+      }
+    };
 
     if (onlyEls) {
-      onlyEls = new Set(onlyEls);
-      DOM.all(document, selector, (parent) => {
-        if (onlyEls && !onlyEls.has(parent)) {
-          return;
-        }
-        // undo any child refs within parent first
-        DOM.all(parent, selector, (child) =>
-          this.undoElRef(child, ref, phxEvent),
-        );
-        this.undoElRef(parent, ref, phxEvent);
+      const onlySet = new Set(onlyEls);
+      matches.forEach((parent) => {
+        if (!onlySet.has(parent)) return;
+        DOM.all(parent, selector, (child) => releaseEl(child));
+        releaseEl(parent);
       });
     } else {
-      DOM.all(document, selector, (el) => this.undoElRef(el, ref, phxEvent));
+      matches.forEach((el) => releaseEl(el));
+    }
+
+    return {
+      flush: () => {
+        affectedViews.forEach((view) => view.flushPending(ref));
+      },
+      emitEvents: () => {
+        undoEvents.forEach((fn) => fn());
+      },
+    };
+  }
+
+  /**
+   * Flushes all pending patches and queued streams that are no longer blocked
+   * by any active lock (or whose lock is undone by `undoRef`).
+   *
+   * Runs in a loop because flushing an outer pending patch can restore a
+   * previously parked element or move a child out of a locked region, which
+   * makes additional pending patches or streams eligible to flush in the next
+   * iteration.
+   */
+  flushPending(undoRef: number | null = null) {
+    if (this.pendingPatch.isEmpty()) return;
+    let phxChildrenAdded = false;
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      const ready = this.pendingPatch.readyPatches(undoRef);
+      for (const el of ready) {
+        if (!el.isConnected) continue;
+        if (this.pendingPatch.lockedAncestor(el, undoRef, true)) continue;
+        const pending = this.pendingPatch.take(el);
+        if (!pending) continue;
+        const patch = new DOMPatch(this, el, pending, new Set(), null, {
+          undoRef: undoRef ?? undefined,
+          withChildren: el !== this.el,
+        });
+        if (this.performPatch(patch, true)) {
+          phxChildrenAdded = true;
+        }
+        progressed = true;
+      }
+      if (this.hasUnlockedPendingStream(undoRef)) {
+        const patch = new DOMPatch(this, this.el, "", new Set(), null, {
+          undoRef: undoRef ?? undefined,
+          streamsOnly: true,
+        });
+        if (this.performPatch(patch, true)) {
+          phxChildrenAdded = true;
+        }
+        progressed = true;
+      }
+    }
+    if (phxChildrenAdded) {
+      this.joinNewChildren();
     }
   }
 
-  undoElRef(el, ref, phxEvent) {
-    const elRef = new ElementRef(el);
-
-    elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
-      // we need to perform a full patch on unlocked elements
-      // to perform all the necessary logic (like calling updated for hooks, etc.)
-      const patch = new DOMPatch(this, el, clonedTree, new Set(), null, {
-        undoRef: ref,
-      });
-      const phxChildrenAdded = this.performPatch(patch, true);
-      DOM.all(el, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (child) =>
-        this.undoElRef(child, ref, phxEvent),
-      );
-      if (phxChildrenAdded) {
-        this.joinNewChildren();
+  private hasUnlockedPendingStream(undoRef: number | null): boolean {
+    if (this.pendingPatch.streams.size === 0) return false;
+    for (const containerId of this.pendingPatch.streams.keys()) {
+      const liveContainer =
+        document.getElementById(containerId) ||
+        (!this.el.isConnected
+          ? this.el.querySelector(`#${CSS.escape(containerId)}`)
+          : null);
+      if (
+        liveContainer &&
+        this.ownsElement(liveContainer) &&
+        !this.pendingPatch.lockedAncestor(liveContainer, undoRef, true)
+      ) {
+        return true;
       }
-    });
+    }
+    return false;
+  }
+
+  private ownerView(el: Element): View | null {
+    const portal = el.getAttribute(PHX_TELEPORTED_REF);
+    if (portal) {
+      const portalViewEl = document.getElementById(portal);
+      if (portalViewEl) return DOM.private(portalViewEl, "view") || null;
+    }
+    return View.closestView(el);
+  }
+
+  private allTreeViews(): View[] {
+    const views: View[] = [this.root];
+    const children = this.root.children;
+    if (children) {
+      for (const parentId in children) {
+        for (const childId in children[parentId]) {
+          views.push(children[parentId][childId]);
+        }
+      }
+    }
+    return views;
   }
 
   refSrc() {
@@ -2793,24 +3261,15 @@ export default class View {
       }, Object.create(null));
   }
 
-  // Whether the component is on the page or in the clone that collects the
-  // updates for a locked element. Clones can be nested.
-  private findComponentOrClone(
-    cid: number,
-    root: Document | Element = document,
-  ): boolean {
-    if (DOM.findComponent(this.id, cid, root)) return true;
-    return DOM.all(root, `[${PHX_REF_LOCK}]`).some((lock) => {
-      const clone = DOM.private(lock, PHX_REF_LOCK);
-      // This view doesn't patch the clones of a parent LiveView (#4444).
-      const owned = root !== document || this.ownsElement(lock);
-      return clone && owned && this.findComponentOrClone(cid, clone);
-    });
+  private hasComponent(cid: number): boolean {
+    return (
+      this.findComponent(cid) !== null || this.pendingPatch.hasComponent(cid)
+    );
   }
 
   maybePushComponentsDestroyed(destroyedCIDs) {
     let willDestroyCIDs = destroyedCIDs.filter((cid) => {
-      return DOM.findComponent(this.id, cid) === null;
+      return !this.hasComponent(cid);
     });
 
     const onError = (result, cids) => {
@@ -2858,7 +3317,7 @@ export default class View {
             // A component can also be in the clone of a locked element, which
             // replaces the element when the lock is released (#4546).
             let completelyDestroyCIDs = takeLatest().filter((cid) => {
-              return !this.findComponentOrClone(cid);
+              return !this.hasComponent(cid);
             });
 
             if (completelyDestroyCIDs.length > 0) {
