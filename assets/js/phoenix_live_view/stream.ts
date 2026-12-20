@@ -182,18 +182,23 @@ export function simulateStream(
     }
   };
 
+  // Pass 1: apply all resets and ref-scoped deletes before any inserts.
+  // Because `extractStreams` deduplicates `(container, ref)`, each op in `ops`
+  // belongs to a distinct stream ref. Running outgoing resets/deletes first
+  // guarantees cross-ref transfers in a shared container work regardless of
+  // comprehension template order (destination-first or source-first).
+  const prevIdsByOp = new Map<StreamOp, Set<string>>();
+  const multiOp = ops.length > 1;
   for (const op of ops) {
-    let prevIds: Set<string> | null = null;
     if (op.reset) {
-      flushFront();
       if (op.ref === "") {
-        prevIds = new Set(ids);
+        prevIdsByOp.set(op, new Set(ids));
         ids = [];
         idSet.clear();
         touched.clear();
         refById.clear();
       } else {
-        prevIds = new Set<string>();
+        const prevIds = new Set<string>();
         const kept: string[] = [];
         for (const id of ids) {
           if (refById.get(id) === op.ref) {
@@ -205,19 +210,34 @@ export function simulateStream(
             kept.push(id);
           }
         }
+        prevIdsByOp.set(op, prevIds);
         ids = kept;
       }
     }
     if (op.deleteIds.length > 0) {
-      flushFront();
       const del = new Set(op.deleteIds);
-      ids = ids.filter((id) => !del.has(id));
-      del.forEach((id) => {
-        idSet.delete(id);
-        touched.delete(id);
-        refById.delete(id);
-      });
+      const kept: string[] = [];
+      for (const id of ids) {
+        const ownedByOp =
+          !multiOp ||
+          op.ref === "" ||
+          !refById.has(id) ||
+          refById.get(id) === op.ref;
+        if (del.has(id) && ownedByOp) {
+          idSet.delete(id);
+          touched.delete(id);
+          refById.delete(id);
+        } else {
+          kept.push(id);
+        }
+      }
+      ids = kept;
     }
+  }
+
+  // Pass 2: apply all inserts, limits, and `repositioned` tracking.
+  for (const op of ops) {
+    const prevIds = prevIdsByOp.get(op) || null;
     op.items.forEach((el, id) => items.set(id, el));
     for (const { id, at, limit, updateOnly } of op.inserts) {
       if (idSet.has(id)) {

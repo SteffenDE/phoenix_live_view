@@ -172,13 +172,22 @@ export default class ClonePatch {
   // remove what it deleted. Client code can reorder the other items and add elements.
   private patchStream(onPage: Element, children: Node[]) {
     const isUsed = new Set(children);
-    const others = `:scope > :not([${PHX_STREAM_REF}])`;
-    let firstOther: Node | null | undefined = undefined;
+    // Anchor appends before trailing non-stream children only (e.g. an
+    // empty-state row after all stream items), matching `applyStream` so
+    // client-inserted nodes between stream rows do not pull appends ahead (R2-1).
+    let firstTrailingOther: Node | null | undefined = undefined;
     const getFirstOther = () => {
-      if (firstOther === undefined) {
-        firstOther = onPage.querySelector(others);
+      if (firstTrailingOther === undefined) {
+        firstTrailingOther = null;
+        for (
+          let c = onPage.lastElementChild;
+          c && !c.hasAttribute(PHX_STREAM_REF);
+          c = c.previousElementSibling
+        ) {
+          firstTrailingOther = c;
+        }
       }
-      return firstOther;
+      return firstTrailingOther;
     };
 
     let next: Node | null = null;
@@ -252,7 +261,12 @@ export default class ClonePatch {
 
   /** Returns the up-to-date node for the page. */
   private place(node: Node): Node {
-    const existing = this.clone.onPage(node) || this.clone.adopt(node);
+    let existing = this.clone.onPage(node);
+    // Do not reuse a live element that is already fading out from an earlier diff.
+    if (existing && DOM.private(existing, "removing") === this.view.id) {
+      existing = undefined;
+    }
+    existing = existing || this.clone.adopt(node) || undefined;
     if (existing) {
       // only adopted elements were visited just now
       if (this.clone.visited.has(node)) this.changes.add(node);

@@ -35,6 +35,11 @@ import ClonePatch from "./clone_patch";
 import type ComponentPlaces from "./component_places";
 
 type Stream = Set<any>;
+export type StreamTransferState = {
+  pendingRemoves: Element[];
+  streamRestorables: Map<string, Element>;
+  deferredStreamDiscards: Element[];
+};
 type MorphdomOptions = Parameters<typeof morphdom>[2] & {
   // morphdom's types are outdated
   onBeforeElUpdated: (fromEl: Element, toEl: Element) => boolean | Element;
@@ -56,7 +61,7 @@ export default class DOMPatch {
   private streamInserts: Record<string, any>;
   private targetCID: number | null;
   private pendingRemoves: Element[];
-  private deferPendingRemoves: boolean;
+  private streamTransfer: StreamTransferState | null;
   private phxRemove: string;
   private targetContainer: Element;
   private beforeUpdatedCallbacks: BeforeUpdatedCallback[];
@@ -83,7 +88,7 @@ export default class DOMPatch {
       clone?: ViewClone;
       isFromClone?: boolean;
       places?: ComponentPlaces;
-      pendingRemoves?: Element[];
+      streamTransfer?: StreamTransferState;
     } = {},
   ) {
     this.view = view;
@@ -94,8 +99,8 @@ export default class DOMPatch {
     this.streams = streams;
     this.streamInserts = {};
     this.targetCID = targetCID;
-    this.pendingRemoves = opts.pendingRemoves ?? [];
-    this.deferPendingRemoves = opts.pendingRemoves !== undefined;
+    this.streamTransfer = opts.streamTransfer ?? null;
+    this.pendingRemoves = this.streamTransfer?.pendingRemoves ?? [];
     this.phxRemove = this.liveSocket.binding("remove");
     // If we patch a component, we always pass a string
     this.clone = opts.clone ?? null;
@@ -192,9 +197,19 @@ export default class DOMPatch {
     const reused = new Map<Element, Array<[existing: Element, to: Element]>>();
     const afterMorph: Array<() => void> = [];
     const restoredNodes = new WeakSet<Node>();
-    const streamRestorables = new Map<string, Element>();
-    const deferredStreamDiscards: Array<Element> = [];
+    const streamRestorables =
+      this.streamTransfer?.streamRestorables ?? new Map<string, Element>();
+    const deferredStreamDiscards =
+      this.streamTransfer?.deferredStreamDiscards ?? [];
     const ignoredContainers = new Set<Element>();
+
+    const discardUnmountedItem = (itemEl: Element) => {
+      if (this.places) {
+        this.places.discardUnmounted(itemEl);
+      } else {
+        this.trackAfterDiscarded(itemEl);
+      }
+    };
 
     // Only cancel pending removals that were queued during THIS diff (whose
     // transitions have not started yet). An element already fading from an
@@ -250,7 +265,15 @@ export default class DOMPatch {
           (el.id && streamRestorables.get(el.id)) ||
           (magic && streamRestorables.get(magic)) ||
           null;
-        if (staged && !staged.parentElement) {
+        // Allow reclaiming descendants inside a detached row (e.g. a nested
+        // LiveView inside a removed section), while skipping anything already
+        // reattached to the live document or copy root (Codex R2 #4).
+        const isDetachedFromRoot = staged
+          ? clone
+            ? !clone.el.contains(staged)
+            : !staged.isConnected
+          : false;
+        if (staged && isDetachedFromRoot) {
           if (staged.id) streamRestorables.delete(staged.id);
           const stagedMagic = staged.getAttribute(PHX_MAGIC_ID);
           if (stagedMagic) streamRestorables.delete(stagedMagic);
@@ -267,7 +290,9 @@ export default class DOMPatch {
           return existing;
       }
       const cid = el.getAttribute(PHX_COMPONENT);
-      if (cid && el.getAttribute(PHX_VIEW_REF) === view.id) {
+      // When `this.places` is active, `places.take` above already checked its
+      // O(1) CID index; only fall back to `findComponent` when `places` is absent.
+      if (!this.places && cid && el.getAttribute(PHX_VIEW_REF) === view.id) {
         const existing = detached
           ? DOM.findComponent(view.id, parseInt(cid, 10), targetContainer)
           : clone
@@ -294,6 +319,7 @@ export default class DOMPatch {
 
       // phx-portal handling
       if (DOM.isPortalTemplate(el) && !isFromClone) {
+        clone?.invalidatePortals();
         portalCallbacks.push(() =>
           clone ? this.patchPortal(el, el, morph) : this.teleport(el, morph),
         );
@@ -726,7 +752,14 @@ export default class DOMPatch {
       for (const [id, child] of liveMap) {
         if (!finalSet.has(id)) {
           containerChanged = true;
-          clone?.visited.delete(child);
+          if (clone && clone.visited.size > 0) {
+            clone.visited.delete(child);
+            if (child.firstElementChild) {
+              for (const v of clone.visited) {
+                if (child.contains(v)) clone.visited.delete(v);
+              }
+            }
+          }
           if (!this.maybePendingRemove(child)) {
             const detachedSelf = this.places?.detach(child) ?? false;
             if (!detachedSelf) {
@@ -742,11 +775,7 @@ export default class DOMPatch {
       // if the same CID returns later its hooks must mount fresh - H4).
       for (const [id, itemEl] of items) {
         if (!finalSet.has(id)) {
-          if (this.places) {
-            this.places.discardUnmounted(itemEl);
-          } else {
-            this.trackAfterDiscarded(itemEl);
-          }
+          discardUnmountedItem(itemEl);
         }
       }
 
@@ -842,20 +871,25 @@ export default class DOMPatch {
             fragAdded.push(node);
           } else {
             flushFrag();
-            const shouldMove =
+            const wrongParent = node.parentElement !== liveContainer;
+            if (
               !existing ||
               repositioned.has(id) ||
               tagChanged ||
-              node.parentElement !== liveContainer;
-            if (shouldMove) {
+              wrongParent
+            ) {
               if (clone) {
                 clone.moved.add(node);
                 containerChanged = true;
               }
-              if (
-                node.parentElement !== liveContainer ||
-                node.nextElementSibling !== anchor
-              ) {
+              // Skip fading siblings when checking whether `node` is already
+              // right before `anchor`, so reset/reposition does not shift
+              // surviving rows behind them (R2-4).
+              let next = node.nextElementSibling;
+              while (next && DOM.private(next, "removing") === this.view.id) {
+                next = next.nextElementSibling;
+              }
+              if (wrongParent || next !== anchor) {
                 DOM.moveOrInsertBefore(liveContainer, node, anchor);
               }
             }
@@ -986,20 +1020,16 @@ export default class DOMPatch {
       // reaching the DOM).
       incomingStreams.forEach((ops) => {
         ops.forEach((op) => {
-          op.items.forEach((itemEl) => {
-            if (this.places) {
-              this.places.discardUnmounted(itemEl);
-            } else {
-              this.trackAfterDiscarded(itemEl);
-            }
-          });
+          op.items.forEach((itemEl) => discardUnmountedItem(itemEl));
         });
       });
 
-      for (const el of deferredStreamDiscards) {
-        if (!el.parentElement) {
-          if (!this.clone) DOMPatch.destroyChildViews(el, this.liveSocket);
-          this.trackAfterDiscarded(el);
+      if (!this.streamTransfer) {
+        for (const el of deferredStreamDiscards) {
+          if (!el.parentElement) {
+            if (!this.clone) DOMPatch.destroyChildViews(el, this.liveSocket);
+            this.trackAfterDiscarded(el);
+          }
         }
       }
     });
@@ -1038,7 +1068,7 @@ export default class DOMPatch {
     added.forEach((el) => this.trackAfterAdded(el));
     updates.forEach((el) => this.trackAfterUpdated(el));
 
-    if (!this.deferPendingRemoves) {
+    if (!this.streamTransfer) {
       this.transitionPendingRemoves();
     }
 
@@ -1147,6 +1177,11 @@ export default class DOMPatch {
     onDone: (els: Element[]) => void,
   ) {
     if (pendingRemoves.length === 0) return;
+    // Reset change-tracking (and drop any pendingRemoval copies) for components
+    // inside fading rows: because already-fading elements are not reused, a
+    // re-insert before the fade ends must render full HTML rather than a
+    // `data-phx-skip` shell (R2-2).
+    view.resetComponentRenders(pendingRemoves);
     const { liveSocket } = view;
     liveSocket.transitionRemoves(pendingRemoves, view, () => {
       const stillRemoving = pendingRemoves.filter(
@@ -1196,6 +1231,7 @@ export default class DOMPatch {
 
   // In the copy, the content of a portal stays in its template.
   private patchPortal(template, toTemplate, morph) {
+    this.clone?.invalidatePortals();
     const source = toTemplate.content.firstElementChild;
     if (!source || this.skipCIDSibling(source)) return;
     let target =

@@ -14,7 +14,15 @@ export default class ComponentPlaces {
     private view: View,
     private clone: ViewClone | null,
     private changedCIDs: Set<number>,
+    private pendingRemoves?: Element[],
   ) {}
+
+  private isAlreadyFading(el: Element): boolean {
+    return (
+      DOM.private(el, "removing") === this.view.id &&
+      !this.pendingRemoves?.includes(el)
+    );
+  }
 
   private get pending() {
     return (this.clone || this.view).pendingRemoval;
@@ -27,13 +35,16 @@ export default class ComponentPlaces {
         ? this.clone.all(this.selector)
         : DOM.all(document, this.selector);
       for (const el of components) {
+        if (this.isAlreadyFading(el)) continue;
         const id = this.cidOf(el)!;
         if (!this.index.has(id)) this.index.set(id, el);
       }
     }
-    return (
-      this.detached.get(cid) || this.index.get(cid) || this.pending.get(cid)
-    );
+    const candidate =
+      this.detached.get(cid) || this.index.get(cid) || this.pending.get(cid);
+    return candidate && !this.isAlreadyFading(candidate)
+      ? candidate
+      : undefined;
   }
 
   prepare(source: Element) {

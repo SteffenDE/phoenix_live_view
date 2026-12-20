@@ -35,6 +35,7 @@ export default class ViewClone {
   private links = new WeakMap<Node, Node>();
   private origins = new WeakMap<Node, Node>();
   private keys: Set<string> | null = null;
+  private portalRootsCache: DocumentFragment[] | null = null;
   // Inert counterparts of components waiting for a destruction reply.
   readonly pendingRemoval = new Map<number, Element>();
 
@@ -119,6 +120,11 @@ export default class ViewClone {
   startUpdate() {
     this.needsPatch = true;
     this.keys = null;
+    this.portalRootsCache = null;
+  }
+
+  invalidatePortals() {
+    this.portalRootsCache = null;
   }
 
   /** The copy and the content of its portals. */
@@ -133,13 +139,21 @@ export default class ViewClone {
   byId(id: string): Element | null {
     const direct = this.el.ownerDocument.getElementById(id);
     if (direct) return direct;
-    // Fast path: skip scanning for portal templates when none exist in the copy.
-    if (this.el.getElementsByTagName("template").length === 0) return null;
-    for (const root of this.roots()) {
-      if (root instanceof DocumentFragment) {
-        const el = root.getElementById(id);
-        if (el) return el;
+    // Cache portal fragments per update so ordinary non-portal <template> tags
+    // do not trigger a full DOM scan on every new stream row insert.
+    if (!this.portalRootsCache) {
+      this.portalRootsCache = [];
+      if (this.el.getElementsByTagName("template").length > 0) {
+        for (const root of this.roots()) {
+          if (root instanceof DocumentFragment) {
+            this.portalRootsCache.push(root);
+          }
+        }
       }
+    }
+    for (const frag of this.portalRootsCache) {
+      const el = frag.getElementById(id);
+      if (el) return el;
     }
     return null;
   }
@@ -194,6 +208,9 @@ export default class ViewClone {
    * element itself runs phx-remove. It keeps the rest of its content while it fades.
    */
   park(el: Element, isInside = false): boolean {
+    // An element already fading from an earlier diff must finish its transition
+    // rather than being parked/cut short when its ID is reinserted elsewhere (R2-5).
+    if (DOM.private(el, "removing") === this.view.id) return false;
     if (this.has(el)) {
       this.parked.set(ViewClone.keyOf(el)!, el);
       return true;

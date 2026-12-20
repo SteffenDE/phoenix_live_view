@@ -122,8 +122,8 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
   // moves from `#from` into a locked `#to` container. `#host` (and `#child`) is
   // parked off-DOM in `root.clone.parked` until `#to` unlocks.
   // While parked, `#child` receives either a component-only diff or a stream
-  // delete diff. Searching `this.el` when `!this.el.isConnected` ensures both
-  // updates apply to `#child` before `#to` unlocks (N20).
+  // delete diff. Deferring detached child LiveView diffs into `child.clone` and
+  // flushing them once `#to` unlocks ensures both updates apply cleanly (N20).
   test.each(["component", "delete"])(
     "a child LiveView receives a %s diff while its host is parked",
     (op) => {
@@ -505,4 +505,227 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
     expect(ids("list")).toEqual(["r1", "r2", "r3"]);
     expect(mounted).toEqual(["h2", "h3", "h1"]);
   });
+
+  // Codex R2 #1:
+  // Imagine a component CID 1 rendered inside an existing `phx-update="ignore"`
+  // region (so CID 1 is never mounted on the page, yet remains referenced at
+  // root dynamic `0` in `view.rendered`), alongside an unrelated counter `1`.
+  // Receiving `{ c: { 1: { 0: "edited" } } }` must NOT report CID 1 for
+  // destruction (it was never removed!), so a subsequent unrelated counter
+  // update `{ 1: "1" }` renders cleanly without throwing
+  // `Cannot continue render due to missing component: 1`.
+  test("Codex R2 #1: component-only edit for ignored-region component does not destroy it or break unrelated renders", () => {
+    update({
+      0: "",
+      1: "0",
+      s: ['<div id="ig" phx-update="ignore">', '</div><p id="count">', "</p>"],
+    });
+    update({
+      0: 1,
+      c: { 1: { 0: "init", r: 1, s: ['<p id="hidden">', "</p>"] } },
+    });
+    update({ c: { 1: { 0: "edited" } } });
+    expect(reports).toEqual([]);
+
+    update({ 1: "1" });
+    expect(by("count").textContent).toBe("1");
+  });
+
+  // Codex R2 #4 (both full-diff nested child view AND sibling component column):
+  // Imagine `#a` holds `<section id="i"><div id="kid" data-phx-session="s1" ...></div></section>`.
+  // In a single source-first diff, `#a` deletes `i` and `#b` inserts `j`
+  // containing the same child LiveView `#kid` (without a lock). Because
+  // `takeStreamRestorable` checks `!staged.isConnected` (allowing descendants
+  // inside detached rows), `#kid` keeps its exact DOM node and LiveView instance.
+  test("Codex R2 #4: unlocked source-first move across streams preserves nested LiveView instance", () => {
+    const kidHtml =
+      '<div id="kid" data-phx-session="s1" data-phx-parent-id="root" data-phx-root-id="root"></div>';
+    update({
+      0: {
+        k: { 0: { 0: "i" }, kc: 1 },
+        stream: ["0", [["i", -1, null, false]], []],
+        s: ['<section id="', `">${kidHtml}</section>`],
+      },
+      1: {
+        k: { kc: 0 },
+        stream: ["1", [], []],
+        s: ['<section id="', `">${kidHtml}</section>`],
+      },
+      s: [
+        '<div id="a" phx-update="stream">',
+        '</div><div id="b" phx-update="stream">',
+        "</div>",
+      ],
+    });
+    const kidEl = by("kid");
+    const kidView = socket.getViewByEl(kidEl)!;
+    expect(kidView.isDestroyed()).toBe(false);
+
+    update({
+      0: { k: { kc: 0 }, stream: ["0", [], ["i"]] },
+      1: {
+        k: { 0: { 0: "j" }, kc: 1 },
+        stream: ["1", [["j", -1, null, false]], []],
+      },
+    });
+    expect(ids("a")).toEqual([]);
+    expect(ids("b")).toEqual(["j"]);
+    expect(by("kid")).toBe(kidEl);
+    expect(kidView.isDestroyed()).toBe(false);
+    expect(socket.getViewByEl(by("kid"))).toBe(kidView);
+  });
+
+  // Codex R2 #4 (sibling component-only diff without phx-remove):
+  // Two LiveComponent stream columns (CID 1 and CID 2) move a hooked section
+  // wrapping a nested LiveView in one source-first component-only diff.
+  test("Codex R2 #4: sibling component-only diff transfer preserves row hook and child LiveView", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      RowHook: {
+        mounted() {
+          events.push("mounted");
+        },
+        destroyed() {
+          events.push("destroyed");
+        },
+      },
+    };
+    const kidHtml =
+      '<div id="kid" data-phx-session="s1" data-phx-parent-id="root" data-phx-root-id="root"></div>';
+    update({
+      0: 1,
+      1: 2,
+      s: ["", "", ""],
+      c: {
+        1: {
+          0: {
+            k: { 0: { 0: "i" }, kc: 1 },
+            stream: ["1-0", [["i", -1, null, false]], []],
+            s: ['<section id="', `" phx-hook="RowHook">${kidHtml}</section>`],
+          },
+          r: 1,
+          s: ['<div id="col1" phx-update="stream">', "</div>"],
+        },
+        2: {
+          0: {
+            k: { kc: 0 },
+            stream: ["2-0", [], []],
+            s: ['<section id="', `" phx-hook="RowHook">${kidHtml}</section>`],
+          },
+          r: 1,
+          s: ['<div id="col2" phx-update="stream">', "</div>"],
+        },
+      },
+    });
+    const kidEl = by("kid");
+    const kidView = socket.getViewByEl(kidEl)!;
+    expect(events).toEqual(["mounted"]);
+
+    update({
+      c: {
+        1: { 0: { k: { kc: 0 }, stream: ["1-0", [], ["i"]] } },
+        2: {
+          0: {
+            k: { 0: { 0: "i" }, kc: 1 },
+            stream: ["2-0", [["i", -1, null, false]], []],
+          },
+        },
+      },
+    });
+
+    expect(ids("col1")).toEqual([]);
+    expect(ids("col2")).toEqual(["i"]);
+    expect(by("kid")).toBe(kidEl);
+    expect(kidView.isDestroyed()).toBe(false);
+    expect(events).toEqual(["mounted"]);
+  });
+
+  // Claude R2-1:
+  // Imagine `[i, j, k]` with a client-inserted `<div id="ghost">` between `i`
+  // and `j`. Locking `#outside` or `#a` and appending `n` must place `n` at
+  // the end (`[i, ghost, j, k, n]`), NOT ahead of `ghost`.
+  test.each(["outside", "a"])(
+    "R2-1: appending with %s locked places new row after a client-inserted middle node",
+    (lockId) => {
+      update({
+        0: list(["i", "j", "k"]),
+        s: [
+          '<button id="outside">x</button><ul id="a" phx-update="stream">',
+          "</ul>",
+        ],
+      });
+      const ghost = document.createElement("div");
+      ghost.id = "ghost";
+      by("a").insertBefore(ghost, by("j"));
+
+      const ref = hold(lockId);
+      update({ 0: rows(["n"]) });
+      ack(ref);
+      expect(ids("a")).toEqual(["i", "ghost", "j", "k", "n"]);
+    },
+  );
+
+  // Claude R2-2 + R2-5 (locked variant):
+  // Imagine `#a` holds direct LiveComponent row `<p id="i" phx-remove="[]">`.
+  // With `#outside` locked, Diff 1 deletes `i` (fade starts). Before the fade
+  // ends, Diff 2 inserts CID 1 into `#a` or `#b`. The fading row must NOT be
+  // cut short or reused; after unlock and fade completion, the new row stays
+  // intact with full content and zero `cids_will_destroy` reports.
+  test.each(["same", "other"])(
+    "R2-2/R2-5: re-inserting a fading LiveComponent row into %s list under an unrelated lock preserves full content",
+    (dest) => {
+      const finish: (() => void)[] = [];
+      jest
+        .spyOn(socket, "transitionRemoves")
+        .mockImplementation((_nodes, _view, done) => {
+          finish.push(done);
+        });
+      update({
+        0: {
+          k: { 0: { 0: 1 }, kc: 1 },
+          stream: ["0", [["i", -1, null, false]], []],
+          s: ["", ""],
+        },
+        1: { k: { kc: 0 }, stream: ["1", [], []], s: ["", ""] },
+        c: {
+          1: { 0: "hello", r: 1, s: ['<p id="i" phx-remove="[]">', "</p>"] },
+        },
+        s: [
+          '<button id="outside">x</button><div id="a" phx-update="stream">',
+          '</div><div id="b" phx-update="stream">',
+          "</div>",
+        ],
+      });
+
+      const ref = hold("outside");
+      update({ 0: { k: { kc: 0 }, stream: ["0", [], ["i"]] } });
+      // Fading row is still in `#a` before transition completes.
+      expect(ids("a")).toEqual(["i"]);
+      if (dest === "same") {
+        update({
+          0: {
+            k: { 0: { 0: 1 }, kc: 1 },
+            stream: ["0", [["i", -1, null, false]], []],
+          },
+        });
+      } else {
+        update({
+          1: {
+            k: { 0: { 0: 1 }, kc: 1 },
+            stream: ["1", [["i", -1, null, false]], []],
+          },
+        });
+        // R2-5: fading row in `#a` is not cut short before transition finishes.
+        expect(ids("a")).toEqual(["i"]);
+      }
+      ack(ref);
+      finish.forEach((done) => done());
+
+      const targetId = dest === "same" ? "a" : "b";
+      expect(ids(targetId)).toEqual(["i"]);
+      expect(by("i").textContent).toBe("hello");
+      expect(by("i").hasAttribute("data-phx-skip")).toBe(false);
+      expect(reports).toEqual([]);
+    },
+  );
 });

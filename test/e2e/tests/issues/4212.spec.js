@@ -74,6 +74,5 @@ test("stream_insert with :at uses atomic moveBefore for the reorder", async ({
     "items-b",
   ]);
   const moveLog = await page.evaluate(() => window.__lvCustomElLog);
-  expect(moveLog.some((e) => e.type === "moved")).toBe(true);
-  expect(moveLog.filter((e) => e.type === "disconnected")).toEqual([]);
+  expect(moveLog).toEqual([{ type: "moved", id: "el-c" }]);
 });

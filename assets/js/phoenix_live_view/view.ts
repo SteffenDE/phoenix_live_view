@@ -64,7 +64,7 @@ import {
 import Browser from "./browser";
 import DOM, { FormInputLike, QueryableNode } from "./dom";
 import ElementRef from "./element_ref";
-import DOMPatch from "./dom_patch";
+import DOMPatch, { type StreamTransferState } from "./dom_patch";
 import ViewClone from "./view_clone";
 import ComponentPlaces from "./component_places";
 import LiveUploader from "./live_uploader";
@@ -131,6 +131,8 @@ export default class View {
   private activeUploaders: Set<LiveUploader>;
   // The latest cids_will_destroy message for each component that waits for a reply.
   private destroyReports: Map<number, symbol>;
+  // CIDs currently in the cids_will_destroy -> cids_destroyed handshake.
+  private destroyingCIDs: Set<number>;
   /** Live components removed by a diff, until cids_will_destroy replies. */
   readonly pendingRemoval = new Map<number, Element>();
 
@@ -189,6 +191,7 @@ export default class View {
     this.pendingForms = new Set();
     this.activeUploaders = new Set();
     this.destroyReports = new Map();
+    this.destroyingCIDs = new Set();
     this.redirect = false;
     this.href = null;
     this.joinCount = this.parent ? this.parent.joinCount - 1 : 0;
@@ -998,6 +1001,7 @@ export default class View {
     this.rendered!.mergeDiff(diff);
     let phxChildrenAdded = false;
     const prevReports = new Map(this.destroyReports);
+    const prevDestroying = new Set(this.destroyingCIDs);
     const componentOnly = this.rendered!.isComponentOnlyDiff(diff);
 
     // A component may receive edits while waiting for a destination, and a
@@ -1021,7 +1025,7 @@ export default class View {
       }
       if (this.patchFromClone()) this.joinNewChildren();
       if (!isEmpty(diff)) {
-        this.reReportAbsentDiffCIDs(diff, componentOnly, prevReports);
+        this.reReportAbsentDiffCIDs(diff, prevReports, prevDestroying);
       }
       if (!deferEvents) this.liveSocket.dispatchEvents(events);
       return true;
@@ -1031,29 +1035,51 @@ export default class View {
     // and patch only the parent component containers found in the diff.
     // Otherwise, patch entire LV container.
     const changedCIDs = new Set(this.rendered!.componentCIDs(diff));
-    const places = new ComponentPlaces(this, null, changedCIDs);
+    const parentCids = componentOnly
+      ? DOM.findExistingParentCIDs(this.id, this.rendered!.componentCIDs(diff))
+      : null;
+    // Share pending `phx-remove`, staged stream restorables, and deferred
+    // discards across sibling component patches so a destination component
+    // patch can claim a moved row/child-view before teardown runs (Codex #3 & R2 #4).
+    const streamTransfer: StreamTransferState | undefined =
+      parentCids && parentCids.size > 1
+        ? {
+            pendingRemoves: [],
+            streamRestorables: new Map(),
+            deferredStreamDiscards: [],
+          }
+        : undefined;
+    const places = new ComponentPlaces(
+      this,
+      null,
+      changedCIDs,
+      streamTransfer?.pendingRemoves,
+    );
     if (componentOnly) {
       this.liveSocket.time("component patch complete", () => {
-        const parentCids = DOM.findExistingParentCIDs(
-          this.id,
-          this.rendered!.componentCIDs(diff),
-        );
-        // Share pending `phx-remove` elements across sibling component patches
-        // so a destination component patch can reclaim a moved row/component
-        // before removal transitions run (Codex #3).
-        const sharedRemoves = parentCids.size > 1 ? [] : undefined;
-        parentCids.forEach((parentCID: any) => {
+        parentCids!.forEach((parentCID: any) => {
           if (
             !isEmpty(this.rendered!.getComponent(diff, parentCID)) &&
             DOM.findComponent(this.id, parentCID) &&
-            this.componentPatch(parentCID, places, sharedRemoves)
+            this.componentPatch(parentCID, places, streamTransfer)
           ) {
             phxChildrenAdded = true;
           }
         });
-        if (sharedRemoves && sharedRemoves.length > 0) {
-          DOMPatch.runPendingRemoves(sharedRemoves, this, (els) =>
-            this.afterElementsRemoved(els, true),
+        if (streamTransfer) {
+          const unclaimed = streamTransfer.deferredStreamDiscards.filter(
+            (el) => !el.isConnected,
+          );
+          if (unclaimed.length > 0) {
+            unclaimed.forEach((el) =>
+              DOMPatch.destroyChildViews(el, this.liveSocket),
+            );
+            this.afterElementsRemoved(unclaimed, true);
+          }
+          DOMPatch.runPendingRemoves(
+            streamTransfer.pendingRemoves,
+            this,
+            (els) => this.afterElementsRemoved(els, true),
           );
         }
       });
@@ -1076,7 +1102,7 @@ export default class View {
     this.indexComponents(delayed, this.pendingRemoval);
     const toDestroy = new Set(this.componentIDsIn(delayed));
     if (places.unmounted.length > 0) {
-      this.componentIDsIn(places.unmounted).forEach((cid) =>
+      this.componentIDsIn(places.unmounted, true).forEach((cid) =>
         toDestroy.add(cid),
       );
     }
@@ -1085,7 +1111,7 @@ export default class View {
     this.removeUnusedPortals(true);
     this.resetHiddenComponents(diff);
     if (!isEmpty(diff)) {
-      this.reReportAbsentDiffCIDs(diff, componentOnly, prevReports);
+      this.reReportAbsentDiffCIDs(diff, prevReports, prevDestroying);
     }
 
     if (!deferEvents) this.liveSocket.dispatchEvents(events);
@@ -1155,8 +1181,17 @@ export default class View {
       discarded.filter((el) => this.canWait(el, clone, cloneCIDs)),
       clone.pendingRemoval,
     );
-    removed.push(...discarded, ...places.unmounted);
+    removed.push(...discarded);
     const cids = this.componentIDsIn(removed);
+    if (places.unmounted.length > 0) {
+      const seen = new Set(cids);
+      for (const cid of this.componentIDsIn(places.unmounted, true)) {
+        if (!seen.has(cid)) {
+          seen.add(cid);
+          cids.push(cid);
+        }
+      }
+    }
     // They can still be visible in a locked element, but must be rendered
     // completely if the server adds them back.
     const presentInClone =
@@ -1234,19 +1269,32 @@ export default class View {
     });
   }
 
-  private componentIDsIn(elements: Array<Element>): Array<number> {
+  private componentIDsIn(
+    elements: Array<Element>,
+    includePortals = false,
+  ): Array<number> {
     const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
     const cids = new Set<number>();
-    for (const el of elements) {
-      if (el.getAttribute(PHX_VIEW_REF) === this.id) {
-        const cid = this.componentID(el);
+    const collectFrom = (root: Element | DocumentFragment) => {
+      if (
+        root instanceof Element &&
+        root.getAttribute(PHX_VIEW_REF) === this.id
+      ) {
+        const cid = this.componentID(root);
         if (isCid(cid)) cids.add(cid as number);
       }
-      if (el.firstElementChild) {
-        for (const child of DOM.all(el, selector)) {
+      if (root.firstElementChild) {
+        for (const child of DOM.all(root, selector)) {
           const cid = this.componentID(child);
           if (isCid(cid)) cids.add(cid as number);
         }
+      }
+    };
+    for (const el of elements) {
+      if (includePortals) {
+        for (const root of DOM.portalRoots(el)) collectFrom(root);
+      } else {
+        collectFrom(el);
       }
     }
     return Array.from(cids);
@@ -1263,11 +1311,15 @@ export default class View {
     });
   }
 
-  componentPatch(cid, places: ComponentPlaces, pendingRemoves?: Element[]) {
+  componentPatch(
+    cid,
+    places: ComponentPlaces,
+    streamTransfer?: StreamTransferState,
+  ) {
     const { buffer: html, streams } = this.rendered!.componentToString(cid);
     const patch = new DOMPatch(this, this.el, html, streams, cid, {
       places,
-      pendingRemoves,
+      streamTransfer,
     });
     return this.performPatch(patch, true);
   }
@@ -2052,6 +2104,27 @@ export default class View {
   componentID(el): number | null {
     const cid = el.getAttribute && el.getAttribute(PHX_COMPONENT);
     return cid ? parseInt(cid) : null;
+  }
+
+  resetComponentRenders(elements: Element[]) {
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    const reset = (cid: number | null) => {
+      if (!isCid(cid)) return;
+      this.rendered?.resetRender(cid as number);
+      // A fading live component is not parked for reuse; drop any copy in
+      // clone.pendingRemoval so a re-insert before the fade ends mounts fresh.
+      this.clone?.pendingRemoval.delete(cid as number);
+    };
+    for (const parent of elements) {
+      if (parent.getAttribute(PHX_VIEW_REF) === this.id) {
+        reset(this.componentID(parent));
+      }
+      if (parent.firstElementChild) {
+        for (const el of DOM.all(parent, selector)) {
+          reset(this.componentID(el));
+        }
+      }
+    }
   }
 
   targetComponentID(target, targetCtx, opts: { [key: string]: any } = {}) {
@@ -3147,32 +3220,35 @@ export default class View {
     };
     addFrom(DOM.all(document, selector));
     if (this.clone) addFrom(this.clone.all(selector));
+    else if (!this.el.isConnected) addFrom(DOM.all(this.el, selector));
     addFrom(this.parkedElements(selector));
     return cids;
   }
 
   // On the server, rendering a component clears its deletion mark (diff.ex),
   // so `cids_destroyed` from an earlier `cids_will_destroy` will ignore it.
-  // If a diff rendered a component that is still absent from the page, clone,
-  // and parked subtrees, re-report it so it does not leak on the server (C6).
+  // If a diff rendered a component that already has a pending destruction
+  // report (in either phase) and is still absent, re-report it so it does not
+  // leak on the server (C6). Never start destruction for a never-removed CID
+  // (e.g. one still referenced inside `phx-update="ignore"` - Codex R2 #1).
   private reReportAbsentDiffCIDs(
     diff,
-    componentOnly: boolean,
     prevReports: Map<number, symbol>,
+    prevDestroying: Set<number>,
   ) {
+    if (prevReports.size === 0 && prevDestroying.size === 0) return;
     const cids = this.rendered!.componentCIDs(diff);
     if (cids.length === 0) return;
     const present = cids.length >= 2 ? this.collectPresentCIDs() : null;
     const toReport: number[] = [];
     for (const cid of cids) {
+      if (!prevReports.has(cid) && !prevDestroying.has(cid)) continue;
       const isPresent = present ? present.has(cid) : this.hasComponent(cid);
       if (isPresent) continue;
       // Do not duplicate a fresh report already sent during this update.
       const current = this.destroyReports.get(cid);
       if (current && current !== prevReports.get(cid)) continue;
-      if (componentOnly || prevReports.has(cid)) {
-        toReport.push(cid);
-      }
+      toReport.push(cid);
     }
     if (toReport.length > 0) {
       this.maybePushComponentsDestroyed(toReport);
@@ -3181,11 +3257,15 @@ export default class View {
 
   // An old reply must not collect the same component on a subsequent removal.
   reclaimComponent(pending: Map<number, Element>, cid: number) {
-    if (pending.delete(cid)) this.destroyReports.delete(cid);
+    if (pending.delete(cid)) {
+      this.destroyReports.delete(cid);
+      this.destroyingCIDs.delete(cid);
+    }
   }
 
   private clearPendingRemovals() {
     this.destroyReports.clear();
+    this.destroyingCIDs.clear();
     this.clone?.pendingRemoval.clear();
     const removed = Array.from(this.pendingRemoval.values()).filter(
       (el) => !el.parentElement,
@@ -3194,12 +3274,16 @@ export default class View {
     this.destroyElements(removed, false);
   }
 
-  // A component can wait in the copy until a lock is released.
+  // A component can wait in the copy until a lock is released, or sit inside
+  // a parked child LiveView before its first diff creates a copy (R2-3).
   private hasComponent(cid: number): boolean {
     const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}="${cid}"]`;
     return !!(
       DOM.findComponent(this.id, cid) ||
       this.clone?.findComponent(cid) ||
+      (!this.clone &&
+        !this.el.isConnected &&
+        DOM.findComponent(this.id, cid, this.el)) ||
       this.parkedElements(selector).length
     );
   }
@@ -3228,7 +3312,10 @@ export default class View {
       willDestroyCIDs.forEach((cid) => this.rendered!.resetRender(cid));
 
       const report = Symbol();
-      willDestroyCIDs.forEach((cid) => this.destroyReports.set(cid, report));
+      willDestroyCIDs.forEach((cid) => {
+        this.destroyReports.set(cid, report);
+        this.destroyingCIDs.add(cid);
+      });
       // Return the cids that no later cids_will_destroy message reported again,
       // and forget their report.
       const takeLatest = () =>
@@ -3278,16 +3365,27 @@ export default class View {
               this.pushWithReply(null, "cids_destroyed", {
                 cids: completelyDestroyCIDs,
               }).then((result) => {
+                completelyDestroyCIDs.forEach((cid) => {
+                  if (!this.destroyReports.has(cid)) {
+                    this.destroyingCIDs.delete(cid);
+                  }
+                });
                 if (result.type === "ok") {
                   this.rendered!.pruneCIDs(result.resp.cids);
                 } else {
                   onError(result, completelyDestroyCIDs);
                 }
               });
+            } else {
+              latest.forEach((cid) => {
+                if (!this.destroyReports.has(cid)) {
+                  this.destroyingCIDs.delete(cid);
+                }
+              });
             }
           });
         } else {
-          takeLatest();
+          takeLatest().forEach((cid) => this.destroyingCIDs.delete(cid));
           onError(result, willDestroyCIDs);
         }
       });
