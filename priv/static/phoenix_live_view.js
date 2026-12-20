@@ -139,6 +139,7 @@ var LiveView = (() => {
   var PHX_UPDATE = "update";
   var PHX_PATCH_FOCUSED = "patch-focused";
   var PHX_STREAM = "stream";
+  var PHX_STREAM_ID = "data-phx-stream-id";
   var PHX_STREAM_REF = "data-phx-stream";
   var PHX_PORTAL = "data-phx-portal";
   var PHX_TELEPORTED_REF = "data-phx-teleported";
@@ -1994,6 +1995,182 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
   };
 
+  // js/phoenix_live_view/stream.ts
+  function allWithPortals(root, selector) {
+    const matches = [];
+    if (root instanceof Element && root.matches(selector)) {
+      matches.push(root);
+    }
+    dom_default.all(root, selector, (el) => matches.push(el));
+    dom_default.all(root, `template[${PHX_PORTAL}]`, (tpl) => {
+      if (dom_default.isPortalTemplate(tpl)) {
+        matches.push(...allWithPortals(tpl.content, selector));
+      }
+    });
+    return matches;
+  }
+  function extractStreams(root, rawStreams, transformItem) {
+    const byContainer = /* @__PURE__ */ new Map();
+    if (rawStreams.size === 0)
+      return { byContainer, unattached: [] };
+    const rawByRef = /* @__PURE__ */ new Map();
+    rawStreams.forEach((stream) => rawByRef.set(String(stream[0]), stream));
+    const usedRefs = /* @__PURE__ */ new Set();
+    const markers = allWithPortals(root, `[${PHX_STREAM_ID}]`);
+    const seenByContainer = /* @__PURE__ */ new Map();
+    for (const marker of markers) {
+      const ref = decodeURIComponent(marker.getAttribute(PHX_STREAM_ID));
+      const container = marker.parentElement;
+      marker.remove();
+      const raw = rawByRef.get(ref);
+      if (!raw || !container || !container.id)
+        continue;
+      let seenRefs = seenByContainer.get(container);
+      if (!seenRefs) {
+        seenRefs = /* @__PURE__ */ new Set();
+        seenByContainer.set(container, seenRefs);
+      }
+      if (seenRefs.has(ref))
+        continue;
+      seenRefs.add(ref);
+      usedRefs.add(ref);
+      const [_ref, rawInserts, rawDeletes, rawReset] = raw;
+      const optsById = /* @__PURE__ */ new Map();
+      for (const [id, at, limit, updateOnly] of rawInserts) {
+        optsById.set(id, {
+          id,
+          at,
+          limit: limit != null ? limit : null,
+          updateOnly: !!updateOnly
+        });
+      }
+      const inserts = [];
+      const items = /* @__PURE__ */ new Map();
+      for (const child of Array.from(container.children)) {
+        const opt = child.id ? optsById.get(child.id) : void 0;
+        if (opt) {
+          inserts.push(opt);
+          items.set(child.id, transformItem ? transformItem(child) : child);
+          child.remove();
+        }
+      }
+      const op = {
+        ref,
+        inserts,
+        deleteIds: Array.from(rawDeletes),
+        reset: rawReset !== void 0,
+        items
+      };
+      const list = byContainer.get(container.id) || [];
+      list.push(op);
+      byContainer.set(container.id, list);
+    }
+    const unattached = [];
+    rawStreams.forEach((stream) => {
+      if (!usedRefs.has(String(stream[0])))
+        unattached.push(stream);
+    });
+    return { byContainer, unattached };
+  }
+  function simulateStream(initialIds, ops, mergedItems, initialRefById) {
+    let ids = initialIds.slice();
+    const idSet = new Set(ids);
+    const touched = /* @__PURE__ */ new Set();
+    const refById = new Map(initialRefById || []);
+    const items = new Map(mergedItems || []);
+    let front = [];
+    const flushFront = () => {
+      if (front.length > 0) {
+        front.reverse();
+        ids = front.concat(ids);
+        front = [];
+      }
+    };
+    for (const op of ops) {
+      let prevIds = null;
+      if (op.reset) {
+        flushFront();
+        if (op.ref === "") {
+          prevIds = new Set(ids);
+          ids = [];
+          idSet.clear();
+          touched.clear();
+          refById.clear();
+        } else {
+          prevIds = /* @__PURE__ */ new Set();
+          const kept = [];
+          for (const id of ids) {
+            if (refById.get(id) === op.ref) {
+              prevIds.add(id);
+              idSet.delete(id);
+              touched.delete(id);
+              refById.delete(id);
+            } else {
+              kept.push(id);
+            }
+          }
+          ids = kept;
+        }
+      }
+      if (op.deleteIds.length > 0) {
+        flushFront();
+        const del = new Set(op.deleteIds);
+        ids = ids.filter((id) => !del.has(id));
+        del.forEach((id) => {
+          idSet.delete(id);
+          touched.delete(id);
+          refById.delete(id);
+        });
+      }
+      if (!mergedItems) {
+        op.items.forEach((el, id) => items.set(id, el));
+      }
+      for (const { id, at, limit, updateOnly } of op.inserts) {
+        if (idSet.has(id)) {
+          touched.add(id);
+          refById.set(id, op.ref);
+        } else if (!updateOnly || (prevIds == null ? void 0 : prevIds.has(id))) {
+          if (at === 0 && limit === null) {
+            front.push(id);
+          } else {
+            flushFront();
+            if (at === 0) {
+              ids.unshift(id);
+            } else if (at === -1 || at >= ids.length) {
+              ids.push(id);
+            } else {
+              ids.splice(at, 0, id);
+            }
+          }
+          idSet.add(id);
+          touched.add(id);
+          refById.set(id, op.ref);
+          if (limit !== null) {
+            if (limit < 0 && ids.length > -limit) {
+              const evicted = ids.slice(0, ids.length + limit);
+              ids = ids.slice(ids.length + limit);
+              for (const evId of evicted) {
+                idSet.delete(evId);
+                touched.delete(evId);
+                refById.delete(evId);
+              }
+            } else if (limit >= 0 && ids.length > limit) {
+              const evicted = ids.slice(limit);
+              ids = ids.slice(0, limit);
+              for (const evId of evicted) {
+                idSet.delete(evId);
+                touched.delete(evId);
+                refById.delete(evId);
+              }
+            }
+          }
+        }
+      }
+    }
+    flushFront();
+    return { ids, touched, refById, items };
+  }
+
   // ../node_modules/morphdom/dist/morphdom-esm.js
   var DOCUMENT_FRAGMENT_NODE = 11;
   function morphAttrs(fromNode, toNode) {
@@ -2362,6 +2539,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         var curToNodeKey;
         var curFromNodeKey;
         var fromNextSibling;
+        var visitedFromNodeChild;
         var toNextSibling;
         var matchingFromEl;
         outer:
@@ -2370,6 +2548,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             curToNodeKey = getNodeKey(curToNodeChild);
             while (!skipFrom && curFromNodeChild) {
               fromNextSibling = curFromNodeChild.nextSibling;
+              visitedFromNodeChild = curFromNodeChild;
               if (curToNodeChild.isSameNode && curToNodeChild.isSameNode(curFromNodeChild)) {
                 curToNodeChild = toNextSibling;
                 curFromNodeChild = fromNextSibling;
@@ -2410,6 +2589,9 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
                   isCompatible = isCompatible !== false && compareNodeNames(curFromNodeChild, curToNodeChild);
                   if (isCompatible) {
                     morphEl(curFromNodeChild, curToNodeChild);
+                    if (fromNextSibling && fromNextSibling.parentNode !== fromEl) {
+                      fromNextSibling = (visitedFromNodeChild.parentNode === fromEl ? visitedFromNodeChild : curFromNodeChild).nextSibling;
+                    }
                   }
                 } else if (curFromNodeType === TEXT_NODE || curFromNodeType == COMMENT_NODE) {
                   isCompatible = true;
@@ -2543,7 +2725,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.html = html;
       this.streams = streams;
       this.streamInserts = {};
-      this.streamComponentRestore = {};
       this.targetCID = targetCID;
       this.pendingRemoves = [];
       this.phxRemove = this.liveSocket.binding("remove");
@@ -2595,6 +2776,18 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           return;
         targetContainer = componentTarget;
       }
+      const rawHtml = typeof html === "string" ? html : "";
+      const toRoot = this.parseRoot(html);
+      if (!toRoot)
+        return true;
+      const { byContainer: incomingStreams } = toRoot instanceof Element ? extractStreams(toRoot, this.streams) : { byContainer: /* @__PURE__ */ new Map() };
+      incomingStreams.forEach((ops) => {
+        ops.forEach((op) => {
+          op.inserts.forEach((ins) => {
+            this.streamInserts[ins.id] = ins;
+          });
+        });
+      });
       const focused = liveSocket.getActiveElement();
       const { selectionStart, selectionEnd } = focused && dom_default.hasSelectionRange(focused) ? focused : {};
       const phxUpdate = liveSocket.binding(PHX_UPDATE);
@@ -2605,8 +2798,114 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const added = [];
       const updates = [];
       const appendPrependUpdates = [];
+      const afterMorph = [];
+      const restoredNodes = /* @__PURE__ */ new WeakSet();
+      const streamRestorables = /* @__PURE__ */ new Map();
+      const deferredStreamDiscards = [];
       let portalCallbacks = [];
       let externalFormTriggered = null;
+      const indexStreamRestorable = (root) => {
+        const indexEl = (el) => {
+          if (el.id)
+            streamRestorables.set(el.id, el);
+          const magic = el.getAttribute(PHX_MAGIC_ID);
+          if (magic)
+            streamRestorables.set(magic, el);
+        };
+        indexEl(root);
+        if (root.firstElementChild) {
+          dom_default.all(root, `[id], [${PHX_MAGIC_ID}]`, indexEl);
+        }
+      };
+      const takeStreamRestorable = (el, containerEl) => {
+        const magic = el.getAttribute(PHX_MAGIC_ID);
+        if (streamRestorables.size > 0) {
+          const staged = el.id && streamRestorables.get(el.id) || magic && streamRestorables.get(magic) || null;
+          if (staged && !staged.isConnected) {
+            if (staged.id)
+              streamRestorables.delete(staged.id);
+            const stagedMagic = staged.getAttribute(PHX_MAGIC_ID);
+            if (stagedMagic)
+              streamRestorables.delete(stagedMagic);
+            return staged;
+          }
+        }
+        if (el.id) {
+          const existing = this.findLiveElement(el.id, targetContainer);
+          if (existing && !containerEl.contains(existing))
+            return existing;
+        }
+        const cid = el.getAttribute(PHX_COMPONENT);
+        if (cid && el.getAttribute(PHX_VIEW_REF) === view.id) {
+          const existing = dom_default.findComponent(
+            view.id,
+            parseInt(cid, 10),
+            targetContainer.isConnected ? document : targetContainer
+          );
+          if (existing && !containerEl.contains(existing))
+            return existing;
+        }
+        return null;
+      };
+      const notifyAddedEl = (el) => {
+        if (restoredNodes.has(el))
+          return;
+        if (!(el instanceof Element)) {
+          added.push(el);
+          return;
+        }
+        if (dom_default.isPortalTemplate(el)) {
+          portalCallbacks.push(() => this.teleport(el, morph));
+        }
+        if (el instanceof HTMLImageElement && el.srcset) {
+          el.srcset = el.srcset;
+        } else if (el instanceof HTMLVideoElement && el.autoplay) {
+          el.play();
+        }
+        if (dom_default.isNowTriggerFormExternal(el, phxTriggerExternal)) {
+          externalFormTriggered = el;
+        }
+        if (dom_default.isPhxChild(el) && view.ownsElement(el) || dom_default.isPhxSticky(el) && view.ownsElement(el.parentNode)) {
+          this.trackAfterPhxChildAdded(el);
+        }
+        if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
+          el = this.handleRuntimeHook(el, rawHtml);
+        }
+        added.push(el);
+      };
+      const notifyAddedTree = (root) => {
+        if (restoredNodes.has(root))
+          return;
+        notifyAddedEl(root);
+        let child = root.firstChild;
+        while (child) {
+          const next = child.nextSibling;
+          notifyAddedTree(child);
+          child = next;
+        }
+      };
+      const restoreStreamDescendants = (el, containerEl, doMorph) => {
+        const hasStaged = streamRestorables.size > 0;
+        let child = el.firstElementChild;
+        while (child) {
+          const current = child;
+          const next = current.nextElementSibling;
+          if (hasStaged || current.id || current.hasAttribute(PHX_COMPONENT)) {
+            const restored = takeStreamRestorable(current, containerEl);
+            if (restored && restored.nodeName === current.nodeName) {
+              current.replaceWith(restored);
+              restoredNodes.add(restored);
+              afterMorph.push(() => doMorph(restored, current, true));
+              child = next;
+              continue;
+            }
+          }
+          if (current.firstElementChild) {
+            restoreStreamDescendants(current, containerEl, doMorph);
+          }
+          child = next;
+        }
+      };
       const morph = (targetContainer2, source, withChildren = this.withChildren) => {
         const morphCallbacks = {
           // normally, we are running with childrenOnly, as the patch HTML for a LV
@@ -2633,72 +2932,24 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           skipFromChildren: (from) => {
             return from.getAttribute(phxUpdate) === PHX_STREAM;
           },
-          // tell morphdom how to add a child
-          addChild: (parent, child) => {
-            var _a;
-            const { ref, streamAt } = this.getStreamInsert(child);
-            if (ref === void 0) {
-              return parent.appendChild(child);
+          onBeforeElChildrenUpdated: (fromEl, toEl) => {
+            if (fromEl.getAttribute(phxUpdate) === PHX_STREAM && toEl.children.length === 0) {
+              return false;
             }
-            this.setStreamRef(child, ref);
-            if (streamAt === 0) {
-              parent.insertAdjacentElement("afterbegin", child);
-            } else if (streamAt === -1) {
-              const lastChild = parent.lastElementChild;
-              if (lastChild && !lastChild.hasAttribute(PHX_STREAM_REF)) {
-                const nonStreamChild = parent.querySelector(
-                  `:scope > :not([${PHX_STREAM_REF}])`
-                );
-                parent.insertBefore(child, nonStreamChild);
-              } else {
-                parent.appendChild(child);
-              }
-            } else if (streamAt > 0) {
-              const sibling = (_a = parent.children[streamAt]) != null ? _a : null;
-              parent.insertBefore(child, sibling);
-            }
+            return true;
           },
           onBeforeNodeAdded: (el) => {
-            var _a;
             if (!(el instanceof Element)) {
               return el;
             }
-            if (((_a = this.getStreamInsert(el)) == null ? void 0 : _a.updateOnly) && !this.streamComponentRestore[el.id]) {
+            if (el.hasAttribute(PHX_STREAM_ID)) {
               return false;
             }
             dom_default.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
-            let morphedEl = el;
-            if (this.streamComponentRestore[el.id]) {
-              morphedEl = this.streamComponentRestore[el.id];
-              delete this.streamComponentRestore[el.id];
-              morph(morphedEl, el, true);
-            }
-            return morphedEl;
+            return el;
           },
           onNodeAdded: (el) => {
-            if (!(el instanceof Element)) {
-              added.push(el);
-              return;
-            }
-            this.maybeReOrderStream(el, true);
-            if (dom_default.isPortalTemplate(el)) {
-              portalCallbacks.push(() => this.teleport(el, morph));
-            }
-            if (el instanceof HTMLImageElement && el.srcset) {
-              el.srcset = el.srcset;
-            } else if (el instanceof HTMLVideoElement && el.autoplay) {
-              el.play();
-            }
-            if (dom_default.isNowTriggerFormExternal(el, phxTriggerExternal)) {
-              externalFormTriggered = el;
-            }
-            if (dom_default.isPhxChild(el) && view.ownsElement(el) || dom_default.isPhxSticky(el) && view.ownsElement(el.parentNode)) {
-              this.trackAfterPhxChildAdded(el);
-            }
-            if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
-              el = this.handleRuntimeHook(el, source);
-            }
-            added.push(el);
+            notifyAddedEl(el);
           },
           onNodeDiscarded: (el) => this.onNodeDiscarded(el),
           onBeforeNodeDiscarded: (el) => {
@@ -2742,7 +2993,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               externalFormTriggered = el;
             }
             updates.push(el);
-            this.maybeReOrderStream(el, false);
           },
           onBeforeElUpdated: (fromEl, toEl) => {
             dom_default.syncPendingAttrs(fromEl, toEl);
@@ -2758,7 +3008,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             if (this.skipCIDSibling(toEl)) {
               this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
               this.copyNestedPrivateLock(fromEl, toEl);
-              this.maybeReOrderStream(fromEl);
               return false;
             }
             if (dom_default.isPhxSticky(fromEl)) {
@@ -2834,38 +3083,170 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         };
         index_default(targetContainer2, source, morphCallbacks);
       };
+      const applyStream = (liveContainer, ops) => {
+        const liveMap = /* @__PURE__ */ new Map();
+        const initialIds = [];
+        const initialRefById = /* @__PURE__ */ new Map();
+        let nonStreamAnchor = null;
+        for (let child = liveContainer.firstElementChild; child; child = child.nextElementSibling) {
+          const ref = child.getAttribute(PHX_STREAM_REF);
+          if (ref !== null) {
+            initialIds.push(child.id);
+            liveMap.set(child.id, child);
+            initialRefById.set(child.id, ref);
+          } else if (!nonStreamAnchor) {
+            nonStreamAnchor = child;
+          }
+        }
+        const { ids, touched, refById, items } = simulateStream(
+          initialIds,
+          ops,
+          void 0,
+          initialRefById
+        );
+        const finalSet = new Set(ids);
+        for (const [id, child] of liveMap) {
+          if (!finalSet.has(id)) {
+            if (!this.maybePendingRemove(child)) {
+              child.remove();
+              indexStreamRestorable(child);
+              deferredStreamDiscards.push(child);
+            }
+          }
+        }
+        for (const [id, itemEl] of items) {
+          if (!finalSet.has(id)) {
+            this.trackAfterDiscarded(itemEl);
+          }
+        }
+        let anchor = nonStreamAnchor;
+        let frag = null;
+        let fragAdded = [];
+        const flushFrag = () => {
+          if (!frag)
+            return;
+          const firstInserted = frag.firstElementChild;
+          liveContainer.insertBefore(frag, anchor);
+          for (let j = fragAdded.length - 1; j >= 0; j--) {
+            notifyAddedTree(fragAdded[j]);
+          }
+          if (firstInserted)
+            anchor = firstInserted;
+          frag = null;
+          fragAdded = [];
+        };
+        for (let i = ids.length - 1; i >= 0; i--) {
+          const id = ids[i];
+          const existing = liveMap.get(id);
+          const itemEl = items.get(id);
+          let node = existing;
+          let isNewDetached = false;
+          if (existing) {
+            if (touched.has(id) && itemEl) {
+              const ref = refById.get(id);
+              if (ref)
+                this.setStreamRef(existing, ref);
+              morph(existing, itemEl, true);
+            }
+          } else if (itemEl) {
+            const ref = refById.get(id);
+            if (ref)
+              this.setStreamRef(itemEl, ref);
+            const restorable = takeStreamRestorable(itemEl, liveContainer);
+            if (restorable && restorable.nodeName === itemEl.nodeName) {
+              if (ref)
+                this.setStreamRef(restorable, ref);
+              afterMorph.push(() => morph(restorable, itemEl, true));
+              node = restorable;
+            } else {
+              dom_default.maintainPrivateHooks(
+                itemEl,
+                itemEl,
+                phxViewportTop,
+                phxViewportBottom
+              );
+              restoreStreamDescendants(itemEl, liveContainer, morph);
+              node = itemEl;
+              isNewDetached = true;
+            }
+          }
+          if (node) {
+            if (isNewDetached) {
+              if (!frag)
+                frag = document.createDocumentFragment();
+              frag.insertBefore(node, frag.firstChild);
+              fragAdded.push(node);
+            } else {
+              flushFrag();
+              if (node.parentElement !== liveContainer || node.nextElementSibling !== anchor) {
+                this.moveOrInsertBefore(liveContainer, node, anchor);
+              }
+              anchor = node;
+            }
+          }
+        }
+        flushFrag();
+      };
       this.trackBeforeUpdated(container, container);
       liveSocket.time("morphdom", () => {
-        this.streams.forEach(([ref, inserts, deleteIds, reset]) => {
-          inserts.forEach(([key, streamAt, limit, updateOnly]) => {
-            this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
-          });
-          if (reset !== void 0) {
-            dom_default.all(document, `[${PHX_STREAM_REF}="${ref}"]`, (child) => {
-              this.removeStreamChildElement(child);
+        if (isJoinPatch) {
+          const nonStreamIds = /* @__PURE__ */ new Set();
+          if (toRoot instanceof Element) {
+            dom_default.all(toRoot, `[${phxUpdate}="${PHX_STREAM}"]`, (s) => {
+              for (let c = s.firstElementChild; c; c = c.nextElementSibling) {
+                if (c.id)
+                  nonStreamIds.add(c.id);
+              }
             });
           }
-          deleteIds.forEach((id) => {
-            const child = document.getElementById(id);
-            if (child) {
-              this.removeStreamChildElement(child);
-            }
-          });
-        });
-        if (isJoinPatch) {
           dom_default.all(this.container, `[${phxUpdate}=${PHX_STREAM}]`).filter((el) => this.view.ownsElement(el)).forEach((el) => {
             Array.from(el.children).forEach((child) => {
-              this.removeStreamChildElement(child, true);
+              if (child.id && nonStreamIds.has(child.id))
+                return;
+              if (child.id && this.streamInserts[child.id]) {
+                child.remove();
+                indexStreamRestorable(child);
+                deferredStreamDiscards.push(child);
+              } else if (!this.maybePendingRemove(child)) {
+                child.remove();
+                this.onNodeDiscarded(child);
+              }
             });
           });
         }
-        morph(targetContainer, html);
-        let teleportCount = 0;
-        while (portalCallbacks.length > 0 && teleportCount < 5) {
-          const copy = portalCallbacks.slice();
-          portalCallbacks = [];
-          copy.forEach((callback) => callback());
-          teleportCount++;
+        morph(targetContainer, toRoot);
+        let pass = 0;
+        let progressed = true;
+        while (progressed && pass < 8) {
+          progressed = false;
+          pass++;
+          while (portalCallbacks.length > 0) {
+            const copy = portalCallbacks.slice();
+            portalCallbacks = [];
+            copy.forEach((callback) => callback());
+            progressed = true;
+          }
+          for (const [containerId, ops] of Array.from(incomingStreams)) {
+            const liveContainer = this.findLiveElement(
+              containerId,
+              targetContainer
+            );
+            if (!liveContainer)
+              continue;
+            incomingStreams.delete(containerId);
+            applyStream(liveContainer, ops);
+            progressed = true;
+          }
+          if (afterMorph.length > 0) {
+            const pendingAfter = afterMorph.splice(0);
+            pendingAfter.forEach((fn) => fn());
+            progressed = true;
+          }
+        }
+        for (const el of deferredStreamDiscards) {
+          if (!el.isConnected) {
+            this.onNodeDiscarded(el);
+          }
         }
         this.view.portalElementIds.forEach((id) => {
           const el = document.getElementById(id);
@@ -2956,29 +3337,14 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     maybePendingRemove(node) {
       if (node.getAttribute && node.getAttribute(this.phxRemove) !== null) {
-        this.pendingRemoves.push(node);
+        if (!dom_default.private(node, "pendingRemove")) {
+          dom_default.putPrivate(node, "pendingRemove", true);
+          this.pendingRemoves.push(node);
+        }
         return true;
       } else {
         return false;
       }
-    }
-    removeStreamChildElement(child, force = false) {
-      if (!force && !this.view.ownsElement(child)) {
-        return;
-      }
-      if (this.streamInserts[child.id]) {
-        this.streamComponentRestore[child.id] = child;
-        child.remove();
-      } else {
-        if (!this.maybePendingRemove(child)) {
-          child.remove();
-          this.onNodeDiscarded(child);
-        }
-      }
-    }
-    getStreamInsert(el) {
-      const insert = el.id ? this.streamInserts[el.id] : {};
-      return insert || {};
     }
     setStreamRef(el, ref) {
       dom_default.putSticky(
@@ -2987,43 +3353,49 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         (el2) => el2.setAttribute(PHX_STREAM_REF, ref)
       );
     }
-    maybeReOrderStream(el, isNew = false) {
-      const { ref, streamAt, reset } = this.getStreamInsert(el);
-      if (streamAt === void 0) {
-        return;
+    parseRoot(input) {
+      if (typeof input === "string") {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = input.trim();
+        return tpl.content.firstChild;
       }
-      this.setStreamRef(el, ref);
-      if (!reset && !isNew) {
-        return;
+      if (input.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+        return input.firstChild;
       }
-      if (!el.parentElement) {
-        return;
+      return input;
+    }
+    findLiveElement(id, root) {
+      var _a;
+      if (!root.isConnected) {
+        if (root.id === id)
+          return root;
+        return root.querySelector(`#${CSS.escape(id)}`);
       }
-      if (streamAt === 0) {
-        this.moveOrInsertBefore(
-          el.parentElement,
-          el,
-          el.parentElement.firstElementChild
-        );
-      } else if (streamAt > 0) {
-        const children = Array.from(el.parentElement.children);
-        const oldIndex = children.indexOf(el);
-        if (streamAt >= children.length - 1) {
-          this.moveOrInsertBefore(el.parentElement, el, null);
-        } else {
-          const sibling = children[streamAt];
-          if (oldIndex > streamAt) {
-            this.moveOrInsertBefore(el.parentElement, el, sibling);
-          } else {
-            this.moveOrInsertBefore(
-              el.parentElement,
-              el,
-              sibling.nextElementSibling
-            );
+      const byId = document.getElementById(id);
+      if (!byId || !this.view.ownsElement(byId))
+        return null;
+      let target = byId;
+      while (true) {
+        let outermostLock = null;
+        for (let lock = target.closest(`[${PHX_REF_LOCK}]`); lock; lock = ((_a = lock.parentElement) == null ? void 0 : _a.closest(`[${PHX_REF_LOCK}]`)) || null) {
+          if (target === byId && !this.view.ownsElement(lock))
+            break;
+          if (this.undoRef !== null && new ElementRef(lock).isLockUndoneBy(this.undoRef)) {
+            continue;
+          }
+          if (dom_default.private(lock, PHX_REF_LOCK)) {
+            outermostLock = lock;
           }
         }
+        if (!outermostLock)
+          break;
+        const clone2 = dom_default.private(outermostLock, PHX_REF_LOCK);
+        const inClone = clone2.id === id ? clone2 : clone2.querySelector(`#${CSS.escape(id)}`);
+        if (!inClone)
+          return null;
+        target = inClone;
       }
-      this.maybeLimitStream(el);
+      return target;
     }
     // Reorder a child within its parent. When supported, use the atomic
     // moveBefore (https://developer.mozilla.org/en-US/docs/Web/API/Node/moveBefore)
@@ -3032,7 +3404,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     // insertBefore otherwise. Passing `ref === null` moves to the end.
     // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
     moveOrInsertBefore(parent, child, ref) {
-      if (typeof parent.moveBefore === "function") {
+      if (child.isConnected && typeof parent.moveBefore === "function") {
         try {
           parent.moveBefore(child, ref);
           return;
@@ -3040,17 +3412,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         }
       }
       parent.insertBefore(child, ref);
-    }
-    maybeLimitStream(el) {
-      const { limit } = this.getStreamInsert(el);
-      if (limit !== null) {
-        const children = Array.from(el.parentElement.children);
-        if (limit < 0 && children.length > limit * -1) {
-          children.slice(0, children.length + limit).forEach((child) => this.removeStreamChildElement(child));
-        } else if (limit >= 0 && children.length > limit) {
-          children.slice(limit).forEach((child) => this.removeStreamChildElement(child));
-        }
-      }
     }
     transitionPendingRemoves() {
       const { pendingRemoves, liveSocket } = this;
@@ -3759,8 +4120,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
       if (rendered[STREAM]) {
         const stream = rendered[STREAM];
-        const [_ref, _inserts, deleteIds, reset] = stream;
+        const [ref, _inserts, deleteIds, reset] = stream;
         if (rendered[KEYED][KEYED_COUNT] > 0 || deleteIds.length > 0 || reset) {
+          output.buffer.write(
+            `<template ${PHX_STREAM_ID}="${encodeURIComponent(ref)}"></template>`
+          );
           delete rendered[STREAM];
           rendered[KEYED] = {
             [KEYED_COUNT]: 0

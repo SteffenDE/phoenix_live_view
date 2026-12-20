@@ -6,6 +6,7 @@ import {
   PHX_VIEW_REF,
   PHX_SKIP,
   PHX_MAGIC_ID,
+  PHX_STREAM_ID,
   REPLY,
   STATIC,
   TITLE,
@@ -460,8 +461,14 @@ export default class Rendered {
     // we don't need to store the rendered tree for streams
     if (rendered[STREAM]) {
       const stream = rendered[STREAM];
-      const [_ref, _inserts, deleteIds, reset] = stream;
+      const [ref, _inserts, deleteIds, reset] = stream;
       if (rendered[KEYED][KEYED_COUNT] > 0 || deleteIds.length > 0 || reset) {
+        // Emit a marker inside the stream container so `extractStreams` knows
+        // which container owns this stream op even for delete-only or reset-only
+        // diffs (which render no item elements). Stripped before morphdom runs.
+        output.buffer.write(
+          `<template ${PHX_STREAM_ID}="${encodeURIComponent(ref)}"></template>`,
+        );
         delete rendered[STREAM];
         rendered[KEYED] = {
           [KEYED_COUNT]: 0,

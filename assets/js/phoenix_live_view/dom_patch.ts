@@ -1,5 +1,6 @@
 import {
   PHX_COMPONENT,
+  PHX_VIEW_REF,
   PHX_PRUNE,
   PHX_ROOT_ID,
   PHX_SESSION,
@@ -12,6 +13,7 @@ import {
   PHX_REF_SRC,
   PHX_REF_LOCK,
   PHX_STREAM,
+  PHX_STREAM_ID,
   PHX_STREAM_REF,
   PHX_VIEWPORT_TOP,
   PHX_VIEWPORT_BOTTOM,
@@ -25,6 +27,7 @@ import { detectDuplicateIds, detectInvalidStreamInserts } from "./utils";
 import ElementRef from "./element_ref";
 import DOM from "./dom";
 import DOMPostMorphRestorer from "./dom_post_morph_restorer";
+import { extractStreams, simulateStream, StreamOp } from "./stream";
 import morphdom from "morphdom";
 import View from "./view";
 import LiveSocket from "./live_socket";
@@ -49,7 +52,6 @@ export default class DOMPatch {
   private html: string | Node;
   private streams: Stream;
   private streamInserts: Record<string, any>;
-  private streamComponentRestore: Record<string, any>;
   private targetCID: number | null;
   private pendingRemoves: any[];
   private phxRemove: string;
@@ -78,7 +80,6 @@ export default class DOMPatch {
     this.html = html;
     this.streams = streams;
     this.streamInserts = {};
-    this.streamComponentRestore = {};
     this.targetCID = targetCID;
     this.pendingRemoves = [];
     this.phxRemove = this.liveSocket.binding("remove");
@@ -149,6 +150,22 @@ export default class DOMPatch {
       targetContainer = componentTarget;
     }
 
+    const rawHtml = typeof html === "string" ? html : "";
+    const toRoot = this.parseRoot(html);
+    if (!toRoot) return true;
+
+    const { byContainer: incomingStreams } =
+      toRoot instanceof Element
+        ? extractStreams(toRoot, this.streams)
+        : { byContainer: new Map<string, StreamOp[]>() };
+    incomingStreams.forEach((ops) => {
+      ops.forEach((op) => {
+        op.inserts.forEach((ins) => {
+          this.streamInserts[ins.id] = ins;
+        });
+      });
+    });
+
     const focused = liveSocket.getActiveElement();
     const { selectionStart, selectionEnd } =
       focused && DOM.hasSelectionRange(focused) ? focused : {};
@@ -160,13 +177,139 @@ export default class DOMPatch {
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
+    const afterMorph: Array<() => void> = [];
+    const restoredNodes = new WeakSet<Node>();
+    const streamRestorables = new Map<string, Element>();
+    const deferredStreamDiscards: Array<Element> = [];
 
     // as the portal target itself could be at the end of the DOM,
     // it may not be present while morphing previous parts;
-    // therefore we apply all teleports after the morphing is done+
+    // therefore we apply all teleports after the morphing is done
     let portalCallbacks: Array<() => void> = [];
 
     let externalFormTriggered: Element | null = null;
+
+    const indexStreamRestorable = (root: Element) => {
+      const indexEl = (el: Element) => {
+        if (el.id) streamRestorables.set(el.id, el);
+        const magic = el.getAttribute(PHX_MAGIC_ID);
+        if (magic) streamRestorables.set(magic, el);
+      };
+      indexEl(root);
+      if (root.firstElementChild) {
+        DOM.all(root, `[id], [${PHX_MAGIC_ID}]`, indexEl);
+      }
+    };
+
+    const takeStreamRestorable = (
+      el: Element,
+      containerEl: Element,
+    ): Element | null => {
+      const magic = el.getAttribute(PHX_MAGIC_ID);
+      if (streamRestorables.size > 0) {
+        const staged =
+          (el.id && streamRestorables.get(el.id)) ||
+          (magic && streamRestorables.get(magic)) ||
+          null;
+        if (staged && !staged.isConnected) {
+          if (staged.id) streamRestorables.delete(staged.id);
+          const stagedMagic = staged.getAttribute(PHX_MAGIC_ID);
+          if (stagedMagic) streamRestorables.delete(stagedMagic);
+          return staged;
+        }
+      }
+      if (el.id) {
+        const existing = this.findLiveElement(el.id, targetContainer);
+        if (existing && !containerEl.contains(existing)) return existing;
+      }
+      const cid = el.getAttribute(PHX_COMPONENT);
+      if (cid && el.getAttribute(PHX_VIEW_REF) === view.id) {
+        const existing = DOM.findComponent(
+          view.id,
+          parseInt(cid, 10),
+          targetContainer.isConnected ? document : targetContainer,
+        );
+        if (existing && !containerEl.contains(existing)) return existing;
+      }
+      return null;
+    };
+
+    const notifyAddedEl = (el: Node) => {
+      if (restoredNodes.has(el)) return;
+      if (!(el instanceof Element)) {
+        added.push(el);
+        return;
+      }
+
+      // phx-portal handling
+      if (DOM.isPortalTemplate(el)) {
+        portalCallbacks.push(() => this.teleport(el, morph));
+      }
+
+      // hack to fix Safari handling of img srcset and video tags
+      if (el instanceof HTMLImageElement && el.srcset) {
+        // eslint-disable-next-line no-self-assign
+        el.srcset = el.srcset;
+      } else if (el instanceof HTMLVideoElement && el.autoplay) {
+        el.play();
+      }
+      if (DOM.isNowTriggerFormExternal(el, phxTriggerExternal)) {
+        externalFormTriggered = el;
+      }
+
+      // nested view handling
+      if (
+        (DOM.isPhxChild(el) && view.ownsElement(el)) ||
+        (DOM.isPhxSticky(el) && view.ownsElement(el.parentNode))
+      ) {
+        this.trackAfterPhxChildAdded(el);
+      }
+
+      // data-phx-runtime-hook
+      if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
+        el = this.handleRuntimeHook(el as HTMLScriptElement, rawHtml);
+      }
+
+      added.push(el);
+    };
+
+    const notifyAddedTree = (root: Node) => {
+      if (restoredNodes.has(root)) return;
+      notifyAddedEl(root);
+      let child = root.firstChild;
+      while (child) {
+        const next = child.nextSibling;
+        notifyAddedTree(child);
+        child = next;
+      }
+    };
+
+    const restoreStreamDescendants = (
+      el: Element,
+      containerEl: Element,
+      doMorph: (target: Element, source: Node, withChildren?: boolean) => void,
+    ) => {
+      const hasStaged = streamRestorables.size > 0;
+      let child = el.firstElementChild;
+      while (child) {
+        const current = child;
+        const next = current.nextElementSibling;
+        if (hasStaged || current.id || current.hasAttribute(PHX_COMPONENT)) {
+          const restored = takeStreamRestorable(current, containerEl);
+          if (restored && restored.nodeName === current.nodeName) {
+            current.replaceWith(restored);
+            restoredNodes.add(restored);
+            afterMorph.push(() => doMorph(restored, current, true));
+            child = next;
+            continue;
+          }
+        }
+        if (current.firstElementChild) {
+          restoreStreamDescendants(current, containerEl, doMorph);
+        }
+        child = next;
+      }
+    };
 
     const morph = (
       targetContainer,
@@ -204,96 +347,30 @@ export default class DOMPatch {
         skipFromChildren: (from) => {
           return from.getAttribute(phxUpdate) === PHX_STREAM;
         },
-        // tell morphdom how to add a child
-        addChild: (parent: Element, child: Element) => {
-          const { ref, streamAt } = this.getStreamInsert(child);
-          if (ref === undefined) {
-            return parent.appendChild(child);
+        onBeforeElChildrenUpdated: (fromEl, toEl) => {
+          // Stream items are reconciled by `applyStream`; skip walking
+          // existing stream children when `toEl` has no non-stream children.
+          if (
+            fromEl.getAttribute(phxUpdate) === PHX_STREAM &&
+            toEl.children.length === 0
+          ) {
+            return false;
           }
-
-          this.setStreamRef(child, ref);
-
-          // streaming
-          if (streamAt === 0) {
-            parent.insertAdjacentElement("afterbegin", child);
-          } else if (streamAt === -1) {
-            const lastChild = parent.lastElementChild;
-            if (lastChild && !lastChild.hasAttribute(PHX_STREAM_REF)) {
-              const nonStreamChild = parent.querySelector(
-                `:scope > :not([${PHX_STREAM_REF}])`,
-              );
-              parent.insertBefore(child, nonStreamChild);
-            } else {
-              parent.appendChild(child);
-            }
-          } else if (streamAt > 0) {
-            const sibling = parent.children[streamAt] ?? null;
-            parent.insertBefore(child, sibling);
-          }
+          return true;
         },
         onBeforeNodeAdded: (el) => {
           if (!(el instanceof Element)) {
             return el;
           }
-
-          // don't add update_only nodes if they did not already exist
-          if (
-            this.getStreamInsert(el)?.updateOnly &&
-            !this.streamComponentRestore[el.id]
-          ) {
+          if (el.hasAttribute(PHX_STREAM_ID)) {
             return false;
           }
 
           DOM.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
-
-          let morphedEl = el;
-          // this is a stream item that was kept on reset, recursively morph it
-          if (this.streamComponentRestore[el.id]) {
-            morphedEl = this.streamComponentRestore[el.id];
-            delete this.streamComponentRestore[el.id];
-            morph(morphedEl, el, true);
-          }
-
-          return morphedEl;
+          return el;
         },
         onNodeAdded: (el) => {
-          if (!(el instanceof Element)) {
-            added.push(el);
-            return;
-          }
-
-          this.maybeReOrderStream(el, true);
-
-          // phx-portal handling
-          if (DOM.isPortalTemplate(el)) {
-            portalCallbacks.push(() => this.teleport(el, morph));
-          }
-
-          // hack to fix Safari handling of img srcset and video tags
-          if (el instanceof HTMLImageElement && el.srcset) {
-            // eslint-disable-next-line no-self-assign
-            el.srcset = el.srcset;
-          } else if (el instanceof HTMLVideoElement && el.autoplay) {
-            el.play();
-          }
-          if (DOM.isNowTriggerFormExternal(el, phxTriggerExternal)) {
-            externalFormTriggered = el;
-          }
-
-          // nested view handling
-          if (
-            (DOM.isPhxChild(el) && view.ownsElement(el)) ||
-            (DOM.isPhxSticky(el) && view.ownsElement(el.parentNode))
-          ) {
-            this.trackAfterPhxChildAdded(el);
-          }
-
-          // data-phx-runtime-hook
-          if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
-            el = this.handleRuntimeHook(el as HTMLScriptElement, source);
-          }
-
-          added.push(el);
+          notifyAddedEl(el);
         },
         onNodeDiscarded: (el) => this.onNodeDiscarded(el),
         onBeforeNodeDiscarded: (el) => {
@@ -347,7 +424,6 @@ export default class DOMPatch {
             externalFormTriggered = el;
           }
           updates.push(el);
-          this.maybeReOrderStream(el, false);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
           DOM.syncPendingAttrs(fromEl, toEl);
@@ -370,8 +446,6 @@ export default class DOMPatch {
             // cloned trees in sync.
             this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
             this.copyNestedPrivateLock(fromEl, toEl);
-            // if this is a live component used in a stream, we may need to reorder it
-            this.maybeReOrderStream(fromEl);
             return false;
           }
           if (DOM.isPhxSticky(fromEl)) {
@@ -491,53 +565,191 @@ export default class DOMPatch {
       morphdom(targetContainer, source, morphCallbacks);
     };
 
+    const applyStream = (liveContainer: Element, ops: StreamOp[]) => {
+      const liveMap = new Map<string, Element>();
+      const initialIds: string[] = [];
+      const initialRefById = new Map<string, string>();
+      let nonStreamAnchor: Element | null = null;
+      for (
+        let child = liveContainer.firstElementChild;
+        child;
+        child = child.nextElementSibling
+      ) {
+        const ref = child.getAttribute(PHX_STREAM_REF);
+        if (ref !== null) {
+          initialIds.push(child.id);
+          liveMap.set(child.id, child);
+          initialRefById.set(child.id, ref);
+        } else if (!nonStreamAnchor) {
+          nonStreamAnchor = child;
+        }
+      }
+
+      const { ids, touched, refById, items } = simulateStream(
+        initialIds,
+        ops,
+        undefined,
+        initialRefById,
+      );
+      const finalSet = new Set(ids);
+
+      // 1. Detach deleted or evicted live stream items, deferring destruction
+      //    until all streams finish so cross-stream moves (N12) can reuse them.
+      for (const [id, child] of liveMap) {
+        if (!finalSet.has(id)) {
+          if (!this.maybePendingRemove(child)) {
+            child.remove();
+            indexStreamRestorable(child);
+            deferredStreamDiscards.push(child);
+          }
+        }
+      }
+      // Report any incoming stream items evicted before reaching the DOM (N5)
+      // so newly mounted LiveComponents inside them are destroyed on the server.
+      for (const [id, itemEl] of items) {
+        if (!finalSet.has(id)) {
+          this.trackAfterDiscarded(itemEl);
+        }
+      }
+
+      // 2. Insert, update and position surviving stream items before non-stream children.
+      let anchor: Element | null = nonStreamAnchor;
+      let frag: DocumentFragment | null = null;
+      let fragAdded: Element[] = [];
+      const flushFrag = () => {
+        if (!frag) return;
+        const firstInserted = frag.firstElementChild;
+        liveContainer.insertBefore(frag, anchor);
+        for (let j = fragAdded.length - 1; j >= 0; j--) {
+          notifyAddedTree(fragAdded[j]);
+        }
+        if (firstInserted) anchor = firstInserted;
+        frag = null;
+        fragAdded = [];
+      };
+
+      for (let i = ids.length - 1; i >= 0; i--) {
+        const id = ids[i];
+        const existing = liveMap.get(id);
+        const itemEl = items.get(id);
+        let node: Element | undefined = existing;
+        let isNewDetached = false;
+
+        if (existing) {
+          if (touched.has(id) && itemEl) {
+            const ref = refById.get(id);
+            if (ref) this.setStreamRef(existing, ref);
+            morph(existing, itemEl, true);
+          }
+        } else if (itemEl) {
+          const ref = refById.get(id);
+          if (ref) this.setStreamRef(itemEl, ref);
+          const restorable = takeStreamRestorable(itemEl, liveContainer);
+          if (restorable && restorable.nodeName === itemEl.nodeName) {
+            if (ref) this.setStreamRef(restorable, ref);
+            afterMorph.push(() => morph(restorable, itemEl, true));
+            node = restorable;
+          } else {
+            DOM.maintainPrivateHooks(
+              itemEl,
+              itemEl,
+              phxViewportTop,
+              phxViewportBottom,
+            );
+            restoreStreamDescendants(itemEl, liveContainer, morph);
+            node = itemEl;
+            isNewDetached = true;
+          }
+        }
+
+        if (node) {
+          if (isNewDetached) {
+            if (!frag) frag = document.createDocumentFragment();
+            frag.insertBefore(node, frag.firstChild);
+            fragAdded.push(node);
+          } else {
+            flushFrag();
+            if (
+              node.parentElement !== liveContainer ||
+              node.nextElementSibling !== anchor
+            ) {
+              this.moveOrInsertBefore(liveContainer, node, anchor);
+            }
+            anchor = node;
+          }
+        }
+      }
+      flushFrag();
+    };
+
     this.trackBeforeUpdated(container, container);
 
     liveSocket.time("morphdom", () => {
-      this.streams.forEach(([ref, inserts, deleteIds, reset]) => {
-        inserts.forEach(([key, streamAt, limit, updateOnly]) => {
-          this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
-        });
-        if (reset !== undefined) {
-          DOM.all(document, `[${PHX_STREAM_REF}="${ref}"]`, (child) => {
-            this.removeStreamChildElement(child);
+      // On join, remove dead-rendered stream items so connected mount limits
+      // apply cleanly, while staging reinserted items for DOM reuse.
+      if (isJoinPatch) {
+        const nonStreamIds = new Set<string>();
+        if (toRoot instanceof Element) {
+          DOM.all(toRoot, `[${phxUpdate}="${PHX_STREAM}"]`, (s) => {
+            for (let c = s.firstElementChild; c; c = c.nextElementSibling) {
+              if (c.id) nonStreamIds.add(c.id);
+            }
           });
         }
-        deleteIds.forEach((id) => {
-          const child = document.getElementById(id);
-          if (child) {
-            this.removeStreamChildElement(child);
-          }
-        });
-      });
-
-      // clear stream items from the dead render if they are not inserted again
-      if (isJoinPatch) {
         DOM.all(this.container, `[${phxUpdate}=${PHX_STREAM}]`)
-          // it is important to filter the element before removing them, as
-          // it may happen that streams are nested and the owner check fails if
-          // a parent is removed before a child
           .filter((el) => this.view.ownsElement(el))
           .forEach((el) => {
             Array.from(el.children).forEach((child) => {
-              // we already performed the owner check, each child is guaranteed to be owned
-              // by the view. To prevent the nested owner check from failing in case of nested
-              // streams where the parent is removed before the child, we force the removal
-              this.removeStreamChildElement(child, true);
+              if (child.id && nonStreamIds.has(child.id)) return;
+              if (child.id && this.streamInserts[child.id]) {
+                child.remove();
+                indexStreamRestorable(child);
+                deferredStreamDiscards.push(child);
+              } else if (!this.maybePendingRemove(child)) {
+                child.remove();
+                this.onNodeDiscarded(child);
+              }
             });
           });
       }
 
-      morph(targetContainer, html);
+      morph(targetContainer, toRoot);
 
-      // normal patch complete, teleport elements now
-      // and handle nested teleportation up to depth 5
-      let teleportCount = 0;
-      while (portalCallbacks.length > 0 && teleportCount < 5) {
-        const copy = portalCallbacks.slice();
-        portalCallbacks = [];
-        copy.forEach((callback) => callback());
-        teleportCount++;
+      // Drain portals, incoming stream ops, and deferred post-restore morphs
+      // in a small fixed-point loop so nested streams and portals inside stream
+      // items settle together.
+      let pass = 0;
+      let progressed = true;
+      while (progressed && pass < 8) {
+        progressed = false;
+        pass++;
+        while (portalCallbacks.length > 0) {
+          const copy = portalCallbacks.slice();
+          portalCallbacks = [];
+          copy.forEach((callback) => callback());
+          progressed = true;
+        }
+        for (const [containerId, ops] of Array.from(incomingStreams)) {
+          const liveContainer = this.findLiveElement(
+            containerId,
+            targetContainer,
+          );
+          if (!liveContainer) continue;
+          incomingStreams.delete(containerId);
+          applyStream(liveContainer, ops);
+          progressed = true;
+        }
+        if (afterMorph.length > 0) {
+          const pendingAfter = afterMorph.splice(0);
+          pendingAfter.forEach((fn) => fn());
+          progressed = true;
+        }
+      }
+
+      for (const el of deferredStreamDiscards) {
+        if (!el.isConnected) {
+          this.onNodeDiscarded(el);
+        }
       }
 
       // check for any teleported elements that are not in the view any more
@@ -651,38 +863,14 @@ export default class DOMPatch {
 
   private maybePendingRemove(node) {
     if (node.getAttribute && node.getAttribute(this.phxRemove) !== null) {
-      this.pendingRemoves.push(node);
+      if (!DOM.private(node, "pendingRemove")) {
+        DOM.putPrivate(node, "pendingRemove", true);
+        this.pendingRemoves.push(node);
+      }
       return true;
     } else {
       return false;
     }
-  }
-
-  private removeStreamChildElement(child, force = false) {
-    // make sure to only remove elements owned by the current view
-    // see https://github.com/phoenixframework/phoenix_live_view/issues/3047
-    // and https://github.com/phoenixframework/phoenix_live_view/issues/3681
-    if (!force && !this.view.ownsElement(child)) {
-      return;
-    }
-
-    // we need to store the node if it is actually re-added in the same patch
-    // we do NOT want to execute phx-remove, we do NOT want to call onNodeDiscarded
-    if (this.streamInserts[child.id]) {
-      this.streamComponentRestore[child.id] = child;
-      child.remove();
-    } else {
-      // only remove the element now if it has no phx-remove binding
-      if (!this.maybePendingRemove(child)) {
-        child.remove();
-        this.onNodeDiscarded(child);
-      }
-    }
-  }
-
-  private getStreamInsert(el) {
-    const insert = el.id ? this.streamInserts[el.id] : {};
-    return insert || {};
   }
 
   private setStreamRef(el, ref) {
@@ -691,54 +879,55 @@ export default class DOMPatch {
     );
   }
 
-  private maybeReOrderStream(el: Element, isNew = false) {
-    const { ref, streamAt, reset } = this.getStreamInsert(el);
-    if (streamAt === undefined) {
-      return;
+  private parseRoot(input: string | Node): Node | null {
+    if (typeof input === "string") {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = input.trim();
+      return tpl.content.firstChild;
     }
-
-    // we need to set the PHX_STREAM_REF here as well as addChild is invoked only for parents
-    this.setStreamRef(el, ref);
-
-    if (!reset && !isNew) {
-      // we only reorder if the element is new or it's a stream reset
-      return;
+    if (input.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+      return (input as DocumentFragment).firstChild;
     }
+    return input;
+  }
 
-    // check if the element has a parent element;
-    // it doesn't if we are currently recursively morphing (restoring a saved stream child)
-    // because the element is not yet added to the real dom;
-    // reordering does not make sense in that case anyway
-    if (!el.parentElement) {
-      return;
+  private findLiveElement(id: string, root: Element): Element | null {
+    if (!root.isConnected) {
+      if (root.id === id) return root;
+      return root.querySelector(`#${CSS.escape(id)}`);
     }
-
-    if (streamAt === 0) {
-      this.moveOrInsertBefore(
-        el.parentElement,
-        el,
-        el.parentElement.firstElementChild,
-      );
-    } else if (streamAt > 0) {
-      const children = Array.from(el.parentElement.children);
-      const oldIndex = children.indexOf(el);
-      if (streamAt >= children.length - 1) {
-        this.moveOrInsertBefore(el.parentElement, el, null);
-      } else {
-        const sibling = children[streamAt];
-        if (oldIndex > streamAt) {
-          this.moveOrInsertBefore(el.parentElement, el, sibling);
-        } else {
-          this.moveOrInsertBefore(
-            el.parentElement,
-            el,
-            sibling.nextElementSibling,
-          );
+    const byId = document.getElementById(id);
+    if (!byId || !this.view.ownsElement(byId)) return null;
+    // On `main`, locked elements defer updates into a private clone stored on
+    // the outermost locked ancestor. Route stream ops targeting a container
+    // inside a locked ancestor into that clone so they don't bypass the lock.
+    let target: Element = byId;
+    while (true) {
+      let outermostLock: Element | null = null;
+      for (
+        let lock = target.closest(`[${PHX_REF_LOCK}]`);
+        lock;
+        lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`) || null
+      ) {
+        if (target === byId && !this.view.ownsElement(lock)) break;
+        if (
+          this.undoRef !== null &&
+          new ElementRef(lock).isLockUndoneBy(this.undoRef)
+        ) {
+          continue;
+        }
+        if (DOM.private(lock, PHX_REF_LOCK)) {
+          outermostLock = lock;
         }
       }
+      if (!outermostLock) break;
+      const clone: Element = DOM.private(outermostLock, PHX_REF_LOCK);
+      const inClone =
+        clone.id === id ? clone : clone.querySelector(`#${CSS.escape(id)}`);
+      if (!inClone) return null;
+      target = inClone;
     }
-
-    this.maybeLimitStream(el);
+    return target;
   }
 
   // Reorder a child within its parent. When supported, use the atomic
@@ -748,7 +937,9 @@ export default class DOMPatch {
   // insertBefore otherwise. Passing `ref === null` moves to the end.
   // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
   private moveOrInsertBefore(parent, child, ref) {
-    if (typeof parent.moveBefore === "function") {
+    // Only use atomic `moveBefore` for already-connected nodes; calling it on
+    // a detached element throws `HierarchyRequestError` in Chromium.
+    if (child.isConnected && typeof parent.moveBefore === "function") {
       try {
         parent.moveBefore(child, ref);
         return;
@@ -758,22 +949,6 @@ export default class DOMPatch {
       }
     }
     parent.insertBefore(child, ref);
-  }
-
-  private maybeLimitStream(el) {
-    const { limit } = this.getStreamInsert(el);
-    if (limit !== null) {
-      const children = Array.from(el.parentElement.children);
-      if (limit < 0 && children.length > limit * -1) {
-        children
-          .slice(0, children.length + limit)
-          .forEach((child) => this.removeStreamChildElement(child));
-      } else if (limit >= 0 && children.length > limit) {
-        children
-          .slice(limit)
-          .forEach((child) => this.removeStreamChildElement(child));
-      }
-    }
   }
 
   private transitionPendingRemoves() {
