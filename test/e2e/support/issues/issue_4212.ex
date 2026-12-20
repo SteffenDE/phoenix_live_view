@@ -45,9 +45,19 @@ defmodule Phoenix.LiveViewTest.E2E.Issue4212Live do
      |> stream_insert(:items, item, at: 1)}
   end
 
+  def handle_event("move_c_to_front", _params, socket) do
+    c = List.last(@items)
+
+    {:noreply,
+     socket
+     |> stream_delete(:items, c)
+     |> stream_insert(:items, c, at: 0)}
+  end
+
   def render(assigns) do
     ~H"""
     <button id="insert-at-1" phx-click="insert_at_1">Insert at 1</button>
+    <button id="move-c-to-front" phx-click="move_c_to_front">Move C to front</button>
     <ul id="items" phx-update="stream">
       <li :for={{dom_id, item} <- @streams.items} id={dom_id}>
         <lv-custom-el id={"el-#{item.id}"}>{item.name}</lv-custom-el>

@@ -43,18 +43,37 @@ test("stream_insert with :at uses atomic moveBefore for the reorder", async ({
   await page.locator("#insert-at-1").click();
   await syncLV(page);
 
-  // The new element is added by morphdom's addChild (-> connectedCallback),
-  // and then maybeReOrderStream moves it to the at: 1 position. With the
-  // moveBefore fix, that reorder must produce a connectedMoveCallback and
-  // must NOT produce a disconnect on the just-inserted element.
-  const log = await page.evaluate(() => window.__lvCustomElLog);
-  const newEvents = log.filter((e) => e.id === "el-new1");
-
-  expect(newEvents).toEqual(
-    expect.arrayContaining([
-      { type: "connected", id: "el-new1" },
-      { type: "moved", id: "el-new1" },
-    ]),
+  // Inserting at :at places the new element directly at index 1 in one step
+  // (connected once, zero disconnects, zero redundant post-connect moves).
+  const orderAfterInsert = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#items > li"), (el) => el.id),
   );
-  expect(newEvents.filter((e) => e.type === "disconnected")).toEqual([]);
+  expect(orderAfterInsert).toEqual([
+    "items-a",
+    "items-new1",
+    "items-b",
+    "items-c",
+  ]);
+  const insertLog = await page.evaluate(() => window.__lvCustomElLog);
+  const newEvents = insertLog.filter((e) => e.id === "el-new1");
+  expect(newEvents).toEqual([{ type: "connected", id: "el-new1" }]);
+
+  // Reordering an existing stream item uses atomic moveBefore(), emitting
+  // connectedMoveCallback without firing disconnectedCallback.
+  await page.evaluate(() => (window.__lvCustomElLog = []));
+  await page.locator("#move-c-to-front").click();
+  await syncLV(page);
+
+  const orderAfterMove = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#items > li"), (el) => el.id),
+  );
+  expect(orderAfterMove).toEqual([
+    "items-c",
+    "items-a",
+    "items-new1",
+    "items-b",
+  ]);
+  const moveLog = await page.evaluate(() => window.__lvCustomElLog);
+  expect(moveLog.some((e) => e.type === "moved")).toBe(true);
+  expect(moveLog.filter((e) => e.type === "disconnected")).toEqual([]);
 });

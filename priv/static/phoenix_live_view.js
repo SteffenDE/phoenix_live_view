@@ -2802,6 +2802,25 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const restoredNodes = /* @__PURE__ */ new WeakSet();
       const streamRestorables = /* @__PURE__ */ new Map();
       const deferredStreamDiscards = [];
+      const ignoredContainers = /* @__PURE__ */ new Set();
+      const cancelPendingRemove = (el) => {
+        const idx = this.pendingRemoves.indexOf(el);
+        if (idx !== -1) {
+          this.pendingRemoves.splice(idx, 1);
+        }
+        if (dom_default.private(el, "pendingRemove")) {
+          dom_default.deletePrivate(el, "pendingRemove");
+        }
+      };
+      const isInsideIgnored = (el) => {
+        if (ignoredContainers.size === 0)
+          return false;
+        for (let cur = el; cur; cur = cur.parentElement) {
+          if (ignoredContainers.has(cur))
+            return true;
+        }
+        return false;
+      };
       let portalCallbacks = [];
       let externalFormTriggered = null;
       const indexStreamRestorable = (root) => {
@@ -2893,6 +2912,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           if (hasStaged || current.id || current.hasAttribute(PHX_COMPONENT)) {
             const restored = takeStreamRestorable(current, containerEl);
             if (restored && restored.nodeName === current.nodeName) {
+              cancelPendingRemove(restored);
               current.replaceWith(restored);
               restoredNodes.add(restored);
               afterMorph.push(() => doMorph(restored, current, true));
@@ -2928,12 +2948,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             }
             return node.id || node.getAttribute(PHX_MAGIC_ID);
           },
-          // skip indexing from children when container is stream
+          // skip indexing from children when container is stream (except when
+          // unlocking a private lock clone, which contains the full target list)
           skipFromChildren: (from) => {
-            return from.getAttribute(phxUpdate) === PHX_STREAM;
+            return this.undoRef === null && from.getAttribute(phxUpdate) === PHX_STREAM;
           },
           onBeforeElChildrenUpdated: (fromEl, toEl) => {
-            if (fromEl.getAttribute(phxUpdate) === PHX_STREAM && toEl.children.length === 0) {
+            if (this.undoRef === null && fromEl.getAttribute(phxUpdate) === PHX_STREAM && toEl.children.length === 0) {
               return false;
             }
             return true;
@@ -2965,6 +2986,9 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               "append",
               "prepend"
             ])) {
+              if (this.undoRef !== null && el.parentElement.getAttribute(phxUpdate) === PHX_STREAM && el.hasAttribute(PHX_STREAM_REF)) {
+                return !this.maybePendingRemove(el);
+              }
               return false;
             }
             if (el.getAttribute(PHX_TELEPORTED_REF)) {
@@ -3023,9 +3047,12 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               return false;
             }
             if (dom_default.isIgnored(fromEl, phxUpdate) || fromEl.form && fromEl.form.isSameNode(externalFormTriggered)) {
+              const isIgnored = dom_default.isIgnored(fromEl, phxUpdate);
+              if (isIgnored)
+                ignoredContainers.add(fromEl);
               this.trackBeforeUpdated(fromEl, toEl);
               dom_default.mergeAttrs(fromEl, toEl, {
-                isIgnored: dom_default.isIgnored(fromEl, phxUpdate)
+                isIgnored
               });
               updates.push(fromEl);
               dom_default.applyStickyOperations(fromEl);
@@ -3081,9 +3108,18 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             }
           }
         };
-        index_default(targetContainer2, source, morphCallbacks);
+        return index_default(targetContainer2, source, morphCallbacks);
       };
       const applyStream = (liveContainer, ops) => {
+        if (isInsideIgnored(liveContainer)) {
+          ops = ops.filter((op) => op.deleteIds.length > 0).map((op) => __spreadProps(__spreadValues({}, op), {
+            inserts: [],
+            reset: false,
+            items: /* @__PURE__ */ new Map()
+          }));
+          if (ops.length === 0)
+            return;
+        }
         const liveMap = /* @__PURE__ */ new Map();
         const initialIds = [];
         const initialRefById = /* @__PURE__ */ new Map();
@@ -3144,9 +3180,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           if (existing) {
             if (touched.has(id) && itemEl) {
               const ref = refById.get(id);
-              if (ref)
+              if (ref) {
                 this.setStreamRef(existing, ref);
-              morph(existing, itemEl, true);
+                this.setStreamRef(itemEl, ref);
+              }
+              const morphed = morph(existing, itemEl, true);
+              if (morphed)
+                node = morphed;
             }
           } else if (itemEl) {
             const ref = refById.get(id);
@@ -3154,6 +3194,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               this.setStreamRef(itemEl, ref);
             const restorable = takeStreamRestorable(itemEl, liveContainer);
             if (restorable && restorable.nodeName === itemEl.nodeName) {
+              cancelPendingRemove(restorable);
               if (ref)
                 this.setStreamRef(restorable, ref);
               afterMorph.push(() => morph(restorable, itemEl, true));
@@ -3166,6 +3207,12 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
                 phxViewportBottom
               );
               restoreStreamDescendants(itemEl, liveContainer, morph);
+              if (restorable && restorable.parentElement) {
+                if (!this.maybePendingRemove(restorable)) {
+                  restorable.remove();
+                  deferredStreamDiscards.push(restorable);
+                }
+              }
               node = itemEl;
               isNewDetached = true;
             }
@@ -3417,14 +3464,19 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const { pendingRemoves, liveSocket } = this;
       if (pendingRemoves.length > 0) {
         liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
-          pendingRemoves.forEach((el) => {
+          const stillRemoving = pendingRemoves.filter(
+            (el) => dom_default.private(el, "pendingRemove")
+          );
+          stillRemoving.forEach((el) => {
             const child = dom_default.firstPhxChild(el);
             if (child) {
               liveSocket.destroyViewByEl(child);
             }
             el.remove();
           });
-          this.trackAfterTransitionsDiscarded(pendingRemoves);
+          if (stillRemoving.length > 0) {
+            this.trackAfterTransitionsDiscarded(stillRemoving);
+          }
         });
       }
     }

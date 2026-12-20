@@ -413,4 +413,215 @@ describe("stream reconciliation fixes (N5-N10, N12, N14, multi-stream resets)", 
     });
     expect(childIds("#list")).toEqual(["a1", "i1"]);
   });
+
+  // Imagine `<div id="list" phx-update="stream">` contains `<li id="item">item</li>`.
+  // The server re-renders `item` as `<div id="item">changed</div>`.
+  // `morphdom` replaces the `<li>` with a new `<div>` and returns that new node;
+  // `applyStream` must track the replacement node instead of re-inserting the
+  // discarded `<li>` alongside it.
+  test("a stream row changing its HTML tag keeps a single root without duplicate IDs", () => {
+    update({
+      0: {
+        k: { 0: { 0: "item" }, kc: 1 },
+        stream: ["0", [["item", -1, null, false]], []],
+        s: ['<li id="', '">item</li>'],
+      },
+      s: ['<div id="list" phx-update="stream">', "</div>"],
+    });
+
+    update({
+      0: {
+        k: { 0: { 0: "item" }, kc: 1 },
+        stream: ["0", [["item", -1, null, false]], []],
+        s: ['<div id="', '">changed</div>'],
+      },
+    });
+
+    expect(childIds("#list")).toEqual(["item"]);
+    expect(find("#item").tagName).toBe("DIV");
+    expect(find("#item").textContent).toBe("changed");
+  });
+
+  // Imagine two filtered containers over the same stream (`ref = "0"`):
+  //   - `#left` renders `<li>` items (`<li id="a">item</li>`)
+  //   - `#right` renders `<div>` items (initially empty)
+  // In one diff, `a` stops matching `#left` and starts matching `#right` with
+  // a different tag (`<div>`). Because `takeStreamRestorable` finds `<li id="a">`
+  // in `#left` with a different `nodeName`, `applyStream` must discard the old
+  // `<li>` from `#left` when inserting `<div id="a">` into `#right`.
+  test("a filtered row changing tags while switching containers removes the old element", () => {
+    update({
+      0: {
+        k: { 0: { 0: "a" }, kc: 1 },
+        stream: ["0", [["a", -1, null, false]], []],
+        s: ['<li id="', '">A</li>'],
+      },
+      1: {
+        k: { kc: 0 },
+        stream: ["0", [], []],
+        s: ['<div id="', '">B</div>'],
+      },
+      s: [
+        '<ul id="left" phx-update="stream">',
+        '</ul><section id="right" phx-update="stream">',
+        "</section>",
+      ],
+    });
+
+    update({
+      0: { k: { kc: 0 }, stream: ["0", [["a", -1, null, false]], []] },
+      1: {
+        k: { 0: { 0: "a" }, kc: 1 },
+        stream: ["0", [["a", -1, null, false]], []],
+      },
+    });
+
+    expect(childIds("#left")).toEqual([]);
+    expect(childIds("#right")).toEqual(["a"]);
+    expect(find("#a").tagName).toBe("DIV");
+  });
+
+  // Imagine `<li id="a" phx-remove="[]">` in `#left` is transferred to `#right`
+  // in a single diff (deleted from stream `"0"`, inserted into stream `"1"`).
+  // `#left` queues `a` in `pendingRemoves` before `#right` runs and reuses `a`.
+  // Canceling the pending removal when `#right` reclaims `a` ensures `a` is not
+  // deleted when removal transitions finish.
+  test("a stream transfer survives completion of phx-remove transitions", () => {
+    const finish: (() => void)[] = [];
+    jest
+      .spyOn(socket, "transitionRemoves")
+      .mockImplementation((_nodes, _view, done) => {
+        finish.push(done);
+      });
+
+    update({
+      0: {
+        k: { 0: { 0: "a" }, kc: 1 },
+        stream: ["0", [["a", -1, null, false]], []],
+        s: ['<li id="', '" phx-remove="[]">item</li>'],
+      },
+      1: {
+        k: { kc: 0 },
+        stream: ["1", [], []],
+        s: ['<li id="', '" phx-remove="[]">item</li>'],
+      },
+      s: [
+        '<ul id="left" phx-update="stream">',
+        '</ul><ul id="right" phx-update="stream">',
+        "</ul>",
+      ],
+    });
+
+    update({
+      0: { k: { kc: 0 }, stream: ["0", [], ["a"]] },
+      1: {
+        k: { 0: { 0: "a" }, kc: 1 },
+        stream: ["1", [["a", -1, null, false]], []],
+      },
+    });
+    finish.forEach((done) => done());
+
+    expect(childIds("#left")).toEqual([]);
+    expect(childIds("#right")).toEqual(["a"]);
+  });
+
+  // Imagine `<div id="chart" phx-update="ignore"><ul id="list" phx-update="stream">`.
+  // Client code populates `#list` with `<li id="client">Chart</li>`.
+  // A subsequent server insert into `#list` must leave the ignored subtree alone
+  // (matching `main`), while explicit `stream_delete` still removes matching items.
+  test("a stream insert leaves an existing phx-update=ignore subtree alone while deletes still apply", () => {
+    update({
+      0: {
+        k: { 0: { 0: "existing" }, kc: 1 },
+        stream: ["0", [["existing", -1, null, false]], []],
+        s: ['<li id="', '">item</li>'],
+      },
+      s: [
+        '<div id="chart" phx-update="ignore"><ul id="list" phx-update="stream">',
+        "</ul></div>",
+      ],
+    });
+    expect(childIds("#list")).toEqual(["existing"]);
+
+    const clientLi = document.createElement("li");
+    clientLi.id = "client";
+    clientLi.textContent = "Chart";
+    find("#list").appendChild(clientLi);
+
+    update({
+      0: {
+        k: { 0: { 0: "server" }, kc: 1 },
+        stream: ["0", [["server", -1, null, false]], []],
+      },
+    });
+    expect(childIds("#list")).toEqual(["existing", "client"]);
+
+    update({
+      0: {
+        k: { kc: 0 },
+        stream: ["0", [], ["existing"]],
+      },
+    });
+    expect(childIds("#list")).toEqual(["client"]);
+  });
+
+  // Imagine `<ul id="list" phx-update="stream">` contains `[a, b, c]` and is
+  // locked while the server either resets it to `[b, c, a]` or deletes and
+  // appends `a` (`[b, c, a]`). After unlocking, `#list` must replay the new order.
+  test.each(["reset", "move"])(
+    "a locked list replays a %s in the requested order on unlock",
+    (op) => {
+      update({
+        0: {
+          k: { 0: { 0: "a" }, 1: { 0: "b" }, 2: { 0: "c" }, kc: 3 },
+          stream: [
+            "0",
+            [
+              ["c", -1, null, false],
+              ["b", -1, null, false],
+              ["a", -1, null, false],
+            ],
+            [],
+          ],
+          s: ['<li id="', '">item</li>'],
+        },
+        s: ['<ul id="list" phx-update="stream">', "</ul>"],
+      });
+
+      const [ref] = view.putRef(
+        [{ el: find("#list"), lock: true, loading: true }],
+        "event",
+        "click",
+      );
+
+      if (op === "reset") {
+        update({
+          0: {
+            k: { 0: { 0: "b" }, 1: { 0: "c" }, 2: { 0: "a" }, kc: 3 },
+            stream: [
+              "0",
+              [
+                ["a", -1, null, false],
+                ["c", -1, null, false],
+                ["b", -1, null, false],
+              ],
+              [],
+              true,
+            ],
+          },
+        });
+      } else {
+        update({
+          0: {
+            k: { 0: { 0: "a" }, kc: 1 },
+            stream: ["0", [["a", -1, null, false]], ["a"]],
+          },
+        });
+      }
+
+      expect(childIds("#list")).toEqual(["a", "b", "c"]);
+      view.undoRefs(ref, "event");
+      expect(childIds("#list")).toEqual(["b", "c", "a"]);
+    },
+  );
 });
