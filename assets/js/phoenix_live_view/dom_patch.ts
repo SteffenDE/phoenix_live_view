@@ -5,6 +5,8 @@ import {
   PHX_ROOT_ID,
   PHX_SESSION,
   PHX_SKIP,
+  PHX_STICKY,
+  PHX_VIEW_SELECTOR,
   PHX_MAGIC_ID,
   PHX_STATIC,
   PHX_TRIGGER_ACTION,
@@ -154,10 +156,10 @@ export default class DOMPatch {
     const toRoot = this.parseRoot(html);
     if (!toRoot) return true;
 
-    const { byContainer: incomingStreams } =
+    const incomingStreams =
       toRoot instanceof Element
-        ? extractStreams(toRoot, this.streams)
-        : { byContainer: new Map<string, StreamOp[]>() };
+        ? extractStreams(toRoot, this.streams, reportError)
+        : new Map<string, StreamOp[]>();
     incomingStreams.forEach((ops) => {
       ops.forEach((op) => {
         op.inserts.forEach((ins) => {
@@ -183,12 +185,16 @@ export default class DOMPatch {
     const deferredStreamDiscards: Array<Element> = [];
     const ignoredContainers = new Set<Element>();
 
+    // Only cancel pending removals that were queued during THIS patch (whose
+    // transitions have not started yet). An element already fading from an
+    // earlier diff may be running JS.hide(), so we must not reuse it.
+    const isAlreadyFading = (el: Element): boolean =>
+      !!DOM.private(el, "pendingRemove") && !this.pendingRemoves.includes(el);
+
     const cancelPendingRemove = (el: Element) => {
       const idx = this.pendingRemoves.indexOf(el);
       if (idx !== -1) {
         this.pendingRemoves.splice(idx, 1);
-      }
-      if (DOM.private(el, "pendingRemove")) {
         DOM.deletePrivate(el, "pendingRemove");
       }
     };
@@ -239,7 +245,12 @@ export default class DOMPatch {
       }
       if (el.id) {
         const existing = this.findLiveElement(el.id, targetContainer);
-        if (existing && !containerEl.contains(existing)) return existing;
+        if (
+          existing &&
+          !containerEl.contains(existing) &&
+          !isAlreadyFading(existing)
+        )
+          return existing;
       }
       const cid = el.getAttribute(PHX_COMPONENT);
       if (cid && el.getAttribute(PHX_VIEW_REF) === view.id) {
@@ -248,7 +259,12 @@ export default class DOMPatch {
           parseInt(cid, 10),
           targetContainer.isConnected ? document : targetContainer,
         );
-        if (existing && !containerEl.contains(existing)) return existing;
+        if (
+          existing &&
+          !containerEl.contains(existing) &&
+          !isAlreadyFading(existing)
+        )
+          return existing;
       }
       return null;
     };
@@ -606,8 +622,8 @@ export default class DOMPatch {
 
     const applyStream = (liveContainer: Element, ops: StreamOp[]) => {
       if (isInsideIgnored(liveContainer)) {
-        // Compatibility with `main`: an existing `phx-update="ignore"` ancestor
-        // blocks stream inserts and resets into its subtree, while explicit
+        // An existing `phx-update="ignore"` ancestor blocks stream inserts and
+        // resets into its subtree (preserving ignored content), while explicit
         // `stream_delete` operations still remove matching items.
         ops = ops
           .filter((op) => op.deleteIds.length > 0)
@@ -631,18 +647,23 @@ export default class DOMPatch {
       ) {
         const ref = child.getAttribute(PHX_STREAM_REF);
         if (ref !== null) {
-          initialIds.push(child.id);
-          liveMap.set(child.id, child);
-          initialRefById.set(child.id, ref);
+          if (!isAlreadyFading(child)) {
+            initialIds.push(child.id);
+            liveMap.set(child.id, child);
+            initialRefById.set(child.id, ref);
+          }
+          // Only trailing non-stream children (such as an empty-state row after
+          // all stream items) anchor appends; a client-inserted element between
+          // stream rows must not pull appended rows ahead of later rows.
+          nonStreamAnchor = null;
         } else if (!nonStreamAnchor) {
           nonStreamAnchor = child;
         }
       }
 
-      const { ids, touched, refById, items } = simulateStream(
+      const { ids, touched, repositioned, refById, items } = simulateStream(
         initialIds,
         ops,
-        undefined,
         initialRefById,
       );
       const finalSet = new Set(ids);
@@ -666,7 +687,11 @@ export default class DOMPatch {
         }
       }
 
-      // 2. Insert, update and position surviving stream items before non-stream children.
+      // 2. Insert, update and position surviving stream items before trailing
+      //    non-stream children. Only newly inserted, transferred, or explicitly
+      //    repositioned items (re-entered after delete/reset/limit) are moved,
+      //    so untouched siblings, fading phx-remove rows, and client-added nodes
+      //    stay in place (B1/B2).
       let anchor: Element | null = nonStreamAnchor;
       let frag: DocumentFragment | null = null;
       let fragAdded: Element[] = [];
@@ -742,9 +767,14 @@ export default class DOMPatch {
             fragAdded.push(node);
           } else {
             flushFrag();
+            const shouldMove =
+              !existing ||
+              repositioned.has(id) ||
+              node.parentElement !== liveContainer;
             if (
-              node.parentElement !== liveContainer ||
-              node.nextElementSibling !== anchor
+              shouldMove &&
+              (node.parentElement !== liveContainer ||
+                node.nextElementSibling !== anchor)
             ) {
               this.moveOrInsertBefore(liveContainer, node, anchor);
             }
@@ -786,7 +816,21 @@ export default class DOMPatch {
           });
       }
 
-      morph(targetContainer, toRoot);
+      const prevStreamRef =
+        this.targetCID !== null
+          ? targetContainer.getAttribute(PHX_STREAM_REF)
+          : null;
+      const morphedRoot = morph(targetContainer, toRoot);
+      // If a component-only patch replaced the root element's tag (e.g. <p> ->
+      // <article>) while the component is itself a direct stream child, transfer
+      // its stream membership so subsequent deletes/resets/limits still find it.
+      if (
+        prevStreamRef !== null &&
+        morphedRoot instanceof Element &&
+        morphedRoot !== targetContainer
+      ) {
+        this.setStreamRef(morphedRoot, prevStreamRef);
+      }
 
       // Drain portals, incoming stream ops, and deferred post-restore morphs
       // in a small fixed-point loop so nested streams and portals inside stream
@@ -819,9 +863,19 @@ export default class DOMPatch {
         }
       }
 
+      // Report LiveComponents inside any unconsumed nested stream items (e.g.
+      // when an outer stream row containing a nested stream was evicted before
+      // reaching the DOM).
+      incomingStreams.forEach((ops) => {
+        ops.forEach((op) => {
+          op.items.forEach((itemEl) => this.trackAfterDiscarded(itemEl));
+        });
+      });
+
       for (const el of deferredStreamDiscards) {
         if (!el.isConnected) {
-          this.onNodeDiscarded(el);
+          this.destroyChildViews(el);
+          this.trackAfterDiscarded(el);
         }
       }
 
@@ -924,6 +978,19 @@ export default class DOMPatch {
 
   private trackAfterTransitionsDiscarded(els: Element[]) {
     this.afterTransitionsDiscardedCallbacks.forEach((cb) => cb(els));
+  }
+
+  private destroyChildViews(el: Element) {
+    if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
+      this.liveSocket.destroyViewByEl(el);
+    }
+    if (el.firstElementChild) {
+      DOM.all(el, `${PHX_VIEW_SELECTOR}, [${PHX_STICKY}]`, (child) => {
+        if (DOM.isPhxChild(child) || DOM.isPhxSticky(child)) {
+          this.liveSocket.destroyViewByEl(child);
+        }
+      });
+    }
   }
 
   private onNodeDiscarded(el) {
@@ -1035,10 +1102,7 @@ export default class DOMPatch {
           DOM.private(el, "pendingRemove"),
         );
         stillRemoving.forEach((el) => {
-          const child = DOM.firstPhxChild(el);
-          if (child) {
-            liveSocket.destroyViewByEl(child);
-          }
+          this.destroyChildViews(el);
           el.remove();
         });
         if (stillRemoving.length > 0) {
