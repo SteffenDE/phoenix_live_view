@@ -60,7 +60,6 @@ export default class DOMPatch {
   private afterDiscardedCallbacks: AfterDiscardedCallback[];
   private afterTransitionsDiscardedCallbacks: AfterTransitionsDiscardedCallback[];
   private withChildren: boolean;
-  private undoRef: number | null;
   private streamsOnly: boolean;
 
   constructor(
@@ -71,7 +70,6 @@ export default class DOMPatch {
     targetCID: number | null,
     opts: {
       withChildren?: boolean;
-      undoRef?: number;
       streamsOnly?: boolean;
     } = {},
   ) {
@@ -95,12 +93,7 @@ export default class DOMPatch {
     this.afterPhxChildAddedCallbacks = [];
     this.afterDiscardedCallbacks = [];
     this.afterTransitionsDiscardedCallbacks = [];
-    // unlock patches pass undoRef and must morph the locked element itself
-    // (except for the LiveView root, whose rendered HTML omits LV attrs).
-    this.withChildren =
-      opts.withChildren ??
-      (opts.undoRef !== undefined && container !== view.el);
-    this.undoRef = opts.undoRef ?? null;
+    this.withChildren = opts.withChildren ?? false;
     this.streamsOnly = opts.streamsOnly ?? false;
   }
 
@@ -154,11 +147,17 @@ export default class DOMPatch {
       toRoot instanceof Element
         ? pending.extractStreams(toRoot, this.streams)
         : { byContainer: new Map() };
+    // Snapshot every extracted stream item from this diff before any locked
+    // subtree moves ops into `pending.streams`. Passed to `pending.hold` so
+    // `markRemovedStreams` sees cards/streams that moved into another stream
+    // row in this same diff instead of manufacturing a bogus reset.
+    const allIncomingStreamItems: Element[] = [];
     incomingStreams.forEach((ops) => {
       ops.forEach((op) => {
         op.inserts.forEach((ins) => {
           this.streamInserts[ins.id] = ins;
         });
+        op.items.forEach((el) => allIncomingStreamItems.push(el));
       });
     });
 
@@ -168,13 +167,17 @@ export default class DOMPatch {
       targetContainer === view.el &&
       !this.withChildren &&
       toRoot instanceof Element &&
-      pending.isLocked(targetContainer, this.undoRef)
+      pending.isLocked(targetContainer)
     ) {
       incomingStreams.forEach((ops, containerId) => {
-        ops.forEach((op) => pending.queueStream(containerId, op));
+        ops.forEach((op) => {
+          pending
+            .queueStream(containerId, op)
+            .forEach((prev) => view.trackReplacedPending(prev));
+        });
       });
       pending
-        .hold(targetContainer, toRoot)
+        .hold(targetContainer, toRoot, toRoot, allIncomingStreamItems)
         .forEach((prev) => view.trackReplacedPending(prev));
       return true;
     }
@@ -266,16 +269,34 @@ export default class DOMPatch {
       morphRoot: Element,
       doMorph: (target: Element, source: Node, withChildren?: boolean) => void,
     ) => {
-      if (!view.hasRestorables() && morphRoot === view.el) return;
-      for (const child of Array.from(el.children)) {
-        const restored = this.takeRestorable(child, morphRoot, restoredNodes);
-        if (restored && restored.nodeName === child.nodeName) {
-          child.replaceWith(restored);
-          restoredNodes.add(restored);
-          afterMorph.push(() => doMorph(restored, child, true));
-        } else {
-          restoreDescendants(child, morphRoot, doMorph);
+      const hasRestorables = view.hasRestorables();
+      if (!hasRestorables && morphRoot === view.el) return;
+      let child = el.firstElementChild;
+      while (child) {
+        const current = child;
+        const next = current.nextElementSibling;
+        if (
+          hasRestorables ||
+          current.id ||
+          current.hasAttribute(PHX_COMPONENT)
+        ) {
+          const restored = this.takeRestorable(
+            current,
+            morphRoot,
+            restoredNodes,
+          );
+          if (restored && restored.nodeName === current.nodeName) {
+            current.replaceWith(restored);
+            restoredNodes.add(restored);
+            afterMorph.push(() => doMorph(restored, current, true));
+            child = next;
+            continue;
+          }
         }
+        if (current.firstElementChild) {
+          restoreDescendants(current, morphRoot, doMorph);
+        }
+        child = next;
       }
     };
 
@@ -455,17 +476,19 @@ export default class DOMPatch {
             //     steal it and apply it via `afterMorph` so the unlocked branch
             //     does not render stale content.
             const magicId = toEl.getAttribute(PHX_MAGIC_ID);
-            if (pending.isLocked(fromEl, this.undoRef)) {
+            if (pending.isLocked(fromEl)) {
               if (magicId) {
                 const stolen = pending.takeSkippedUpdate(
                   magicId,
                   replacedPending,
                 );
                 if (stolen) {
-                  pending.hold(fromEl, stolen, stolen).forEach((prev) => {
-                    replacedPending.push(prev);
-                    view.trackReplacedPending(prev);
-                  });
+                  pending
+                    .hold(fromEl, stolen, stolen, allIncomingStreamItems)
+                    .forEach((prev) => {
+                      replacedPending.push(prev);
+                      view.trackReplacedPending(prev);
+                    });
                 }
               }
               return false;
@@ -498,7 +521,7 @@ export default class DOMPatch {
 
             return false;
           }
-          if (pending.isLocked(fromEl, this.undoRef)) {
+          if (pending.isLocked(fromEl)) {
             // `fromEl` is locked: stop morphdom from descending into it.
             // 1. Any incoming stream ops whose container lives inside `toEl`
             //    are queued in `pending.streams` so multiple stream diffs while
@@ -510,9 +533,12 @@ export default class DOMPatch {
               .all(toEl, `[${phxUpdate}="${PHX_STREAM}"]`)
               .forEach((streamEl) => {
                 if (streamEl.id && incomingStreams.has(streamEl.id)) {
-                  incomingStreams
-                    .get(streamEl.id)!
-                    .forEach((op) => pending.queueStream(streamEl.id, op));
+                  incomingStreams.get(streamEl.id)!.forEach((op) => {
+                    pending.queueStream(streamEl.id, op).forEach((prev) => {
+                      replacedPending.push(prev);
+                      view.trackReplacedPending(prev);
+                    });
+                  });
                   incomingStreams.delete(streamEl.id);
                 }
               });
@@ -521,6 +547,7 @@ export default class DOMPatch {
                 fromEl,
                 toEl,
                 toRoot instanceof Element ? toRoot : toEl,
+                allIncomingStreamItems,
               )
               .forEach((prev) => {
                 replacedPending.push(prev);
@@ -641,11 +668,18 @@ export default class DOMPatch {
     ) => {
       const liveMap = new Map<string, Element>();
       const initialIds: string[] = [];
+      const initialRefById = new Map<string, string>();
       let nonStreamAnchor: Element | null = null;
-      for (const child of Array.from(liveContainer.children)) {
-        if (child.hasAttribute(PHX_STREAM_REF)) {
+      for (
+        let child = liveContainer.firstElementChild;
+        child;
+        child = child.nextElementSibling
+      ) {
+        const ref = child.getAttribute(PHX_STREAM_REF);
+        if (ref !== null) {
           initialIds.push(child.id);
           liveMap.set(child.id, child);
+          initialRefById.set(child.id, ref);
         } else if (!nonStreamAnchor) {
           nonStreamAnchor = child;
         }
@@ -655,6 +689,7 @@ export default class DOMPatch {
         initialIds,
         pendingStream.ops,
         pendingStream.items,
+        initialRefById,
       );
       const finalSet = new Set(ids);
 
@@ -664,14 +699,39 @@ export default class DOMPatch {
           this.removeEl(child);
         }
       }
+      // Report any never-mounted queued items that were evicted (e.g. by a
+      // stream limit) so LiveComponents inside them are destroyed on the server.
+      for (const [id, itemEl] of items) {
+        if (!finalSet.has(id) && !liveMap.has(id)) {
+          replacedPending.push(itemEl);
+          view.trackReplacedPending(itemEl);
+        }
+      }
 
-      // 2. Insert, update and position surviving stream items before non-stream children
+      // 2. Insert, update and position surviving stream items before non-stream children.
+      // Batch consecutive brand-new detached rows into a DocumentFragment so
+      // large bulk inserts (e.g. 8,000 rows) touch the live DOM once.
       let anchor: Element | null = nonStreamAnchor;
+      let frag: DocumentFragment | null = null;
+      let fragAdded: Element[] = [];
+      const flushFrag = () => {
+        if (!frag) return;
+        const firstInserted = frag.firstElementChild;
+        liveContainer.insertBefore(frag, anchor);
+        for (let j = fragAdded.length - 1; j >= 0; j--) {
+          notifyAddedTree(fragAdded[j]);
+        }
+        if (firstInserted) anchor = firstInserted;
+        frag = null;
+        fragAdded = [];
+      };
+
       for (let i = ids.length - 1; i >= 0; i--) {
         const id = ids[i];
         const existing = liveMap.get(id);
         const itemEl = items.get(id);
         let node: Element | undefined = existing;
+        let isNewDetached = false;
 
         if (existing) {
           if (touched.has(id) && itemEl) {
@@ -700,22 +760,28 @@ export default class DOMPatch {
             );
             restoreDescendants(itemEl, liveContainer, morph);
             node = itemEl;
+            isNewDetached = true;
           }
         }
 
         if (node) {
-          if (
-            node.parentElement !== liveContainer ||
-            node.nextElementSibling !== anchor
-          ) {
-            this.moveOrInsertBefore(liveContainer, node, anchor);
+          if (isNewDetached) {
+            if (!frag) frag = document.createDocumentFragment();
+            frag.insertBefore(node, frag.firstChild);
+            fragAdded.push(node);
+          } else {
+            flushFrag();
+            if (
+              node.parentElement !== liveContainer ||
+              node.nextElementSibling !== anchor
+            ) {
+              this.moveOrInsertBefore(liveContainer, node, anchor);
+            }
+            anchor = node;
           }
-          if (!existing && node === itemEl) {
-            notifyAddedTree(node);
-          }
-          anchor = node;
         }
       }
+      flushFrag();
     };
 
     this.trackBeforeUpdated(container, container);
@@ -765,7 +831,12 @@ export default class DOMPatch {
       // Queue any remaining incoming stream ops, then drain all unlocked streams
       // and portals (looping so nested streams / portals inside stream items settle).
       incomingStreams.forEach((ops, containerId) => {
-        ops.forEach((op) => pending.queueStream(containerId, op));
+        ops.forEach((op) => {
+          pending.queueStream(containerId, op).forEach((prev) => {
+            replacedPending.push(prev);
+            view.trackReplacedPending(prev);
+          });
+        });
       });
 
       // Drain unlocked portals, unlocked pending streams, and deferred
@@ -790,7 +861,7 @@ export default class DOMPatch {
         for (const [containerId, pendingStream] of Array.from(pending.streams)) {
           const liveContainer = this.findLiveElement(containerId);
           if (!liveContainer) continue;
-          if (pending.lockedAncestor(liveContainer, this.undoRef, true)) {
+          if (pending.lockedAncestor(liveContainer, true)) {
             continue;
           }
           pending.deleteStream(containerId);
@@ -951,7 +1022,9 @@ export default class DOMPatch {
   // insertBefore otherwise. Passing `ref === null` moves to the end.
   // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
   private moveOrInsertBefore(parent, child, ref) {
-    if (typeof parent.moveBefore === "function") {
+    // Only use atomic `moveBefore` for already-connected nodes; calling it on
+    // a detached element throws `HierarchyRequestError` in Chromium.
+    if (child.isConnected && typeof parent.moveBefore === "function") {
       try {
         parent.moveBefore(child, ref);
         return;

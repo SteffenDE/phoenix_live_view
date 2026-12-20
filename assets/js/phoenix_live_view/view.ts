@@ -846,7 +846,7 @@ export default class View {
         this.pendingPatch.patches.size > 0 ||
         this.pendingPatch.streams.size > 0;
       const { refs, dropped } = hasPending
-        ? this.pendingPatch.reachablePending()
+        ? this.pendingPatch.reachablePending(batch.removed)
         : { refs: new Set<string>(), dropped: [] as Element[] };
       dropped.forEach((root) => batch.replacedPending.push(root));
       batch.removed.forEach((el) => {
@@ -859,8 +859,9 @@ export default class View {
       if (toDestroy.length > 0) {
         this.finalizeRemoved(toDestroy, batch.pruneCids);
       }
-      this.pendingPatch.gcParked((parkedEl) =>
-        this.finalizeRemoved([parkedEl], batch.pruneCids),
+      this.pendingPatch.gcParked(
+        (parkedEl) => this.finalizeRemoved([parkedEl], batch.pruneCids),
+        refs,
       );
       if (batch.pruneCids && batch.replacedPending.length > 0) {
         const cids = new Set<number>();
@@ -874,7 +875,7 @@ export default class View {
               // If the component only survives on the page inside a locked
               // ancestor that dropped it, reset change tracking so a later
               // re-insertion renders its latest state instead of PHX_SKIP.
-              if (!live || this.pendingPatch.lockedAncestor(live, null, true)) {
+              if (!live || this.pendingPatch.lockedAncestor(live, true)) {
                 this.rendered!.resetRender(cid);
               }
             }
@@ -974,6 +975,24 @@ export default class View {
             .componentCIDsIn(pendingTree)
             .forEach((cid) => droppedPendingCids.push(cid));
         }
+      }
+      // Also drop any queued stream ops belonging to removed stream containers
+      // (including containers removed after a `phx-remove` transition finishes).
+      if (this.pendingPatch.streams.size > 0) {
+        const streamSelector = `[${this.binding(PHX_UPDATE)}="stream"]`;
+        this.pendingPatch.all(el, streamSelector).forEach((streamEl) => {
+          if (!streamEl.id) return;
+          const pendingStream = this.pendingPatch.streams.get(streamEl.id);
+          if (!pendingStream) return;
+          const live = document.getElementById(streamEl.id);
+          if (live && this.ownsElement(live)) return;
+          this.pendingPatch.deleteStream(streamEl.id);
+          pendingStream.items.forEach((item) => {
+            this.pendingPatch
+              .componentCIDsIn(item)
+              .forEach((cid) => droppedPendingCids.push(cid));
+          });
+        });
       }
       if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
         this.liveSocket.destroyViewByEl(el);
@@ -1218,11 +1237,7 @@ export default class View {
             if (inPending) {
               this.patchPendingComponent(cid, inPending.replace);
             } else if (liveEl) {
-              const lock = this.pendingPatch.lockedAncestor(
-                liveEl,
-                null,
-                false,
-              );
+              const lock = this.pendingPatch.lockedAncestor(liveEl, false);
               if (lock) {
                 if (
                   this.pendingPatch.isProtectedInLockedAncestor(liveEl, lock)
@@ -1308,7 +1323,7 @@ export default class View {
 
     for (const cid of cids) {
       const liveEl = this.findComponent(cid);
-      if (liveEl && !this.pendingPatch.lockedAncestor(liveEl, null, false)) {
+      if (liveEl && !this.pendingPatch.lockedAncestor(liveEl, false)) {
         found.set(cid, { cid, el: liveEl, inPending: null, liveEl });
         continue;
       }
@@ -1357,7 +1372,11 @@ export default class View {
     if (!toEl) return null;
     const { byContainer } = this.pendingPatch.extractStreams(toEl, streams);
     byContainer.forEach((ops, containerId) => {
-      ops.forEach((op) => this.pendingPatch.queueStream(containerId, op));
+      ops.forEach((op) => {
+        this.pendingPatch
+          .queueStream(containerId, op)
+          .forEach((prev) => this.trackReplacedPending(prev));
+      });
     });
     return toEl;
   }
@@ -2010,7 +2029,7 @@ export default class View {
 
     return {
       flush: () => {
-        affectedViews.forEach((view) => view.flushPending(ref));
+        affectedViews.forEach((view) => view.flushPending());
       },
       emitEvents: () => {
         undoEvents.forEach((fn) => fn());
@@ -2020,27 +2039,26 @@ export default class View {
 
   /**
    * Flushes all pending patches and queued streams that are no longer blocked
-   * by any active lock (or whose lock is undone by `undoRef`).
+   * by any active lock.
    *
    * Runs in a loop because flushing an outer pending patch can restore a
    * previously parked element or move a child out of a locked region, which
    * makes additional pending patches or streams eligible to flush in the next
    * iteration.
    */
-  flushPending(undoRef: number | null = null) {
+  flushPending() {
     if (this.pendingPatch.isEmpty()) return;
     let phxChildrenAdded = false;
     let progressed = true;
     while (progressed) {
       progressed = false;
-      const ready = this.pendingPatch.readyPatches(undoRef);
+      const ready = this.pendingPatch.readyPatches();
       for (const el of ready) {
         if (!el.isConnected) continue;
-        if (this.pendingPatch.lockedAncestor(el, undoRef, true)) continue;
+        if (this.pendingPatch.lockedAncestor(el, true)) continue;
         const pending = this.pendingPatch.take(el);
         if (!pending) continue;
         const patch = new DOMPatch(this, el, pending, new Set(), null, {
-          undoRef: undoRef ?? undefined,
           withChildren: el !== this.el,
         });
         if (this.performPatch(patch, true)) {
@@ -2048,9 +2066,8 @@ export default class View {
         }
         progressed = true;
       }
-      if (this.hasUnlockedPendingStream(undoRef)) {
+      if (this.hasUnlockedPendingStream()) {
         const patch = new DOMPatch(this, this.el, "", new Set(), null, {
-          undoRef: undoRef ?? undefined,
           streamsOnly: true,
         });
         if (this.performPatch(patch, true)) {
@@ -2064,7 +2081,7 @@ export default class View {
     }
   }
 
-  private hasUnlockedPendingStream(undoRef: number | null): boolean {
+  private hasUnlockedPendingStream(): boolean {
     if (this.pendingPatch.streams.size === 0) return false;
     for (const containerId of this.pendingPatch.streams.keys()) {
       const liveContainer =
@@ -2075,7 +2092,7 @@ export default class View {
       if (
         liveContainer &&
         this.ownsElement(liveContainer) &&
-        !this.pendingPatch.lockedAncestor(liveContainer, undoRef, true)
+        !this.pendingPatch.lockedAncestor(liveContainer, true)
       ) {
         return true;
       }

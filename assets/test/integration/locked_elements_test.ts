@@ -1552,4 +1552,405 @@ describe("locked elements", () => {
     expect(clone).not.toHaveBeenCalled();
     clone.mockRestore();
   });
+
+  describe("lock scoping and stream lifecycle", () => {
+    // Imagine the following DOM and sequence of events:
+    //   `<div id="a">0</div><div id="b">0</div>`
+    //   1. A single push (`ref = 0`) locks BOTH `#a` and `#b`.
+    //   2. A server diff updates both `#a` and `#b` to `"1"` (both held).
+    //   3. A partial unlock (`undoRefs(0, "event", [a])`) releases ONLY `#a`.
+    // `#a` must immediately update to `"1"`, while `#b` MUST remain frozen at
+    // `"0"` with its lock intact until the full unlock clears it.
+    test("partially unlocking one push keeps the remaining elements locked", () => {
+      start('<div id="a">0</div><div id="b">0</div>');
+      const [a, b] = [find("#a"), find("#b")];
+      const [ref] = view.putRef(
+        [
+          { el: a, lock: true, loading: true },
+          { el: b, lock: true, loading: true },
+        ],
+        "event",
+        "click",
+      );
+      patch('<div id="a">1</div><div id="b">1</div>');
+      expect(a.textContent).toBe("0");
+      expect(b.textContent).toBe("0");
+
+      view.undoRefs(ref, "event", [a]);
+      expect(a.textContent).toBe("1");
+      expect(b.textContent).toBe("0");
+      expect(b.hasAttribute("data-phx-ref-lock")).toBe(true);
+
+      view.undoRefs(ref, "event");
+      expect(b.textContent).toBe("1");
+      expect(b.hasAttribute("data-phx-ref-lock")).toBe(false);
+    });
+
+    // Imagine the following DOM and sequence of events:
+    //   Parent LiveView (`root`) contains a child LiveView (`#child`) with
+    //   `<b id="parent-locked">old</b><b id="child-locked">old</b>`.
+    //   1. Parent locks `#parent-locked` via `loading: "#parent-locked"` using
+    //      parent's first client ref (`ref = 0`, `data-phx-ref-src="root"`).
+    //   2. Child locks `#child-locked` using child's OWN first client ref
+    //      (`ref = 0`, `data-phx-ref-src="child"`).
+    //   3. Child receives a diff updating both elements to `"new"`.
+    //   4. Child acknowledges its `ref = 0` while parent still holds its lock.
+    // Child's ack must NOT bypass parent's lock on `#parent-locked` even though
+    // both refs have numeric value `0`!
+    test("child LiveView acknowledgement does not bypass a parent lock with the same ref", () => {
+      start(
+        '<button id="btn"></button><div id="child" data-phx-session="child" data-phx-parent-id="root" data-phx-root-id="root"></div>',
+      );
+      const child: any = socket.getViewByEl(find("#child"));
+      stubChannel(child);
+      child.onJoin({
+        rendered: {
+          0: '<b id="parent-locked">old</b><b id="child-locked">old</b>',
+          s: ["", ""],
+        },
+        liveview_version: socket.version(),
+      });
+      child.isConnected = () => true;
+
+      const [parentRef] = view.putRef(
+        [{ el: find("#btn"), lock: true, loading: true }],
+        "event",
+        "click",
+        { loading: "#parent-locked" },
+      );
+      const [childRef] = child.putRef(
+        [{ el: find("#child-locked"), lock: true, loading: true }],
+        "event",
+        "click",
+      );
+      expect(parentRef).toBe(childRef);
+
+      child.update(
+        { 0: '<b id="parent-locked">new</b><b id="child-locked">new</b>' },
+        [],
+      );
+      expect(find("#parent-locked").textContent).toBe("old");
+      expect(find("#child-locked").textContent).toBe("old");
+
+      child.undoRefs(childRef, "event");
+      expect(find("#child-locked").textContent).toBe("new");
+      expect(find("#parent-locked").textContent).toBe("old");
+      expect(find("#parent-locked").hasAttribute("data-phx-ref-lock")).toBe(
+        true,
+      );
+
+      view.undoRefs(parentRef, "event");
+      expect(find("#parent-locked").textContent).toBe("new");
+      expect(find("#parent-locked").hasAttribute("data-phx-ref-lock")).toBe(
+        false,
+      );
+    });
+
+    // Imagine the following DOM and sequence of events:
+    //   `<ul id="shared" phx-update="stream">` renders TWO independent streams
+    //   in the same container: stream `"0"` (`a1`, `a2`) and stream `"1"` (`b1`).
+    //   1. Server resets stream `"0"` with `a3` (without resetting stream `"1"`).
+    //   2. Repeat while `#shared` is locked, inserting `b2` into stream `"1"`
+    //      and then resetting stream `"0"` with `a4`.
+    // Resetting stream `"0"` must only remove items belonging to stream `"0"`,
+    // leaving stream `"1"`'s rows untouched in both unlocked and locked modes.
+    test("resetting one of two streams sharing a container preserves the other stream", () => {
+      const streamDiff = (
+        ref: string,
+        rows: [string, string][],
+        reset = false,
+      ) => ({
+        k: {
+          ...Object.fromEntries(
+            rows.map(([id, text], i) => [i, { 0: id, 1: text }]),
+          ),
+          kc: rows.length,
+        },
+        stream: reset
+          ? [ref, rows.map(([id]) => [id, -1, null, false]), [], true]
+          : [ref, rows.map(([id]) => [id, -1, null, false]), []],
+      });
+      start("");
+      update({
+        0: {
+          ...streamDiff("0", [
+            ["a1", "A1"],
+            ["a2", "A2"],
+          ]),
+          s: ['<li id="', '">', "</li>"],
+        },
+        1: {
+          ...streamDiff("1", [["b1", "B1"]]),
+          s: ['<li id="', '">', "</li>"],
+        },
+        s: ['<ul id="shared" phx-update="stream">', "", "</ul>"],
+      });
+      const ids = () => Array.from(find("#shared").children).map((el) => el.id);
+      expect(ids()).toEqual(["a1", "a2", "b1"]);
+
+      // Unlocked reset of stream "0" keeps stream "1"
+      update({ 0: streamDiff("0", [["a3", "A3"]], true) });
+      expect(ids()).toEqual(["b1", "a3"]);
+
+      // Locked: insert into stream "1", then reset stream "0"
+      const ref = lock("#shared");
+      update({ 1: streamDiff("1", [["b2", "B2"]]) });
+      update({ 0: streamDiff("0", [["a4", "A4"]], true) });
+      expect(ids()).toEqual(["b1", "a3"]);
+      ack(ref);
+      expect(ids()).toEqual(["b1", "b2", "a4"]);
+    });
+
+    // Imagine the following DOM and sequence of events:
+    //   `<ul id="list" phx-update="stream">` contains TWO disjoint
+    //   comprehensions over the SAME stream (`ref = "0"`), e.g. `:for` with
+    //   `item.active` followed by `:for` with `!item.active`.
+    //   1. Server resets stream `"0"` with one active item (`a1`) and one
+    //      inactive item (`i1`). Both comprehensions emit a stream marker for
+    //      `ref = "0"` inside `#list`.
+    // `extractStreams` must deduplicate `(container, ref)` markers so the
+    // second marker does not enqueue an empty second reset that wipes `a1`/`i1`.
+    test("resetting two disjoint stream comprehensions in one container keeps both groups", () => {
+      const group = (rows: [string, string][], allIds: string[], reset = false) => ({
+        k: {
+          ...Object.fromEntries(
+            rows.map(([id, text], i) => [i, { 0: id, 1: text }]),
+          ),
+          kc: rows.length,
+        },
+        stream: reset
+          ? ["0", allIds.map((id) => [id, -1, null, false]), [], true]
+          : ["0", allIds.map((id) => [id, -1, null, false]), []],
+      });
+      start("");
+      update({
+        0: {
+          ...group([["a0", "A0"]], ["a0", "i0"]),
+          s: ['<li id="', '">', "</li>"],
+        },
+        1: {
+          ...group([["i0", "I0"]], ["a0", "i0"]),
+          s: ['<li id="', '">', "</li>"],
+        },
+        s: ['<ul id="list" phx-update="stream">', "", "</ul>"],
+      });
+      const ids = () => Array.from(find("#list").children).map((el) => el.id);
+      expect(ids()).toEqual(["a0", "i0"]);
+
+      update({
+        0: group([["a1", "A1"]], ["a1", "i1"], true),
+        1: group([["i1", "I1"]], ["a1", "i1"], true),
+      });
+      expect(ids()).toEqual(["a1", "i1"]);
+    });
+
+    // Imagine the following DOM and sequence of events:
+    //   Two columns: `<div id="col-a"><ul id="rows-a" phx-update="stream">` and
+    //   `<div id="col-b"><ul id="rows-b" phx-update="stream">`.
+    //   Row `row-1` in `#rows-a` renders LiveComponent CID 1 (`#card`, with a
+    //   hook) containing its own `<ul id="comments" phx-update="stream">` with
+    //   comments `c1` and `c2`.
+    //   1. `#col-a` (the source column) is locked.
+    //   2. One server diff deletes `row-1` from `#rows-a` and inserts `row-2`
+    //      into `#rows-b` containing the same unchanged card CID 1 (`data-phx-skip`).
+    // Because `extractStreams` pulls `row-2` out of `toRoot` before morphdom,
+    // `markRemovedStreams` must also inspect extracted incoming stream items so
+    // it does not falsely manufacture a reset that wipes `#comments`!
+    test("moving a card between stream rows with the source locked keeps its nested stream", () => {
+      start("");
+      const pushed: number[][] = [];
+      view.pushWithReply = (_ref: any, event: string, payload: any) => {
+        if (event === "cids_will_destroy") pushed.push(payload.cids);
+        return Promise.resolve({ type: "ok", resp: { cids: payload.cids } });
+      };
+
+      update({
+        0: {
+          k: { 0: { 0: "row-1", 1: 1 }, kc: 1 },
+          stream: ["rows-a", [["row-1", -1, null, false]], []],
+          s: ['<li id="', '">', "</li>"],
+        },
+        1: {
+          k: { kc: 0 },
+          stream: ["rows-b", [], []],
+          s: ['<li id="', '">', "</li>"],
+        },
+        c: {
+          1: {
+            0: {
+              k: {
+                0: { 0: "c1", 1: "Comment 1" },
+                1: { 0: "c2", 1: "Comment 2" },
+                kc: 2,
+              },
+              stream: [
+                "comments",
+                [
+                  ["c1", -1, null, false],
+                  ["c2", -1, null, false],
+                ],
+                [],
+              ],
+              s: ['<li id="', '">', "</li>"],
+            },
+            s: [
+              '<div id="card" phx-hook="Hook"><ul id="comments" phx-update="stream">',
+              "</ul></div>",
+            ],
+            r: 1,
+          },
+        },
+        s: [
+          '<div id="col-a"><ul id="rows-a" phx-update="stream">',
+          '</ul></div><div id="col-b"><ul id="rows-b" phx-update="stream">',
+          "</ul></div>",
+        ],
+      });
+      const card = find("#card");
+      const commentTexts = () =>
+        Array.from(find("#comments").children).map((li) => li.textContent);
+      expect(commentTexts()).toEqual(["Comment 1", "Comment 2"]);
+      calls = [];
+
+      const ref = lock("#col-a");
+      update({
+        0: {
+          k: { kc: 0 },
+          stream: ["rows-a", [], ["row-1"]],
+        },
+        1: {
+          k: { 0: { 0: "row-2", 1: 1 }, kc: 1 },
+          stream: ["rows-b", [["row-2", -1, null, false]], []],
+        },
+      });
+      expect(find("#rows-b > #row-2 > #card")).toBe(card);
+      expect(calls).toEqual([]);
+      expect(commentTexts()).toEqual(["Comment 1", "Comment 2"]);
+
+      ack(ref);
+      expect(find("#rows-a").children.length).toBe(0);
+      expect(find("#rows-b > #row-2 > #card")).toBe(card);
+      expect(commentTexts()).toEqual(["Comment 1", "Comment 2"]);
+      expect(pushed).toEqual([]);
+    });
+
+    // Imagine the following DOM and sequence of events:
+    //   `<ul id="items" phx-update="stream"></ul>` is locked.
+    //   1. Diff 1 inserts a row containing LiveComponent CID 1 (queued).
+    //   2. Before unlocking, Diff 2 removes CID 1 via:
+    //      - stream delete, OR
+    //      - stream reset, OR
+    //      - stream limit eviction (applied on unlock).
+    // In every case, CID 1 never reached the live DOM, so `PendingPatch` must
+    // still report CID 1 via `cids_will_destroy` instead of leaking it on the
+    // server.
+    test.each(["delete", "reset", "limit"] as const)(
+      "destroys a component inserted and %s-removed entirely during a lock",
+      (mode) => {
+        start("");
+        const pushed: number[][] = [];
+        view.pushWithReply = (_ref: any, event: string, payload: any) => {
+          if (event === "cids_will_destroy") pushed.push(payload.cids);
+          return Promise.resolve({ type: "ok", resp: { cids: payload.cids } });
+        };
+
+        update({
+          0: {
+            k: { kc: 0 },
+            stream: ["0", [], []],
+            s: ['<li id="', '">', "</li>"],
+          },
+          s: ['<ul id="items" phx-update="stream">', "</ul>"],
+        });
+
+        const ref = lock("#items");
+        update({
+          0: {
+            k: { 0: { 0: "r1", 1: 1 }, kc: 1 },
+            stream: ["0", [["r1", -1, null, false]], []],
+          },
+          c: { 1: { 0: "v1", s: ['<div id="c1">', "</div>"], r: 1 } },
+        });
+        expect(pushed).toEqual([]);
+
+        if (mode === "delete") {
+          update({
+            0: { k: { kc: 0 }, stream: ["0", [], ["r1"]] },
+          });
+          expect(pushed).toEqual([[1]]);
+        } else if (mode === "reset") {
+          update({
+            0: { k: { kc: 0 }, stream: ["0", [], [], true] },
+          });
+          expect(pushed).toEqual([[1]]);
+        } else {
+          update({
+            0: {
+              k: { 0: { 0: "r2", 1: "plain" }, kc: 1 },
+              stream: ["0", [["r2", -1, -1, false]], []],
+            },
+          });
+        }
+
+        ack(ref);
+        expect(find("#c1")).toBeNull();
+        expect(pushed).toEqual([[1]]);
+      },
+    );
+
+    // Imagine the following DOM and sequence of events:
+    //   `<div id="wrap"><ul id="list" phx-update="stream"></ul></div>`
+    //   1. `#list` is locked, and Diff 1 inserts `r1` (containing CID 1) into
+    //      `#list` -> queued in `pendingPatch.streams.get("list")`.
+    //   2. Diff 2 removes `#list` from unlocked `#wrap` (`#list` is detached).
+    //   3. Diff 3 recreates `<ul id="list" phx-update="stream"></ul>` empty!
+    // Removing `#list` in step 2 must discard its pending stream queue (and
+    // report CID 1 destroyed), so step 3 renders an empty `#list` instead of
+    // resurrecting stale `r1`.
+    test("removing a container with pending inserts discards its queue before recreation", () => {
+      start("");
+      const pushed: number[][] = [];
+      view.pushWithReply = (_ref: any, event: string, payload: any) => {
+        if (event === "cids_will_destroy") pushed.push(payload.cids);
+        return Promise.resolve({ type: "ok", resp: { cids: payload.cids } });
+      };
+
+      const emptyList = () => ({
+        0: {
+          k: { kc: 0 },
+          stream: ["0", [], []],
+          s: ['<li id="', '">', "</li>"],
+        },
+        s: ['<ul id="list" phx-update="stream">', "</ul>"],
+      });
+
+      update({
+        0: emptyList(),
+        s: ['<div id="wrap">', "</div>"],
+      });
+
+      lock("#list");
+      update({
+        0: {
+          0: {
+            k: { 0: { 0: "r1", 1: 1 }, kc: 1 },
+            stream: ["0", [["r1", -1, null, false]], []],
+          },
+        },
+        c: { 1: { 0: "stale", s: ['<div id="c1">', "</div>"], r: 1 } },
+      });
+      expect(find("#list").children.length).toBe(0);
+
+      // Unlocked #wrap removes #list altogether
+      update({ 0: "" });
+      expect(find("#list")).toBeNull();
+      expect(pushed).toEqual([[1]]);
+
+      // Recreate #list empty: old `r1` must NOT resurrect
+      update({ 0: emptyList() });
+      expect(find("#list")).not.toBeNull();
+      expect(find("#list").children.length).toBe(0);
+      expect(find("#r1")).toBeNull();
+    });
+  });
 });

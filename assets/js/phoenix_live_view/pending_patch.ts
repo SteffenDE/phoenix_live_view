@@ -8,12 +8,10 @@ import {
   PHX_SKIP,
   PHX_STREAM,
   PHX_STREAM_ID,
-  PHX_STREAM_REF,
   PHX_TELEPORTED_SRC,
   PHX_VIEW_REF,
 } from "./constants";
 import DOM from "./dom";
-import ElementRef from "./element_ref";
 import type View from "./view";
 
 type Root = Element | DocumentFragment;
@@ -36,6 +34,8 @@ export type StreamOp = {
 export type PendingStream = {
   ops: StreamOp[];
   items: Map<string, Element>;
+  /** Tracks which stream `ref` each queued item belongs to (for multi-stream containers). */
+  itemRefs: Map<string, string>;
 };
 
 export type StreamSimulation = {
@@ -184,11 +184,18 @@ export default class PendingPatch {
    *      subsume descendants that are actually present in `toEl` and not
    *      shielded by a stream / ignore / skipped ancestor.
    */
-  hold(fromEl: Element, toEl: Element, fullRoot?: Element): Element[] {
+  hold(
+    fromEl: Element,
+    toEl: Element,
+    fullRoot?: Element,
+    extraRoots: Iterable<Element> = [],
+  ): Element[] {
     const prev = this.take(fromEl);
-    this.markRemovedStreams(prev || fromEl, toEl, fullRoot || toEl);
-    this.mergeSkipped(prev, toEl);
     const replaced: Element[] = prev ? [prev] : [];
+    replaced.push(
+      ...this.markRemovedStreams(prev || fromEl, toEl, fullRoot || toEl, extraRoots),
+    );
+    this.mergeSkipped(prev, toEl);
     const skippedMagicIds = new Set(
       this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`).map(
         (el) => el.getAttribute(PHX_MAGIC_ID)!,
@@ -253,35 +260,34 @@ export default class PendingPatch {
     return cids;
   }
 
-  /** Whether `el` itself has an active lock not undone by `undoRef`. */
-  isLocked(el: Element, undoRef: number | null = null): boolean {
-    if (!el.hasAttribute(PHX_REF_LOCK)) return false;
-    // The first client ref is 0, so compare against null explicitly.
-    return !(
-      undoRef !== null && new ElementRef(el).isLockUndoneBy(undoRef)
-    );
+  /**
+   * Whether `el` itself has an active lock.
+   *
+   * Note: `View.releaseRefs` always strips `PHX_REF_LOCK` from resolved
+   * elements before flushing pending patches, so we never match against a bare
+   * numeric `undoRef` (which would falsely bypass partial `onlyEls` unlocks or
+   * another LiveView's lock sharing the same numeric ref).
+   */
+  isLocked(el: Element): boolean {
+    return el.hasAttribute(PHX_REF_LOCK);
   }
 
   /**
    * Returns the nearest locked element within this view (following portal
    * templates), or null if none.
    */
-  lockedAncestor(
-    el: Element,
-    undoRef: number | null = null,
-    includeSelf = false,
-  ): Element | null {
+  lockedAncestor(el: Element, includeSelf = false): Element | null {
     let node: Element | null = includeSelf ? el : this.parentOnPage(el);
     while (node) {
-      if (this.isLocked(node, undoRef)) return node;
+      if (this.isLocked(node)) return node;
       if (node === this.viewEl) break;
       node = this.parentOnPage(node);
     }
     return null;
   }
 
-  isHeld(el: Element, undoRef: number | null = null): boolean {
-    return this.lockedAncestor(el, undoRef, false) !== null;
+  isHeld(el: Element): boolean {
+    return this.lockedAncestor(el, false) !== null;
   }
 
   /**
@@ -436,12 +442,25 @@ export default class PendingPatch {
     const usedRefs = new Set<string>();
 
     const markers = this.all(root, `[${PHX_STREAM_ID}]`);
+    // Deduplicate `(container, ref)` pairs: two disjoint comprehensions of the
+    // same stream inside one container emit two markers with the same `ref`.
+    // The first pass already extracts all matching children from `container`;
+    // emitting a second op for the same `(container, ref)` would run a second
+    // empty `reset` that wipes out the items just extracted by the first.
+    const seenByContainer = new Map<Element, Set<string>>();
     for (const marker of markers) {
       const ref = decodeURIComponent(marker.getAttribute(PHX_STREAM_ID)!);
       const container = marker.parentElement;
       marker.remove();
       const raw = rawByRef.get(ref);
       if (!raw || !container || !container.id) continue;
+      let seenRefs = seenByContainer.get(container);
+      if (!seenRefs) {
+        seenRefs = new Set();
+        seenByContainer.set(container, seenRefs);
+      }
+      if (seenRefs.has(ref)) continue;
+      seenRefs.add(ref);
       usedRefs.add(ref);
 
       const [_ref, rawInserts, rawDeletes, rawReset] = raw;
@@ -489,48 +508,94 @@ export default class PendingPatch {
   }
 
   /**
-   * Appends a stream operation to the pending queue for `containerId`.
+   * Appends a stream operation to the pending queue for `containerId`,
+   * returning any previously queued item elements that were overwritten,
+   * deleted, or cleared by a reset so callers can report never-shown removed
+   * LiveComponents to the server.
    *
-   * When a `reset: true` op arrives, we can normally discard all previously
-   * queued ops because the reset wipes the list. The one subtle exception is a
-   * reset that ALSO has `updateOnly: true` inserts in the same op: in LiveView,
-   * `stream_insert(..., update_only: true)` after `reset: true` only keeps an
-   * item if it existed *before* the reset (e.g. via prior queued inserts). In
-   * that case we must keep the earlier ops in `pending.ops` so `simulateStream`
-   * knows the pre-reset ID set when replaying.
+   * Two subtle rules for `reset`:
+   * 1. Multi-stream containers: a real server reset (`op.ref !== ""`) only
+   *    clears previously queued ops/items belonging to `op.ref`, leaving other
+   *    streams sharing the same container intact. A synthetic reset from
+   *    `markRemovedStreams` (`op.ref === ""`) clears all refs.
+   * 2. `update_only: true` on reset: in LiveView, `stream_insert(...,
+   *    update_only: true)` after `reset: true` keeps an item only if it existed
+   *    *before* the reset (e.g. via prior queued inserts). In that case we keep
+   *    earlier ops in `pending.ops` so `simulateStream` knows the pre-reset ID
+   *    set when replaying.
    */
-  queueStream(containerId: string, op: StreamOp) {
+  queueStream(containerId: string, op: StreamOp): Element[] {
     this.magicIds = null;
+    const dropped: Element[] = [];
     let pending = this.streams.get(containerId);
     if (!pending) {
-      pending = { ops: [], items: new Map() };
+      pending = { ops: [], items: new Map(), itemRefs: new Map() };
       this.streams.set(containerId, pending);
     }
 
-    if (op.reset && !op.inserts.some((ins) => ins.updateOnly)) {
-      // Preserve skipped magicIds if a reset immediately reinserts an item.
-      op.items.forEach((el, id) => {
-        this.mergeSkipped(pending!.items.get(id), el);
-      });
-      pending.ops = [op];
-      pending.items = new Map(op.items);
-    } else {
-      pending.ops.push(op);
-      if (op.reset) {
-        op.items.forEach((el, id) => {
-          this.mergeSkipped(pending!.items.get(id), el);
+    if (op.reset) {
+      const hasUpdateOnly = op.inserts.some((ins) => ins.updateOnly);
+      if (op.ref === "") {
+        // Synthetic whole-container reset: clear all refs.
+        pending.items.forEach((prevEl, id) => {
+          const nextEl = op.items.get(id);
+          if (nextEl) this.mergeSkipped(prevEl, nextEl);
+          dropped.push(prevEl);
         });
+        pending.ops = hasUpdateOnly ? [...pending.ops, op] : [op];
         pending.items = new Map(op.items);
+        pending.itemRefs = new Map();
+        op.items.forEach((_el, id) => pending!.itemRefs.set(id, op.ref));
       } else {
-        for (const id of op.deleteIds) {
-          if (!op.items.has(id)) pending.items.delete(id);
+        // Scoped reset for `op.ref`: preserve ops and items from other streams
+        // sharing this container.
+        if (!hasUpdateOnly) {
+          pending.ops = pending.ops.filter((prevOp) => prevOp.ref !== op.ref);
+        }
+        pending.ops.push(op);
+        for (const [id, prevEl] of Array.from(pending.items)) {
+          if (pending.itemRefs.get(id) === op.ref) {
+            const nextEl = op.items.get(id);
+            if (nextEl) this.mergeSkipped(prevEl, nextEl);
+            pending.items.delete(id);
+            pending.itemRefs.delete(id);
+            dropped.push(prevEl);
+          }
         }
         op.items.forEach((el, id) => {
-          this.mergeSkipped(pending!.items.get(id), el);
+          const prevEl = pending!.items.get(id);
+          if (prevEl) {
+            this.mergeSkipped(prevEl, el);
+            dropped.push(prevEl);
+          }
           pending!.items.set(id, el);
+          pending!.itemRefs.set(id, op.ref);
         });
       }
+    } else {
+      pending.ops.push(op);
+      for (const id of op.deleteIds) {
+        if (!op.items.has(id)) {
+          const prevEl = pending.items.get(id);
+          if (prevEl) {
+            dropped.push(prevEl);
+            pending.items.delete(id);
+            pending.itemRefs.delete(id);
+          }
+        }
+      }
+      op.items.forEach((el, id) => {
+        const prevEl = pending!.items.get(id);
+        if (prevEl) {
+          this.mergeSkipped(prevEl, el);
+          dropped.push(prevEl);
+        }
+        pending!.items.set(id, el);
+        pending!.itemRefs.set(id, op.ref);
+      });
     }
+
+    return dropped;
   }
 
   /**
@@ -546,62 +611,119 @@ export default class PendingPatch {
    *    their client state and hooks stay intact.
    * 3. The exact same simulator handles normal unlocked stream updates too (a
    *    1-op list), eliminating duplicate stream ordering/limiting logic.
+   *
+   * Uses a companion `idSet` for O(1) membership checks and a reversed `front`
+   * buffer for O(1) batch `at: 0` prepends so bulk inserts (e.g. 8,000 rows)
+   * stay O(N) rather than O(N^2).
    */
   static simulateStream(
     initialIds: string[],
     ops: StreamOp[],
     mergedItems?: Map<string, Element>,
+    initialRefById?: Map<string, string>,
   ): StreamSimulation {
     let ids = initialIds.slice();
+    const idSet = new Set<string>(ids);
     const touched = new Set<string>();
-    const refById = new Map<string, string>();
+    const refById = new Map<string, string>(initialRefById || []);
     const items = new Map<string, Element>(mergedItems || []);
+
+    // Reversed buffer of consecutive `at === 0` prepends (flushed before any
+    // non-0 insertion, limit, delete, reset, or end of simulation).
+    let front: string[] = [];
+    const flushFront = () => {
+      if (front.length > 0) {
+        front.reverse();
+        ids = front.concat(ids);
+        front = [];
+      }
+    };
 
     for (const op of ops) {
       let prevIds: Set<string> | null = null;
       if (op.reset) {
-        prevIds = new Set(ids);
-        ids = [];
-        touched.clear();
+        flushFront();
+        if (op.ref === "") {
+          prevIds = new Set(ids);
+          ids = [];
+          idSet.clear();
+          touched.clear();
+          refById.clear();
+        } else {
+          // Only reset items belonging to `op.ref` so independent streams
+          // sharing one container do not wipe each other.
+          prevIds = new Set<string>();
+          const kept: string[] = [];
+          for (const id of ids) {
+            if (refById.get(id) === op.ref) {
+              prevIds.add(id);
+              idSet.delete(id);
+              touched.delete(id);
+              refById.delete(id);
+            } else {
+              kept.push(id);
+            }
+          }
+          ids = kept;
+        }
       }
       if (op.deleteIds.length > 0) {
+        flushFront();
         const del = new Set(op.deleteIds);
         ids = ids.filter((id) => !del.has(id));
-        del.forEach((id) => touched.delete(id));
+        del.forEach((id) => {
+          idSet.delete(id);
+          touched.delete(id);
+          refById.delete(id);
+        });
       }
-      op.items.forEach((el, id) => {
-        if (!mergedItems) items.set(id, el);
-      });
+      if (!mergedItems) {
+        op.items.forEach((el, id) => items.set(id, el));
+      }
       for (const { id, at, limit, updateOnly } of op.inserts) {
-        const exists = ids.includes(id);
-        if (exists) {
+        if (idSet.has(id)) {
           touched.add(id);
           refById.set(id, op.ref);
         } else if (!updateOnly || prevIds?.has(id)) {
-          if (at === 0) {
-            ids.unshift(id);
-          } else if (at === -1 || at >= ids.length) {
-            ids.push(id);
+          if (at === 0 && limit === null) {
+            front.push(id);
           } else {
-            ids.splice(at, 0, id);
+            flushFront();
+            if (at === 0) {
+              ids.unshift(id);
+            } else if (at === -1 || at >= ids.length) {
+              ids.push(id);
+            } else {
+              ids.splice(at, 0, id);
+            }
           }
+          idSet.add(id);
           touched.add(id);
           refById.set(id, op.ref);
           if (limit !== null) {
             if (limit < 0 && ids.length > -limit) {
               const evicted = ids.slice(0, ids.length + limit);
               ids = ids.slice(ids.length + limit);
-              evicted.forEach((evId) => touched.delete(evId));
+              for (const evId of evicted) {
+                idSet.delete(evId);
+                touched.delete(evId);
+                refById.delete(evId);
+              }
             } else if (limit >= 0 && ids.length > limit) {
               const evicted = ids.slice(limit);
               ids = ids.slice(0, limit);
-              evicted.forEach((evId) => touched.delete(evId));
+              for (const evId of evicted) {
+                idSet.delete(evId);
+                touched.delete(evId);
+                refById.delete(evId);
+              }
             }
           }
         }
       }
     }
 
+    flushFront();
     return { ids, touched, refById, items };
   }
 
@@ -777,7 +899,10 @@ export default class PendingPatch {
    * in `refs` keeps Scenario B alive (along with anything `toEl_v1` references)
    * while cleanly dropping and discarding Scenario A.
    */
-  reachablePending(): { refs: Set<string>; dropped: Element[] } {
+  reachablePending(pendingRemoved: Iterable<Element> = []): {
+    refs: Set<string>;
+    dropped: Element[];
+  } {
     const refs = new Set<string>();
     const addKeysFrom = (root: Element) => {
       this.all(root, `[id], [${PHX_MAGIC_ID}]`).forEach((el) => {
@@ -797,19 +922,37 @@ export default class PendingPatch {
         detachedPatches.push([liveEl, root]);
       }
     }
+
+    const visitedStreams = new Set<string>();
+    const detachedStreams: [string, PendingStream][] = [];
     for (const [containerId, pending] of this.streams) {
+      const byId = document.getElementById(containerId);
       const live =
-        document.getElementById(containerId) ||
+        (byId && this.view.ownsElement(byId) ? byId : null) ||
         (!this.viewEl.isConnected
           ? this.viewEl.querySelector(`#${CSS.escape(containerId)}`)
           : null);
-      if (live || refs.has(containerId)) {
+      if (live) {
+        visitedStreams.add(containerId);
         for (const item of pending.items.values()) addKeysFrom(item);
+      } else {
+        detachedStreams.push([containerId, pending]);
       }
     }
 
-    // Fixed-point: a detached locked element (or descendant of a parked element)
-    // that moved into another locked element is kept while its ancestor is in refs.
+    // Collect candidate detached containers (already parked or about to be
+    // parked in the current discard batch) so a stream container living inside
+    // a parked `data-phx-skip` subtree stays reachable as long as its parked
+    // ancestor is referenced.
+    const parkedRoots = new Set<Element>();
+    for (const el of this.parked.values()) parkedRoots.add(el);
+    for (const el of pendingRemoved) {
+      if (!el.isConnected) parkedRoots.add(el);
+    }
+
+    // Fixed-point: a detached locked element (or stream container inside a
+    // parked subtree) that moved into another locked element stays reachable
+    // while its ancestor is in `refs`.
     const isReferencedOrNested = (el: Element): boolean => {
       for (let node: Element | null = el; node; node = node.parentElement) {
         const key = this.keyOf(node);
@@ -818,14 +961,34 @@ export default class PendingPatch {
       }
       return false;
     };
+    const isContainerInReachableDetached = (containerId: string): boolean => {
+      if (refs.has(containerId)) return true;
+      if (parkedRoots.size === 0) return false;
+      const selector = `#${CSS.escape(containerId)}`;
+      for (const root of parkedRoots) {
+        const match =
+          root.id === containerId ? root : this.all(root, selector)[0];
+        if (match && isReferencedOrNested(match)) return true;
+      }
+      return false;
+    };
+
     let grew = true;
-    while (grew && detachedPatches.length > 0) {
+    while (grew && (detachedPatches.length > 0 || detachedStreams.length > 0)) {
       grew = false;
       for (const [liveEl, root] of detachedPatches) {
         if (visitedPatches.has(liveEl)) continue;
         if (isReferencedOrNested(liveEl)) {
           visitedPatches.add(liveEl);
           addKeysFrom(root);
+          grew = true;
+        }
+      }
+      for (const [containerId, pending] of detachedStreams) {
+        if (visitedStreams.has(containerId)) continue;
+        if (isContainerInReachableDetached(containerId)) {
+          visitedStreams.add(containerId);
+          for (const item of pending.items.values()) addKeysFrom(item);
           grew = true;
         }
       }
@@ -837,6 +1000,17 @@ export default class PendingPatch {
         this.patches.delete(liveEl);
         this.magicIds = null;
         dropped.push(root);
+      }
+    }
+    // Prune any queued stream whose container disappeared from both the live
+    // DOM and all reachable pending/parked subtrees, so recreating an empty
+    // container with the same ID later cannot resurrect stale rows and any
+    // LiveComponents queued inside those rows are reported destroyed.
+    for (const [containerId, pending] of detachedStreams) {
+      if (!visitedStreams.has(containerId)) {
+        this.streams.delete(containerId);
+        this.magicIds = null;
+        for (const item of pending.items.values()) dropped.push(item);
       }
     }
     return { refs, dropped };
@@ -915,9 +1089,9 @@ export default class PendingPatch {
    * Discards any parked elements whose keys are no longer referenced by any
    * pending patch or queued stream item.
    */
-  gcParked(onDiscard: (el: Element) => void) {
+  gcParked(onDiscard: (el: Element) => void, knownRefs?: Set<string>) {
     if (this.parked.size === 0) return;
-    const refs = this.referencedKeys();
+    const refs = knownRefs ?? this.referencedKeys();
     const seen = new Set<Element>();
     for (const el of this.parked.values()) {
       if (seen.has(el)) continue;
@@ -934,12 +1108,12 @@ export default class PendingPatch {
    * Returns live elements with pending patches that are no longer held by any
    * lock, ordered outermost-first so an outer patch subsumes inner ones.
    */
-  readyPatches(undoRef: number | null = null): Element[] {
+  readyPatches(): Element[] {
     if (this.patches.size === 0) return [];
     const ready: Element[] = [];
     for (const el of this.patches.keys()) {
       if (!el.isConnected) continue;
-      if (!this.lockedAncestor(el, undoRef, true)) {
+      if (!this.lockedAncestor(el, true)) {
         ready.push(el);
       }
     }
@@ -981,33 +1155,47 @@ export default class PendingPatch {
    *      Without the synthetic `reset: true` queued in step 1, `applyStream`
    *      would append `#feed-2` next to stale `#feed-1`.
    *
-   * Two cases where absence from `next` does NOT mean the stream was removed:
+   * Three cases where absence from `next` does NOT mean the stream was removed:
    * - The stream moved out of `#locked` to another part of the same diff
    *   (`fullRoot` still contains `#feed`).
+   * - The stream moved inside a newly inserted stream row in the same diff
+   *   (`extraRoots` — because `extractStreams` already pulled those stream rows
+   *   out of `fullRoot` before morphdom ran!).
    * - The stream lives inside a `data-phx-skip` component or `phx-update="ignore"`
-   *   ancestor in `next` (so `next` simply omitted its inner markup).
+   *   ancestor in `next`, `fullRoot`, or `extraRoots`.
    */
-  private markRemovedStreams(prev: Element, next: Element, fullRoot: Element) {
+  private markRemovedStreams(
+    prev: Element,
+    next: Element,
+    fullRoot: Element,
+    extraRoots: Iterable<Element> = [],
+  ): Element[] {
     const prevStreams = this.all(prev, this.streamSelector);
-    if (prevStreams.length === 0) return;
-    const nextIds = new Set(
-      [
-        ...this.all(next, this.streamSelector),
-        ...(fullRoot !== next ? this.all(fullRoot, this.streamSelector) : []),
-      ]
-        .map((el) => el.id)
-        .filter(Boolean),
-    );
-    const skippedMagicIds = new Set(
-      [
-        ...this.all(next, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`),
-        ...(fullRoot !== next
-          ? this.all(fullRoot, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`)
-          : []),
-      ].map((el) => el.getAttribute(PHX_MAGIC_ID)!),
-    );
+    if (prevStreams.length === 0) return [];
+    const searchRoots: Element[] = [next];
+    if (fullRoot !== next) searchRoots.push(fullRoot);
+    for (const extra of extraRoots) searchRoots.push(extra);
+
+    const nextIds = new Set<string>();
+    const skippedMagicIds = new Set<string>();
+    for (const root of searchRoots) {
+      for (const el of this.all(root, this.streamSelector)) {
+        if (el.id) nextIds.add(el.id);
+      }
+      for (const el of this.all(root, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`)) {
+        skippedMagicIds.add(el.getAttribute(PHX_MAGIC_ID)!);
+      }
+    }
     const isSkippedInNext = (el: Element): boolean => {
       for (let node: Element | null = el; node && node !== prev; ) {
+        if (
+          node !== el &&
+          node.matches(this.streamSelector) &&
+          node.id &&
+          nextIds.has(node.id)
+        ) {
+          return true;
+        }
         const magic = node.getAttribute(PHX_MAGIC_ID);
         if (magic && skippedMagicIds.has(magic)) return true;
         if (DOM.isIgnored(node, this.phxUpdate)) return true;
@@ -1015,17 +1203,21 @@ export default class PendingPatch {
       }
       return false;
     };
+    const dropped: Element[] = [];
     for (const s of prevStreams) {
       if (s.id && !nextIds.has(s.id) && !isSkippedInNext(s)) {
-        this.queueStream(s.id, {
-          ref: "",
-          inserts: [],
-          deleteIds: [],
-          reset: true,
-          items: new Map(),
-        });
+        dropped.push(
+          ...this.queueStream(s.id, {
+            ref: "",
+            inserts: [],
+            deleteIds: [],
+            reset: true,
+            items: new Map(),
+          }),
+        );
       }
     }
+    return dropped;
   }
 
   isInsideParked(el: Element): boolean {

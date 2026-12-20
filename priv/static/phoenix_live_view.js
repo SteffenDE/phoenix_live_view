@@ -2067,11 +2067,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
      *      subsume descendants that are actually present in `toEl` and not
      *      shielded by a stream / ignore / skipped ancestor.
      */
-    hold(fromEl, toEl, fullRoot) {
+    hold(fromEl, toEl, fullRoot, extraRoots = []) {
       const prev = this.take(fromEl);
-      this.markRemovedStreams(prev || fromEl, toEl, fullRoot || toEl);
-      this.mergeSkipped(prev, toEl);
       const replaced = prev ? [prev] : [];
+      replaced.push(
+        ...this.markRemovedStreams(prev || fromEl, toEl, fullRoot || toEl, extraRoots)
+      );
+      this.mergeSkipped(prev, toEl);
       const skippedMagicIds = new Set(
         this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`).map(
           (el) => el.getAttribute(PHX_MAGIC_ID)
@@ -2131,20 +2133,25 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       });
       return cids;
     }
-    /** Whether `el` itself has an active lock not undone by `undoRef`. */
-    isLocked(el, undoRef = null) {
-      if (!el.hasAttribute(PHX_REF_LOCK))
-        return false;
-      return !(undoRef !== null && new ElementRef(el).isLockUndoneBy(undoRef));
+    /**
+     * Whether `el` itself has an active lock.
+     *
+     * Note: `View.releaseRefs` always strips `PHX_REF_LOCK` from resolved
+     * elements before flushing pending patches, so we never match against a bare
+     * numeric `undoRef` (which would falsely bypass partial `onlyEls` unlocks or
+     * another LiveView's lock sharing the same numeric ref).
+     */
+    isLocked(el) {
+      return el.hasAttribute(PHX_REF_LOCK);
     }
     /**
      * Returns the nearest locked element within this view (following portal
      * templates), or null if none.
      */
-    lockedAncestor(el, undoRef = null, includeSelf = false) {
+    lockedAncestor(el, includeSelf = false) {
       let node = includeSelf ? el : this.parentOnPage(el);
       while (node) {
-        if (this.isLocked(node, undoRef))
+        if (this.isLocked(node))
           return node;
         if (node === this.viewEl)
           break;
@@ -2152,8 +2159,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
       return null;
     }
-    isHeld(el, undoRef = null) {
-      return this.lockedAncestor(el, undoRef, false) !== null;
+    isHeld(el) {
+      return this.lockedAncestor(el, false) !== null;
     }
     /**
      * Returns all elements matching `selector` in `root`, including inside
@@ -2302,6 +2309,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       rawStreams.forEach((stream) => rawByRef.set(String(stream[0]), stream));
       const usedRefs = /* @__PURE__ */ new Set();
       const markers = this.all(root, `[${PHX_STREAM_ID}]`);
+      const seenByContainer = /* @__PURE__ */ new Map();
       for (const marker of markers) {
         const ref = decodeURIComponent(marker.getAttribute(PHX_STREAM_ID));
         const container = marker.parentElement;
@@ -2309,6 +2317,14 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         const raw = rawByRef.get(ref);
         if (!raw || !container || !container.id)
           continue;
+        let seenRefs = seenByContainer.get(container);
+        if (!seenRefs) {
+          seenRefs = /* @__PURE__ */ new Set();
+          seenByContainer.set(container, seenRefs);
+        }
+        if (seenRefs.has(ref))
+          continue;
+        seenRefs.add(ref);
         usedRefs.add(ref);
         const [_ref, rawInserts, rawDeletes, rawReset] = raw;
         const optsById = /* @__PURE__ */ new Map();
@@ -2349,47 +2365,91 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       return { byContainer, unattached };
     }
     /**
-     * Appends a stream operation to the pending queue for `containerId`.
+     * Appends a stream operation to the pending queue for `containerId`,
+     * returning any previously queued item elements that were overwritten,
+     * deleted, or cleared by a reset so callers can report never-shown removed
+     * LiveComponents to the server.
      *
-     * When a `reset: true` op arrives, we can normally discard all previously
-     * queued ops because the reset wipes the list. The one subtle exception is a
-     * reset that ALSO has `updateOnly: true` inserts in the same op: in LiveView,
-     * `stream_insert(..., update_only: true)` after `reset: true` only keeps an
-     * item if it existed *before* the reset (e.g. via prior queued inserts). In
-     * that case we must keep the earlier ops in `pending.ops` so `simulateStream`
-     * knows the pre-reset ID set when replaying.
+     * Two subtle rules for `reset`:
+     * 1. Multi-stream containers: a real server reset (`op.ref !== ""`) only
+     *    clears previously queued ops/items belonging to `op.ref`, leaving other
+     *    streams sharing the same container intact. A synthetic reset from
+     *    `markRemovedStreams` (`op.ref === ""`) clears all refs.
+     * 2. `update_only: true` on reset: in LiveView, `stream_insert(...,
+     *    update_only: true)` after `reset: true` keeps an item only if it existed
+     *    *before* the reset (e.g. via prior queued inserts). In that case we keep
+     *    earlier ops in `pending.ops` so `simulateStream` knows the pre-reset ID
+     *    set when replaying.
      */
     queueStream(containerId, op) {
       this.magicIds = null;
+      const dropped = [];
       let pending = this.streams.get(containerId);
       if (!pending) {
-        pending = { ops: [], items: /* @__PURE__ */ new Map() };
+        pending = { ops: [], items: /* @__PURE__ */ new Map(), itemRefs: /* @__PURE__ */ new Map() };
         this.streams.set(containerId, pending);
       }
-      if (op.reset && !op.inserts.some((ins) => ins.updateOnly)) {
-        op.items.forEach((el, id) => {
-          this.mergeSkipped(pending.items.get(id), el);
-        });
-        pending.ops = [op];
-        pending.items = new Map(op.items);
-      } else {
-        pending.ops.push(op);
-        if (op.reset) {
-          op.items.forEach((el, id) => {
-            this.mergeSkipped(pending.items.get(id), el);
+      if (op.reset) {
+        const hasUpdateOnly = op.inserts.some((ins) => ins.updateOnly);
+        if (op.ref === "") {
+          pending.items.forEach((prevEl, id) => {
+            const nextEl = op.items.get(id);
+            if (nextEl)
+              this.mergeSkipped(prevEl, nextEl);
+            dropped.push(prevEl);
           });
+          pending.ops = hasUpdateOnly ? [...pending.ops, op] : [op];
           pending.items = new Map(op.items);
+          pending.itemRefs = /* @__PURE__ */ new Map();
+          op.items.forEach((_el, id) => pending.itemRefs.set(id, op.ref));
         } else {
-          for (const id of op.deleteIds) {
-            if (!op.items.has(id))
+          if (!hasUpdateOnly) {
+            pending.ops = pending.ops.filter((prevOp) => prevOp.ref !== op.ref);
+          }
+          pending.ops.push(op);
+          for (const [id, prevEl] of Array.from(pending.items)) {
+            if (pending.itemRefs.get(id) === op.ref) {
+              const nextEl = op.items.get(id);
+              if (nextEl)
+                this.mergeSkipped(prevEl, nextEl);
               pending.items.delete(id);
+              pending.itemRefs.delete(id);
+              dropped.push(prevEl);
+            }
           }
           op.items.forEach((el, id) => {
-            this.mergeSkipped(pending.items.get(id), el);
+            const prevEl = pending.items.get(id);
+            if (prevEl) {
+              this.mergeSkipped(prevEl, el);
+              dropped.push(prevEl);
+            }
             pending.items.set(id, el);
+            pending.itemRefs.set(id, op.ref);
           });
         }
+      } else {
+        pending.ops.push(op);
+        for (const id of op.deleteIds) {
+          if (!op.items.has(id)) {
+            const prevEl = pending.items.get(id);
+            if (prevEl) {
+              dropped.push(prevEl);
+              pending.items.delete(id);
+              pending.itemRefs.delete(id);
+            }
+          }
+        }
+        op.items.forEach((el, id) => {
+          const prevEl = pending.items.get(id);
+          if (prevEl) {
+            this.mergeSkipped(prevEl, el);
+            dropped.push(prevEl);
+          }
+          pending.items.set(id, el);
+          pending.itemRefs.set(id, op.ref);
+        });
       }
+      return dropped;
     }
     /**
      * Simulates a sequence of stream operations on an ordered list of existing
@@ -2404,57 +2464,107 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
      *    their client state and hooks stay intact.
      * 3. The exact same simulator handles normal unlocked stream updates too (a
      *    1-op list), eliminating duplicate stream ordering/limiting logic.
+     *
+     * Uses a companion `idSet` for O(1) membership checks and a reversed `front`
+     * buffer for O(1) batch `at: 0` prepends so bulk inserts (e.g. 8,000 rows)
+     * stay O(N) rather than O(N^2).
      */
-    static simulateStream(initialIds, ops, mergedItems) {
+    static simulateStream(initialIds, ops, mergedItems, initialRefById) {
       let ids = initialIds.slice();
+      const idSet = new Set(ids);
       const touched = /* @__PURE__ */ new Set();
-      const refById = /* @__PURE__ */ new Map();
+      const refById = new Map(initialRefById || []);
       const items = new Map(mergedItems || []);
+      let front = [];
+      const flushFront = () => {
+        if (front.length > 0) {
+          front.reverse();
+          ids = front.concat(ids);
+          front = [];
+        }
+      };
       for (const op of ops) {
         let prevIds = null;
         if (op.reset) {
-          prevIds = new Set(ids);
-          ids = [];
-          touched.clear();
+          flushFront();
+          if (op.ref === "") {
+            prevIds = new Set(ids);
+            ids = [];
+            idSet.clear();
+            touched.clear();
+            refById.clear();
+          } else {
+            prevIds = /* @__PURE__ */ new Set();
+            const kept = [];
+            for (const id of ids) {
+              if (refById.get(id) === op.ref) {
+                prevIds.add(id);
+                idSet.delete(id);
+                touched.delete(id);
+                refById.delete(id);
+              } else {
+                kept.push(id);
+              }
+            }
+            ids = kept;
+          }
         }
         if (op.deleteIds.length > 0) {
+          flushFront();
           const del = new Set(op.deleteIds);
           ids = ids.filter((id) => !del.has(id));
-          del.forEach((id) => touched.delete(id));
+          del.forEach((id) => {
+            idSet.delete(id);
+            touched.delete(id);
+            refById.delete(id);
+          });
         }
-        op.items.forEach((el, id) => {
-          if (!mergedItems)
-            items.set(id, el);
-        });
+        if (!mergedItems) {
+          op.items.forEach((el, id) => items.set(id, el));
+        }
         for (const { id, at, limit, updateOnly } of op.inserts) {
-          const exists = ids.includes(id);
-          if (exists) {
+          if (idSet.has(id)) {
             touched.add(id);
             refById.set(id, op.ref);
           } else if (!updateOnly || (prevIds == null ? void 0 : prevIds.has(id))) {
-            if (at === 0) {
-              ids.unshift(id);
-            } else if (at === -1 || at >= ids.length) {
-              ids.push(id);
+            if (at === 0 && limit === null) {
+              front.push(id);
             } else {
-              ids.splice(at, 0, id);
+              flushFront();
+              if (at === 0) {
+                ids.unshift(id);
+              } else if (at === -1 || at >= ids.length) {
+                ids.push(id);
+              } else {
+                ids.splice(at, 0, id);
+              }
             }
+            idSet.add(id);
             touched.add(id);
             refById.set(id, op.ref);
             if (limit !== null) {
               if (limit < 0 && ids.length > -limit) {
                 const evicted = ids.slice(0, ids.length + limit);
                 ids = ids.slice(ids.length + limit);
-                evicted.forEach((evId) => touched.delete(evId));
+                for (const evId of evicted) {
+                  idSet.delete(evId);
+                  touched.delete(evId);
+                  refById.delete(evId);
+                }
               } else if (limit >= 0 && ids.length > limit) {
                 const evicted = ids.slice(limit);
                 ids = ids.slice(0, limit);
-                evicted.forEach((evId) => touched.delete(evId));
+                for (const evId of evicted) {
+                  idSet.delete(evId);
+                  touched.delete(evId);
+                  refById.delete(evId);
+                }
               }
             }
           }
         }
       }
+      flushFront();
       return { ids, touched, refById, items };
     }
     /**
@@ -2618,7 +2728,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
      * in `refs` keeps Scenario B alive (along with anything `toEl_v1` references)
      * while cleanly dropping and discarding Scenario A.
      */
-    reachablePending() {
+    reachablePending(pendingRemoved = []) {
       const refs = /* @__PURE__ */ new Set();
       const addKeysFrom = (root) => {
         this.all(root, `[id], [${PHX_MAGIC_ID}]`).forEach((el) => {
@@ -2639,12 +2749,25 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           detachedPatches.push([liveEl, root]);
         }
       }
+      const visitedStreams = /* @__PURE__ */ new Set();
+      const detachedStreams = [];
       for (const [containerId, pending] of this.streams) {
-        const live = document.getElementById(containerId) || (!this.viewEl.isConnected ? this.viewEl.querySelector(`#${CSS.escape(containerId)}`) : null);
-        if (live || refs.has(containerId)) {
+        const byId = document.getElementById(containerId);
+        const live = (byId && this.view.ownsElement(byId) ? byId : null) || (!this.viewEl.isConnected ? this.viewEl.querySelector(`#${CSS.escape(containerId)}`) : null);
+        if (live) {
+          visitedStreams.add(containerId);
           for (const item of pending.items.values())
             addKeysFrom(item);
+        } else {
+          detachedStreams.push([containerId, pending]);
         }
+      }
+      const parkedRoots = /* @__PURE__ */ new Set();
+      for (const el of this.parked.values())
+        parkedRoots.add(el);
+      for (const el of pendingRemoved) {
+        if (!el.isConnected)
+          parkedRoots.add(el);
       }
       const isReferencedOrNested = (el) => {
         for (let node = el; node; node = node.parentElement) {
@@ -2655,8 +2778,21 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         }
         return false;
       };
+      const isContainerInReachableDetached = (containerId) => {
+        if (refs.has(containerId))
+          return true;
+        if (parkedRoots.size === 0)
+          return false;
+        const selector = `#${CSS.escape(containerId)}`;
+        for (const root of parkedRoots) {
+          const match = root.id === containerId ? root : this.all(root, selector)[0];
+          if (match && isReferencedOrNested(match))
+            return true;
+        }
+        return false;
+      };
       let grew = true;
-      while (grew && detachedPatches.length > 0) {
+      while (grew && (detachedPatches.length > 0 || detachedStreams.length > 0)) {
         grew = false;
         for (const [liveEl, root] of detachedPatches) {
           if (visitedPatches.has(liveEl))
@@ -2667,6 +2803,16 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             grew = true;
           }
         }
+        for (const [containerId, pending] of detachedStreams) {
+          if (visitedStreams.has(containerId))
+            continue;
+          if (isContainerInReachableDetached(containerId)) {
+            visitedStreams.add(containerId);
+            for (const item of pending.items.values())
+              addKeysFrom(item);
+            grew = true;
+          }
+        }
       }
       const dropped = [];
       for (const [liveEl, root] of detachedPatches) {
@@ -2674,6 +2820,14 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           this.patches.delete(liveEl);
           this.magicIds = null;
           dropped.push(root);
+        }
+      }
+      for (const [containerId, pending] of detachedStreams) {
+        if (!visitedStreams.has(containerId)) {
+          this.streams.delete(containerId);
+          this.magicIds = null;
+          for (const item of pending.items.values())
+            dropped.push(item);
         }
       }
       return { refs, dropped };
@@ -2752,10 +2906,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
      * Discards any parked elements whose keys are no longer referenced by any
      * pending patch or queued stream item.
      */
-    gcParked(onDiscard) {
+    gcParked(onDiscard, knownRefs) {
       if (this.parked.size === 0)
         return;
-      const refs = this.referencedKeys();
+      const refs = knownRefs != null ? knownRefs : this.referencedKeys();
       const seen = /* @__PURE__ */ new Set();
       for (const el of this.parked.values()) {
         if (seen.has(el))
@@ -2773,14 +2927,14 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
      * Returns live elements with pending patches that are no longer held by any
      * lock, ordered outermost-first so an outer patch subsumes inner ones.
      */
-    readyPatches(undoRef = null) {
+    readyPatches() {
       if (this.patches.size === 0)
         return [];
       const ready = [];
       for (const el of this.patches.keys()) {
         if (!el.isConnected)
           continue;
-        if (!this.lockedAncestor(el, undoRef, true)) {
+        if (!this.lockedAncestor(el, true)) {
           ready.push(el);
         }
       }
@@ -2822,30 +2976,40 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
      *      Without the synthetic `reset: true` queued in step 1, `applyStream`
      *      would append `#feed-2` next to stale `#feed-1`.
      *
-     * Two cases where absence from `next` does NOT mean the stream was removed:
+     * Three cases where absence from `next` does NOT mean the stream was removed:
      * - The stream moved out of `#locked` to another part of the same diff
      *   (`fullRoot` still contains `#feed`).
+     * - The stream moved inside a newly inserted stream row in the same diff
+     *   (`extraRoots` — because `extractStreams` already pulled those stream rows
+     *   out of `fullRoot` before morphdom ran!).
      * - The stream lives inside a `data-phx-skip` component or `phx-update="ignore"`
-     *   ancestor in `next` (so `next` simply omitted its inner markup).
+     *   ancestor in `next`, `fullRoot`, or `extraRoots`.
      */
-    markRemovedStreams(prev, next, fullRoot) {
+    markRemovedStreams(prev, next, fullRoot, extraRoots = []) {
       const prevStreams = this.all(prev, this.streamSelector);
       if (prevStreams.length === 0)
-        return;
-      const nextIds = new Set(
-        [
-          ...this.all(next, this.streamSelector),
-          ...fullRoot !== next ? this.all(fullRoot, this.streamSelector) : []
-        ].map((el) => el.id).filter(Boolean)
-      );
-      const skippedMagicIds = new Set(
-        [
-          ...this.all(next, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`),
-          ...fullRoot !== next ? this.all(fullRoot, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`) : []
-        ].map((el) => el.getAttribute(PHX_MAGIC_ID))
-      );
+        return [];
+      const searchRoots = [next];
+      if (fullRoot !== next)
+        searchRoots.push(fullRoot);
+      for (const extra of extraRoots)
+        searchRoots.push(extra);
+      const nextIds = /* @__PURE__ */ new Set();
+      const skippedMagicIds = /* @__PURE__ */ new Set();
+      for (const root of searchRoots) {
+        for (const el of this.all(root, this.streamSelector)) {
+          if (el.id)
+            nextIds.add(el.id);
+        }
+        for (const el of this.all(root, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`)) {
+          skippedMagicIds.add(el.getAttribute(PHX_MAGIC_ID));
+        }
+      }
       const isSkippedInNext = (el) => {
         for (let node = el; node && node !== prev; ) {
+          if (node !== el && node.matches(this.streamSelector) && node.id && nextIds.has(node.id)) {
+            return true;
+          }
           const magic = node.getAttribute(PHX_MAGIC_ID);
           if (magic && skippedMagicIds.has(magic))
             return true;
@@ -2855,17 +3019,21 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         }
         return false;
       };
+      const dropped = [];
       for (const s of prevStreams) {
         if (s.id && !nextIds.has(s.id) && !isSkippedInNext(s)) {
-          this.queueStream(s.id, {
-            ref: "",
-            inserts: [],
-            deleteIds: [],
-            reset: true,
-            items: /* @__PURE__ */ new Map()
-          });
+          dropped.push(
+            ...this.queueStream(s.id, {
+              ref: "",
+              inserts: [],
+              deleteIds: [],
+              reset: true,
+              items: /* @__PURE__ */ new Map()
+            })
+          );
         }
       }
+      return dropped;
     }
     isInsideParked(el) {
       for (const parkedEl of this.parked.values()) {
@@ -3434,7 +3602,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
   // js/phoenix_live_view/dom_patch.ts
   var DOMPatch = class {
     constructor(view, container, html, streams, targetCID, opts = {}) {
-      var _a, _b, _c;
+      var _a, _b;
       this.view = view;
       this.liveSocket = view.liveSocket;
       this.container = container;
@@ -3452,9 +3620,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.afterPhxChildAddedCallbacks = [];
       this.afterDiscardedCallbacks = [];
       this.afterTransitionsDiscardedCallbacks = [];
-      this.withChildren = (_a = opts.withChildren) != null ? _a : opts.undoRef !== void 0 && container !== view.el;
-      this.undoRef = (_b = opts.undoRef) != null ? _b : null;
-      this.streamsOnly = (_c = opts.streamsOnly) != null ? _c : false;
+      this.withChildren = (_a = opts.withChildren) != null ? _a : false;
+      this.streamsOnly = (_b = opts.streamsOnly) != null ? _b : false;
     }
     beforeUpdated(callback) {
       this.beforeUpdatedCallbacks.push(callback);
@@ -3494,18 +3661,22 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (!this.streamsOnly && !toRoot)
         return true;
       const { byContainer: incomingStreams } = toRoot instanceof Element ? pending.extractStreams(toRoot, this.streams) : { byContainer: /* @__PURE__ */ new Map() };
+      const allIncomingStreamItems = [];
       incomingStreams.forEach((ops) => {
         ops.forEach((op) => {
           op.inserts.forEach((ins) => {
             this.streamInserts[ins.id] = ins;
           });
+          op.items.forEach((el) => allIncomingStreamItems.push(el));
         });
       });
-      if (targetContainer === view.el && !this.withChildren && toRoot instanceof Element && pending.isLocked(targetContainer, this.undoRef)) {
+      if (targetContainer === view.el && !this.withChildren && toRoot instanceof Element && pending.isLocked(targetContainer)) {
         incomingStreams.forEach((ops, containerId) => {
-          ops.forEach((op) => pending.queueStream(containerId, op));
+          ops.forEach((op) => {
+            pending.queueStream(containerId, op).forEach((prev) => view.trackReplacedPending(prev));
+          });
         });
-        pending.hold(targetContainer, toRoot).forEach((prev) => view.trackReplacedPending(prev));
+        pending.hold(targetContainer, toRoot, toRoot, allIncomingStreamItems).forEach((prev) => view.trackReplacedPending(prev));
         return true;
       }
       const focused = liveSocket.getActiveElement();
@@ -3561,17 +3732,31 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         }
       };
       const restoreDescendants = (el, morphRoot, doMorph) => {
-        if (!view.hasRestorables() && morphRoot === view.el)
+        const hasRestorables = view.hasRestorables();
+        if (!hasRestorables && morphRoot === view.el)
           return;
-        for (const child of Array.from(el.children)) {
-          const restored = this.takeRestorable(child, morphRoot, restoredNodes);
-          if (restored && restored.nodeName === child.nodeName) {
-            child.replaceWith(restored);
-            restoredNodes.add(restored);
-            afterMorph.push(() => doMorph(restored, child, true));
-          } else {
-            restoreDescendants(child, morphRoot, doMorph);
+        let child = el.firstElementChild;
+        while (child) {
+          const current = child;
+          const next = current.nextElementSibling;
+          if (hasRestorables || current.id || current.hasAttribute(PHX_COMPONENT)) {
+            const restored = this.takeRestorable(
+              current,
+              morphRoot,
+              restoredNodes
+            );
+            if (restored && restored.nodeName === current.nodeName) {
+              current.replaceWith(restored);
+              restoredNodes.add(restored);
+              afterMorph.push(() => doMorph(restored, current, true));
+              child = next;
+              continue;
+            }
           }
+          if (current.firstElementChild) {
+            restoreDescendants(current, morphRoot, doMorph);
+          }
+          child = next;
         }
       };
       const morph = (morphTarget, source, withChildren = this.withChildren) => {
@@ -3695,14 +3880,14 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             const focusedSelectChanged = isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
             if (this.skipCIDSibling(toEl)) {
               const magicId = toEl.getAttribute(PHX_MAGIC_ID);
-              if (pending.isLocked(fromEl, this.undoRef)) {
+              if (pending.isLocked(fromEl)) {
                 if (magicId) {
                   const stolen = pending.takeSkippedUpdate(
                     magicId,
                     replacedPending
                   );
                   if (stolen) {
-                    pending.hold(fromEl, stolen, stolen).forEach((prev) => {
+                    pending.hold(fromEl, stolen, stolen, allIncomingStreamItems).forEach((prev) => {
                       replacedPending.push(prev);
                       view.trackReplacedPending(prev);
                     });
@@ -3735,17 +3920,23 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               });
               return false;
             }
-            if (pending.isLocked(fromEl, this.undoRef)) {
+            if (pending.isLocked(fromEl)) {
               pending.all(toEl, `[${phxUpdate}="${PHX_STREAM}"]`).forEach((streamEl) => {
                 if (streamEl.id && incomingStreams.has(streamEl.id)) {
-                  incomingStreams.get(streamEl.id).forEach((op) => pending.queueStream(streamEl.id, op));
+                  incomingStreams.get(streamEl.id).forEach((op) => {
+                    pending.queueStream(streamEl.id, op).forEach((prev) => {
+                      replacedPending.push(prev);
+                      view.trackReplacedPending(prev);
+                    });
+                  });
                   incomingStreams.delete(streamEl.id);
                 }
               });
               pending.hold(
                 fromEl,
                 toEl,
-                toRoot instanceof Element ? toRoot : toEl
+                toRoot instanceof Element ? toRoot : toEl,
+                allIncomingStreamItems
               ).forEach((prev) => {
                 replacedPending.push(prev);
                 view.trackReplacedPending(prev);
@@ -3819,11 +4010,14 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const applyStream = (liveContainer, pendingStream) => {
         const liveMap = /* @__PURE__ */ new Map();
         const initialIds = [];
+        const initialRefById = /* @__PURE__ */ new Map();
         let nonStreamAnchor = null;
-        for (const child of Array.from(liveContainer.children)) {
-          if (child.hasAttribute(PHX_STREAM_REF)) {
+        for (let child = liveContainer.firstElementChild; child; child = child.nextElementSibling) {
+          const ref = child.getAttribute(PHX_STREAM_REF);
+          if (ref !== null) {
             initialIds.push(child.id);
             liveMap.set(child.id, child);
+            initialRefById.set(child.id, ref);
           } else if (!nonStreamAnchor) {
             nonStreamAnchor = child;
           }
@@ -3831,7 +4025,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         const { ids, touched, refById, items } = PendingPatch.simulateStream(
           initialIds,
           pendingStream.ops,
-          pendingStream.items
+          pendingStream.items,
+          initialRefById
         );
         const finalSet = new Set(ids);
         for (const [id, child] of liveMap) {
@@ -3839,12 +4034,34 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             this.removeEl(child);
           }
         }
+        for (const [id, itemEl] of items) {
+          if (!finalSet.has(id) && !liveMap.has(id)) {
+            replacedPending.push(itemEl);
+            view.trackReplacedPending(itemEl);
+          }
+        }
         let anchor = nonStreamAnchor;
+        let frag = null;
+        let fragAdded = [];
+        const flushFrag = () => {
+          if (!frag)
+            return;
+          const firstInserted = frag.firstElementChild;
+          liveContainer.insertBefore(frag, anchor);
+          for (let j = fragAdded.length - 1; j >= 0; j--) {
+            notifyAddedTree(fragAdded[j]);
+          }
+          if (firstInserted)
+            anchor = firstInserted;
+          frag = null;
+          fragAdded = [];
+        };
         for (let i = ids.length - 1; i >= 0; i--) {
           const id = ids[i];
           const existing = liveMap.get(id);
           const itemEl = items.get(id);
           let node = existing;
+          let isNewDetached = false;
           if (existing) {
             if (touched.has(id) && itemEl) {
               const ref = refById.get(id);
@@ -3875,18 +4092,25 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               );
               restoreDescendants(itemEl, liveContainer, morph);
               node = itemEl;
+              isNewDetached = true;
             }
           }
           if (node) {
-            if (node.parentElement !== liveContainer || node.nextElementSibling !== anchor) {
-              this.moveOrInsertBefore(liveContainer, node, anchor);
+            if (isNewDetached) {
+              if (!frag)
+                frag = document.createDocumentFragment();
+              frag.insertBefore(node, frag.firstChild);
+              fragAdded.push(node);
+            } else {
+              flushFrag();
+              if (node.parentElement !== liveContainer || node.nextElementSibling !== anchor) {
+                this.moveOrInsertBefore(liveContainer, node, anchor);
+              }
+              anchor = node;
             }
-            if (!existing && node === itemEl) {
-              notifyAddedTree(node);
-            }
-            anchor = node;
           }
         }
+        flushFrag();
       };
       this.trackBeforeUpdated(container, container);
       liveSocket.time("morphdom", () => {
@@ -3921,7 +4145,12 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           pendingAfter.forEach((fn) => fn());
         }
         incomingStreams.forEach((ops, containerId) => {
-          ops.forEach((op) => pending.queueStream(containerId, op));
+          ops.forEach((op) => {
+            pending.queueStream(containerId, op).forEach((prev) => {
+              replacedPending.push(prev);
+              view.trackReplacedPending(prev);
+            });
+          });
         });
         let pass = 0;
         let progressed = true;
@@ -3938,7 +4167,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             const liveContainer = this.findLiveElement(containerId);
             if (!liveContainer)
               continue;
-            if (pending.lockedAncestor(liveContainer, this.undoRef, true)) {
+            if (pending.lockedAncestor(liveContainer, true)) {
               continue;
             }
             pending.deleteStream(containerId);
@@ -4071,7 +4300,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     // insertBefore otherwise. Passing `ref === null` moves to the end.
     // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
     moveOrInsertBefore(parent, child, ref) {
-      if (typeof parent.moveBefore === "function") {
+      if (child.isConnected && typeof parent.moveBefore === "function") {
         try {
           parent.moveBefore(child, ref);
           return;
@@ -6326,7 +6555,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         this.discardBatch = null;
         const toDestroy = [];
         const hasPending = this.pendingPatch.patches.size > 0 || this.pendingPatch.streams.size > 0;
-        const { refs, dropped } = hasPending ? this.pendingPatch.reachablePending() : { refs: /* @__PURE__ */ new Set(), dropped: [] };
+        const { refs, dropped } = hasPending ? this.pendingPatch.reachablePending(batch.removed) : { refs: /* @__PURE__ */ new Set(), dropped: [] };
         dropped.forEach((root) => batch.replacedPending.push(root));
         batch.removed.forEach((el) => {
           if (el.isConnected || this.pendingPatch.isInsideParked(el))
@@ -6340,7 +6569,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           this.finalizeRemoved(toDestroy, batch.pruneCids);
         }
         this.pendingPatch.gcParked(
-          (parkedEl) => this.finalizeRemoved([parkedEl], batch.pruneCids)
+          (parkedEl) => this.finalizeRemoved([parkedEl], batch.pruneCids),
+          refs
         );
         if (batch.pruneCids && batch.replacedPending.length > 0) {
           const cids = /* @__PURE__ */ new Set();
@@ -6351,7 +6581,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             cids.forEach((cid) => {
               if (!this.pendingPatch.hasComponent(cid)) {
                 const live = this.findComponent(cid);
-                if (!live || this.pendingPatch.lockedAncestor(live, null, true)) {
+                if (!live || this.pendingPatch.lockedAncestor(live, true)) {
                   this.rendered.resetRender(cid);
                 }
               }
@@ -6437,6 +6667,23 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             this.pendingPatch.patches.delete(liveEl);
             this.pendingPatch.componentCIDsIn(pendingTree).forEach((cid) => droppedPendingCids.push(cid));
           }
+        }
+        if (this.pendingPatch.streams.size > 0) {
+          const streamSelector = `[${this.binding(PHX_UPDATE)}="stream"]`;
+          this.pendingPatch.all(el, streamSelector).forEach((streamEl) => {
+            if (!streamEl.id)
+              return;
+            const pendingStream = this.pendingPatch.streams.get(streamEl.id);
+            if (!pendingStream)
+              return;
+            const live = document.getElementById(streamEl.id);
+            if (live && this.ownsElement(live))
+              return;
+            this.pendingPatch.deleteStream(streamEl.id);
+            pendingStream.items.forEach((item) => {
+              this.pendingPatch.componentCIDsIn(item).forEach((cid) => droppedPendingCids.push(cid));
+            });
+          });
         }
         if (dom_default.isPhxChild(el) || dom_default.isPhxSticky(el)) {
           this.liveSocket.destroyViewByEl(el);
@@ -6612,11 +6859,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               if (inPending) {
                 this.patchPendingComponent(cid, inPending.replace);
               } else if (liveEl) {
-                const lock = this.pendingPatch.lockedAncestor(
-                  liveEl,
-                  null,
-                  false
-                );
+                const lock = this.pendingPatch.lockedAncestor(liveEl, false);
                 if (lock) {
                   if (this.pendingPatch.isProtectedInLockedAncestor(liveEl, lock)) {
                     this.holdComponentPatch(cid, liveEl);
@@ -6671,7 +6914,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const absent = [];
       for (const cid of cids) {
         const liveEl = this.findComponent(cid);
-        if (liveEl && !this.pendingPatch.lockedAncestor(liveEl, null, false)) {
+        if (liveEl && !this.pendingPatch.lockedAncestor(liveEl, false)) {
           found.set(cid, { cid, el: liveEl, inPending: null, liveEl });
           continue;
         }
@@ -6716,7 +6959,9 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         return null;
       const { byContainer } = this.pendingPatch.extractStreams(toEl, streams);
       byContainer.forEach((ops, containerId) => {
-        ops.forEach((op) => this.pendingPatch.queueStream(containerId, op));
+        ops.forEach((op) => {
+          this.pendingPatch.queueStream(containerId, op).forEach((prev) => this.trackReplacedPending(prev));
+        });
       });
       return toEl;
     }
@@ -7267,7 +7512,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
       return {
         flush: () => {
-          affectedViews.forEach((view) => view.flushPending(ref));
+          affectedViews.forEach((view) => view.flushPending());
         },
         emitEvents: () => {
           undoEvents.forEach((fn) => fn());
@@ -7276,31 +7521,30 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     /**
      * Flushes all pending patches and queued streams that are no longer blocked
-     * by any active lock (or whose lock is undone by `undoRef`).
+     * by any active lock.
      *
      * Runs in a loop because flushing an outer pending patch can restore a
      * previously parked element or move a child out of a locked region, which
      * makes additional pending patches or streams eligible to flush in the next
      * iteration.
      */
-    flushPending(undoRef = null) {
+    flushPending() {
       if (this.pendingPatch.isEmpty())
         return;
       let phxChildrenAdded = false;
       let progressed = true;
       while (progressed) {
         progressed = false;
-        const ready = this.pendingPatch.readyPatches(undoRef);
+        const ready = this.pendingPatch.readyPatches();
         for (const el of ready) {
           if (!el.isConnected)
             continue;
-          if (this.pendingPatch.lockedAncestor(el, undoRef, true))
+          if (this.pendingPatch.lockedAncestor(el, true))
             continue;
           const pending = this.pendingPatch.take(el);
           if (!pending)
             continue;
           const patch = new DOMPatch(this, el, pending, /* @__PURE__ */ new Set(), null, {
-            undoRef: undoRef != null ? undoRef : void 0,
             withChildren: el !== this.el
           });
           if (this.performPatch(patch, true)) {
@@ -7308,9 +7552,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           }
           progressed = true;
         }
-        if (this.hasUnlockedPendingStream(undoRef)) {
+        if (this.hasUnlockedPendingStream()) {
           const patch = new DOMPatch(this, this.el, "", /* @__PURE__ */ new Set(), null, {
-            undoRef: undoRef != null ? undoRef : void 0,
             streamsOnly: true
           });
           if (this.performPatch(patch, true)) {
@@ -7323,12 +7566,12 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         this.joinNewChildren();
       }
     }
-    hasUnlockedPendingStream(undoRef) {
+    hasUnlockedPendingStream() {
       if (this.pendingPatch.streams.size === 0)
         return false;
       for (const containerId of this.pendingPatch.streams.keys()) {
         const liveContainer = document.getElementById(containerId) || (!this.el.isConnected ? this.el.querySelector(`#${CSS.escape(containerId)}`) : null);
-        if (liveContainer && this.ownsElement(liveContainer) && !this.pendingPatch.lockedAncestor(liveContainer, undoRef, true)) {
+        if (liveContainer && this.ownsElement(liveContainer) && !this.pendingPatch.lockedAncestor(liveContainer, true)) {
           return true;
         }
       }
