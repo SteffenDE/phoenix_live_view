@@ -197,6 +197,16 @@ export default class ClonePatch {
       const child = children[i];
       const source = this.clone.inCopy(child)!;
       const isMoved = this.clone.moved.delete(source);
+      // Sync stream ownership even when `PHX_SKIP` skipped `onBeforeElUpdated`
+      // on an unchanged component moved between two streams.
+      if (child instanceof Element && source instanceof Element) {
+        const ref = source.getAttribute(PHX_STREAM_REF);
+        if (ref !== null && child.getAttribute(PHX_STREAM_REF) !== ref) {
+          DOM.putSticky(child, PHX_STREAM_REF, (el) =>
+            el.setAttribute(PHX_STREAM_REF, ref),
+          );
+        }
+      }
       if (!child.parentNode) {
         // Batch consecutive newly created stream items into a single
         // DocumentFragment insertion (avoids O(N) individual layout hits

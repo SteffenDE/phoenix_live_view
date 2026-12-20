@@ -5,6 +5,8 @@ import {
   PHX_ROOT_ID,
   PHX_SESSION,
   PHX_SKIP,
+  PHX_STICKY,
+  PHX_VIEW_SELECTOR,
   PHX_MAGIC_ID,
   PHX_STATIC,
   PHX_TRIGGER_ACTION,
@@ -53,7 +55,8 @@ export default class DOMPatch {
   private streams: Stream;
   private streamInserts: Record<string, any>;
   private targetCID: number | null;
-  private pendingRemoves: any[];
+  private pendingRemoves: Element[];
+  private deferPendingRemoves: boolean;
   private phxRemove: string;
   private targetContainer: Element;
   private beforeUpdatedCallbacks: BeforeUpdatedCallback[];
@@ -80,6 +83,7 @@ export default class DOMPatch {
       clone?: ViewClone;
       isFromClone?: boolean;
       places?: ComponentPlaces;
+      pendingRemoves?: Element[];
     } = {},
   ) {
     this.view = view;
@@ -90,7 +94,8 @@ export default class DOMPatch {
     this.streams = streams;
     this.streamInserts = {};
     this.targetCID = targetCID;
-    this.pendingRemoves = [];
+    this.pendingRemoves = opts.pendingRemoves ?? [];
+    this.deferPendingRemoves = opts.pendingRemoves !== undefined;
     this.phxRemove = this.liveSocket.binding("remove");
     // If we patch a component, we always pass a string
     this.clone = opts.clone ?? null;
@@ -99,8 +104,7 @@ export default class DOMPatch {
     if (targetCID) {
       this.targetContainer = this.clone
         ? this.clone.findComponent(targetCID)!
-        : this.view.findComponent(targetCID) ||
-          DOM.getComponent(this.view.id, targetCID);
+        : DOM.getComponent(this.view.id, targetCID);
     } else {
       this.targetContainer = container;
     }
@@ -168,17 +172,7 @@ export default class DOMPatch {
       }
       if (clone) return clone.byId(id);
       const byId = document.getElementById(id);
-      if (byId && view.ownsElement(byId)) return byId;
-      // A child LiveView parked behind a parent's lock is detached from
-      // `document`; fall back to searching its own detached root (N20).
-      if (!view.el.isConnected) {
-        const inView =
-          view.el.id === id
-            ? view.el
-            : view.el.querySelector(`#${CSS.escape(id)}`);
-        if (inView && view.ownsElement(inView)) return inView;
-      }
-      return null;
+      return byId && view.ownsElement(byId) ? byId : null;
     };
 
     const focused = clone ? null : liveSocket.getActiveElement();
@@ -202,12 +196,17 @@ export default class DOMPatch {
     const deferredStreamDiscards: Array<Element> = [];
     const ignoredContainers = new Set<Element>();
 
+    // Only cancel pending removals that were queued during THIS diff (whose
+    // transitions have not started yet). An element already fading from an
+    // earlier diff may be running JS.hide(), so we must not reuse it (B3/H2).
+    const isAlreadyFading = (el: Element): boolean =>
+      DOM.private(el, "removing") === this.view.id &&
+      !this.pendingRemoves.includes(el);
+
     const cancelPendingRemove = (el: Element) => {
       const idx = this.pendingRemoves.indexOf(el);
       if (idx !== -1) {
         this.pendingRemoves.splice(idx, 1);
-      }
-      if (DOM.private(el, "removing") === this.view.id) {
         DOM.deletePrivate(el, "removing");
       }
     };
@@ -260,7 +259,12 @@ export default class DOMPatch {
       }
       if (el.id) {
         const existing = findScopedById(el.id);
-        if (existing && !containerEl.contains(existing)) return existing;
+        if (
+          existing &&
+          !containerEl.contains(existing) &&
+          !isAlreadyFading(existing)
+        )
+          return existing;
       }
       const cid = el.getAttribute(PHX_COMPONENT);
       if (cid && el.getAttribute(PHX_VIEW_REF) === view.id) {
@@ -268,8 +272,13 @@ export default class DOMPatch {
           ? DOM.findComponent(view.id, parseInt(cid, 10), targetContainer)
           : clone
             ? clone.findComponent(parseInt(cid, 10))
-            : view.findComponent(parseInt(cid, 10));
-        if (existing && !containerEl.contains(existing)) return existing;
+            : DOM.findComponent(view.id, parseInt(cid, 10));
+        if (
+          existing &&
+          !containerEl.contains(existing) &&
+          !isAlreadyFading(existing)
+        )
+          return existing;
       }
       return null;
     };
@@ -664,8 +673,8 @@ export default class DOMPatch {
 
     const applyStream = (liveContainer: Element, ops: StreamOp[]) => {
       if (isInsideIgnored(liveContainer)) {
-        // Compatibility with `main`: an existing `phx-update="ignore"` ancestor
-        // blocks stream inserts and resets into its subtree, while explicit
+        // An existing `phx-update="ignore"` ancestor blocks stream inserts and
+        // resets into its subtree (preserving ignored content), while explicit
         // `stream_delete` operations still remove matching items.
         ops = ops
           .filter((op) => op.deleteIds.length > 0)
@@ -689,40 +698,27 @@ export default class DOMPatch {
       ) {
         const ref = child.getAttribute(PHX_STREAM_REF);
         if (ref !== null) {
-          initialIds.push(child.id);
-          liveMap.set(child.id, child);
-          initialRefById.set(child.id, ref);
+          if (!isAlreadyFading(child)) {
+            initialIds.push(child.id);
+            liveMap.set(child.id, child);
+            initialRefById.set(child.id, ref);
+          }
+          // Only trailing non-stream children (e.g. an empty-state row after
+          // all stream items) anchor appends; client-inserted nodes between
+          // stream rows must not pull appended rows ahead of later rows.
+          nonStreamAnchor = null;
         } else if (!nonStreamAnchor) {
           nonStreamAnchor = child;
         }
       }
 
-      const { ids, touched, refById, items } = simulateStream(
+      const { ids, touched, repositioned, refById, items } = simulateStream(
         initialIds,
         ops,
-        undefined,
         initialRefById,
       );
       const finalSet = new Set(ids);
-      const hasReset = ops.some((op) => op.reset);
       let containerChanged = false;
-
-      // The backwards walk below can place a deleted-and-reinserted row at its
-      // new index (e.g. moving the last row to `at: 0`) by shifting its
-      // siblings behind it rather than moving the row itself. Mark surviving
-      // delete+reinsert rows explicitly so `ClonePatch.patchStream` replays
-      // their move onto the live DOM.
-      if (clone) {
-        for (const { deleteIds } of ops) {
-          for (const id of deleteIds) {
-            const row = liveMap.get(id);
-            if (row && finalSet.has(id)) {
-              clone.moved.add(row);
-              containerChanged = true;
-            }
-          }
-        }
-      }
 
       // 1. Remove deleted or evicted live stream items, detaching any
       //    LiveComponents for `ComponentPlaces` and deferring discard so
@@ -730,6 +726,7 @@ export default class DOMPatch {
       for (const [id, child] of liveMap) {
         if (!finalSet.has(id)) {
           containerChanged = true;
+          clone?.visited.delete(child);
           if (!this.maybePendingRemove(child)) {
             const detachedSelf = this.places?.detach(child) ?? false;
             if (!detachedSelf) {
@@ -741,38 +738,23 @@ export default class DOMPatch {
         }
       }
       // Report any incoming stream items evicted before reaching the DOM (N5)
-      // so newly mounted LiveComponents inside them are destroyed on the server
-      // without duplicating CIDs already detached from the evicted live row.
+      // without parking them in `pendingRemoval` (they were never mounted, so
+      // if the same CID returns later its hooks must mount fresh - H4).
       for (const [id, itemEl] of items) {
         if (!finalSet.has(id)) {
           if (this.places) {
-            const compSelector = `[${PHX_VIEW_REF}="${view.id}"][${PHX_COMPONENT}]`;
-            const liveChild = liveMap.get(id);
-            const liveCids = new Set<string>();
-            if (liveChild) {
-              if (liveChild.matches(compSelector)) {
-                liveCids.add(liveChild.getAttribute(PHX_COMPONENT)!);
-              }
-              DOM.all(liveChild, compSelector, (el) => {
-                liveCids.add(el.getAttribute(PHX_COMPONENT)!);
-              });
-            }
-            const itemComps = [
-              ...(itemEl.matches(compSelector) ? [itemEl] : []),
-              ...DOM.all(itemEl, compSelector),
-            ];
-            for (const comp of itemComps) {
-              if (!liveCids.has(comp.getAttribute(PHX_COMPONENT)!)) {
-                this.places.detach(comp);
-              }
-            }
+            this.places.discardUnmounted(itemEl);
           } else {
             this.trackAfterDiscarded(itemEl);
           }
         }
       }
 
-      // 2. Insert, update and position surviving stream items before non-stream children.
+      // 2. Insert, update and position surviving stream items before trailing
+      //    non-stream children. Only newly inserted, transferred, tag-replaced,
+      //    or explicitly repositioned items (re-entered after delete/reset/limit)
+      //    are moved, so untouched siblings, fading phx-remove rows, and
+      //    client-added nodes stay in place (B1/B2/H1).
       let anchor: Element | null = nonStreamAnchor;
       let frag: DocumentFragment | null = null;
       let fragAdded: Element[] = [];
@@ -794,6 +776,7 @@ export default class DOMPatch {
         const itemEl = items.get(id);
         let node: Element | undefined = existing;
         let isNewDetached = false;
+        let tagChanged = false;
 
         if (existing) {
           if (touched.has(id) && itemEl) {
@@ -809,8 +792,7 @@ export default class DOMPatch {
             const morphed = morph(existing, itemEl, true) as Element;
             if (morphed && morphed !== existing) {
               node = morphed;
-              clone?.moved.add(morphed);
-              containerChanged = true;
+              tagChanged = true;
             }
           }
         } else if (itemEl) {
@@ -860,15 +842,22 @@ export default class DOMPatch {
             fragAdded.push(node);
           } else {
             flushFrag();
-            if (
-              node.parentElement !== liveContainer ||
-              node.nextElementSibling !== anchor
-            ) {
-              if (hasReset || !existing || touched.has(id)) {
-                clone?.moved.add(node);
+            const shouldMove =
+              !existing ||
+              repositioned.has(id) ||
+              tagChanged ||
+              node.parentElement !== liveContainer;
+            if (shouldMove) {
+              if (clone) {
+                clone.moved.add(node);
                 containerChanged = true;
               }
-              DOM.moveOrInsertBefore(liveContainer, node, anchor);
+              if (
+                node.parentElement !== liveContainer ||
+                node.nextElementSibling !== anchor
+              ) {
+                DOM.moveOrInsertBefore(liveContainer, node, anchor);
+              }
             }
             anchor = node;
           }
@@ -902,10 +891,10 @@ export default class DOMPatch {
         this.places.prepare(source);
       }
 
-      const { byContainer: incomingStreams } =
+      const incomingStreams =
         source instanceof Element
-          ? extractStreams(source, this.streams)
-          : { byContainer: new Map<string, StreamOp[]>() };
+          ? extractStreams(source, this.streams, reportError)
+          : new Map<string, StreamOp[]>();
       incomingStreams.forEach((ops) => {
         ops.forEach((op) => {
           op.inserts.forEach((ins) => {
@@ -945,7 +934,22 @@ export default class DOMPatch {
       // the callbacks don't run for the container of the view itself
       if (targetCID === null) clone?.markVisited(targetContainer);
       const parent = targetContainer.parentNode;
-      morph(targetContainer, source);
+      const prevStreamRef =
+        targetCID !== null
+          ? targetContainer.getAttribute(PHX_STREAM_REF)
+          : null;
+      const morphedRoot = morph(targetContainer, source);
+      // If a component-only patch replaced the root element's tag (e.g. <p> ->
+      // <article>) while the component is itself a direct stream child, transfer
+      // its stream membership so subsequent deletes/resets/limits still find it.
+      if (
+        prevStreamRef !== null &&
+        morphedRoot instanceof Element &&
+        morphedRoot !== targetContainer
+      ) {
+        this.setStreamRef(morphedRoot, prevStreamRef);
+        clone?.moved.add(morphedRoot);
+      }
       // a component can have a new root element
       if (parent && targetContainer.parentNode !== parent)
         clone?.markVisited(parent);
@@ -977,9 +981,25 @@ export default class DOMPatch {
         }
       }
 
+      // Report LiveComponents inside any unconsumed nested stream items (e.g.
+      // when an outer stream row containing a nested stream was evicted before
+      // reaching the DOM).
+      incomingStreams.forEach((ops) => {
+        ops.forEach((op) => {
+          op.items.forEach((itemEl) => {
+            if (this.places) {
+              this.places.discardUnmounted(itemEl);
+            } else {
+              this.trackAfterDiscarded(itemEl);
+            }
+          });
+        });
+      });
+
       for (const el of deferredStreamDiscards) {
         if (!el.parentElement) {
-          this.onNodeDiscarded(el);
+          if (!this.clone) DOMPatch.destroyChildViews(el, this.liveSocket);
+          this.trackAfterDiscarded(el);
         }
       }
     });
@@ -1018,7 +1038,9 @@ export default class DOMPatch {
     added.forEach((el) => this.trackAfterAdded(el));
     updates.forEach((el) => this.trackAfterUpdated(el));
 
-    this.transitionPendingRemoves();
+    if (!this.deferPendingRemoves) {
+      this.transitionPendingRemoves();
+    }
 
     if (externalFormTriggered) {
       liveSocket.unload();
@@ -1106,28 +1128,44 @@ export default class DOMPatch {
     );
   }
 
-  private transitionPendingRemoves() {
-    const { pendingRemoves, liveSocket } = this;
-    if (pendingRemoves.length > 0) {
-      liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
-        // A row reused by a transfer while fading out has its `"removing"`
-        // marker cleared; skip it so the finished transition does not delete
-        // the live moved element.
-        const stillRemoving = pendingRemoves.filter(
-          (el) => DOM.private(el, "removing") === this.view.id,
-        );
-        stillRemoving.forEach((el) => {
-          const child = DOM.firstPhxChild(el);
-          if (child) {
-            liveSocket.destroyViewByEl(child);
-          }
-          el.remove();
-        });
-        if (stillRemoving.length > 0) {
-          this.trackAfterTransitionsDiscarded(stillRemoving);
+  static destroyChildViews(el: Element, liveSocket: LiveSocket) {
+    if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
+      liveSocket.destroyViewByEl(el);
+    }
+    if (el.firstElementChild) {
+      DOM.all(el, `${PHX_VIEW_SELECTOR}, [${PHX_STICKY}]`, (child) => {
+        if (DOM.isPhxChild(child) || DOM.isPhxSticky(child)) {
+          liveSocket.destroyViewByEl(child);
         }
       });
     }
+  }
+
+  static runPendingRemoves(
+    pendingRemoves: Element[],
+    view: View,
+    onDone: (els: Element[]) => void,
+  ) {
+    if (pendingRemoves.length === 0) return;
+    const { liveSocket } = view;
+    liveSocket.transitionRemoves(pendingRemoves, view, () => {
+      const stillRemoving = pendingRemoves.filter(
+        (el) => DOM.private(el, "removing") === view.id,
+      );
+      stillRemoving.forEach((el) => {
+        DOMPatch.destroyChildViews(el, liveSocket);
+        el.remove();
+      });
+      if (stillRemoving.length > 0) {
+        onDone(stillRemoving);
+      }
+    });
+  }
+
+  private transitionPendingRemoves() {
+    DOMPatch.runPendingRemoves(this.pendingRemoves, this.view, (els) =>
+      this.trackAfterTransitionsDiscarded(els),
+    );
   }
 
   private isChangedSelect(fromEl, toEl) {

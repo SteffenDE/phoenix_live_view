@@ -7,6 +7,8 @@ import type ViewClone from "./view_clone";
 export default class ComponentPlaces {
   private detached = new Map<number, Element>();
   private index: Map<number, Element> | null = null;
+  /** Never-mounted incoming subtrees (e.g. evicted stream rows) to report without parking. */
+  readonly unmounted: Element[] = [];
 
   constructor(
     private view: View,
@@ -23,7 +25,7 @@ export default class ComponentPlaces {
       this.index = new Map();
       const components = this.clone
         ? this.clone.all(this.selector)
-        : this.view.liveRoots().flatMap((root) => DOM.all(root, this.selector));
+        : DOM.all(document, this.selector);
       for (const el of components) {
         const id = this.cidOf(el)!;
         if (!this.index.has(id)) this.index.set(id, el);
@@ -81,6 +83,10 @@ export default class ComponentPlaces {
     return false;
   }
 
+  discardUnmounted(el: Element) {
+    this.unmounted.push(el);
+  }
+
   finish() {
     // Clean up each detached subtree once, including children still in it.
     return [...this.detached.values()].filter(
@@ -104,9 +110,11 @@ export default class ComponentPlaces {
     const cid = this.cidOf(el)!;
     const existing = this.existing(cid);
     if (!existing || !this.pending.has(cid)) return !!existing;
-    const cids = DOM.all(existing, this.selector).map((el) => this.cidOf(el));
+    const cids = new Set(
+      DOM.all(existing, this.selector).map((el) => this.cidOf(el)),
+    );
     return DOM.all(el, this.selector).every((child) =>
-      cids.includes(this.cidOf(child)),
+      cids.has(this.cidOf(child)),
     );
   }
 

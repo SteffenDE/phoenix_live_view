@@ -30,7 +30,7 @@ export default class ViewClone {
   // nothing for the other ones, so the page keeps its own version of them.
   readonly visited = new Set<Node>();
   /** Stream items that a patch put at a new position in the copy. */
-  readonly moved = new Set<Node>();
+  readonly moved = new WeakSet<Node>();
   // The nodes on the page that belong to the nodes of the copy, and the other way around
   private links = new WeakMap<Node, Node>();
   private origins = new WeakMap<Node, Node>();
@@ -131,7 +131,17 @@ export default class ViewClone {
   }
 
   byId(id: string): Element | null {
-    return this.all(`[id="${CSS.escape(id)}"]`)[0] || null;
+    const direct = this.el.ownerDocument.getElementById(id);
+    if (direct) return direct;
+    // Fast path: skip scanning for portal templates when none exist in the copy.
+    if (this.el.getElementsByTagName("template").length === 0) return null;
+    for (const root of this.roots()) {
+      if (root instanceof DocumentFragment) {
+        const el = root.getElementById(id);
+        if (el) return el;
+      }
+    }
+    return null;
   }
 
   findComponent(cid: number): Element | null {
@@ -226,17 +236,25 @@ export default class ViewClone {
   private findExisting(el: Element): Element | null {
     const key = ViewClone.keyOf(el);
     if (key === null) return null;
-    const attr = el.id ? "id" : PHX_MAGIC_ID;
-    const selector = `[${attr}="${CSS.escape(key)}"]`;
-    // it can still be in another part of the page, for example in a locked element
-    const existing =
-      this.parked.get(key) ||
-      [...this.parked.values(), document]
-        .map((root) => root.querySelector(selector))
-        .find((el) => el);
+    // It can still be parked or in another part of the page (e.g. a locked element).
+    let existing: Element | null = this.parked.get(key) || null;
+    if (!existing && this.parked.size > 0) {
+      const attr = el.id ? "id" : PHX_MAGIC_ID;
+      const selector = `[${attr}="${CSS.escape(key)}"]`;
+      for (const root of this.parked.values()) {
+        existing = root.querySelector(selector);
+        if (existing) break;
+      }
+    }
+    if (!existing) {
+      existing = el.id
+        ? document.getElementById(el.id)
+        : document.querySelector(`[${PHX_MAGIC_ID}="${CSS.escape(key)}"]`);
+    }
     if (
       !existing ||
       existing.localName !== el.localName ||
+      DOM.private(existing, "removing") === this.view.id ||
       (existing.isConnected && !this.view.ownsElement(existing))
     ) {
       return null;

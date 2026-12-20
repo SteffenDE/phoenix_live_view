@@ -21,6 +21,8 @@ export type StreamOp = {
 export type StreamSimulation = {
   ids: string[];
   touched: Set<string>;
+  /** Existing IDs that left (via delete, reset, or limit eviction) and re-entered. */
+  repositioned: Set<string>;
   refById: Map<string, string>;
   items: Map<string, Element>;
 };
@@ -60,14 +62,18 @@ function allWithPortals(root: Root, selector: string): Element[] {
 export function extractStreams(
   root: Root,
   rawStreams: Set<any>,
-  transformItem?: (el: Element) => Element,
-): { byContainer: Map<string, StreamOp[]>; unattached: any[] } {
+  reportError?: (
+    code: string,
+    message: string,
+    metadata?: Record<string, any>,
+    context?: Record<string, any>,
+  ) => void,
+): Map<string, StreamOp[]> {
   const byContainer = new Map<string, StreamOp[]>();
-  if (rawStreams.size === 0) return { byContainer, unattached: [] };
+  if (rawStreams.size === 0) return byContainer;
 
   const rawByRef = new Map<string, any>();
   rawStreams.forEach((stream) => rawByRef.set(String(stream[0]), stream));
-  const usedRefs = new Set<string>();
 
   const markers = allWithPortals(root, `[${PHX_STREAM_ID}]`);
   const seenByContainer = new Map<Element, Set<string>>();
@@ -77,7 +83,16 @@ export function extractStreams(
     const container = marker.parentElement;
     marker.remove();
     const raw = rawByRef.get(ref);
-    if (!raw || !container || !container.id) continue;
+    if (!raw || !container) continue;
+    if (!container.id) {
+      reportError?.(
+        "dom.stream-missing-id",
+        'Stream container with phx-update="stream" must have a unique DOM id.',
+        { el: container },
+        { attribution: "app" },
+      );
+      continue;
+    }
 
     let seenRefs = seenByContainer.get(container);
     if (!seenRefs) {
@@ -86,7 +101,6 @@ export function extractStreams(
     }
     if (seenRefs.has(ref)) continue;
     seenRefs.add(ref);
-    usedRefs.add(ref);
 
     const [_ref, rawInserts, rawDeletes, rawReset] = raw;
     // `rawInserts` is newest-first; iterating in order lets the earliest insert's
@@ -107,7 +121,7 @@ export function extractStreams(
       const opt = child.id ? optsById.get(child.id) : undefined;
       if (opt) {
         inserts.push(opt);
-        items.set(child.id, transformItem ? transformItem(child) : child);
+        items.set(child.id, child);
         child.remove();
       }
     }
@@ -124,12 +138,7 @@ export function extractStreams(
     byContainer.set(container.id, list);
   }
 
-  const unattached: any[] = [];
-  rawStreams.forEach((stream) => {
-    if (!usedRefs.has(String(stream[0]))) unattached.push(stream);
-  });
-
-  return { byContainer, unattached };
+  return byContainer;
 }
 
 /**
@@ -152,14 +161,15 @@ export function extractStreams(
 export function simulateStream(
   initialIds: string[],
   ops: StreamOp[],
-  mergedItems?: Map<string, Element>,
   initialRefById?: Map<string, string>,
 ): StreamSimulation {
   let ids = initialIds.slice();
+  const initialSet = new Set<string>(ids);
   const idSet = new Set<string>(ids);
   const touched = new Set<string>();
+  const repositioned = new Set<string>();
   const refById = new Map<string, string>(initialRefById || []);
-  const items = new Map<string, Element>(mergedItems || []);
+  const items = new Map<string, Element>();
 
   // Reversed buffer of consecutive `at === 0` prepends (flushed before any
   // non-0 insertion, limit, delete, reset, or end of simulation).
@@ -208,9 +218,7 @@ export function simulateStream(
         refById.delete(id);
       });
     }
-    if (!mergedItems) {
-      op.items.forEach((el, id) => items.set(id, el));
-    }
+    op.items.forEach((el, id) => items.set(id, el));
     for (const { id, at, limit, updateOnly } of op.inserts) {
       if (idSet.has(id)) {
         touched.add(id);
@@ -230,6 +238,7 @@ export function simulateStream(
         }
         idSet.add(id);
         touched.add(id);
+        if (initialSet.has(id)) repositioned.add(id);
         refById.set(id, op.ref);
         if (limit !== null) {
           if (limit < 0 && ids.length > -limit) {
@@ -238,6 +247,7 @@ export function simulateStream(
             for (const evId of evicted) {
               idSet.delete(evId);
               touched.delete(evId);
+              repositioned.delete(evId);
               refById.delete(evId);
             }
           } else if (limit >= 0 && ids.length > limit) {
@@ -246,6 +256,7 @@ export function simulateStream(
             for (const evId of evicted) {
               idSet.delete(evId);
               touched.delete(evId);
+              repositioned.delete(evId);
               refById.delete(evId);
             }
           }
@@ -255,5 +266,5 @@ export function simulateStream(
   }
 
   flushFront();
-  return { ids, touched, refById, items };
+  return { ids, touched, repositioned, refById, items };
 }

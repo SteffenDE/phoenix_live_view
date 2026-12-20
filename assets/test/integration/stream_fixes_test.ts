@@ -624,4 +624,192 @@ describe("stream reconciliation fixes (N5-N10, N12, N14, multi-stream resets)", 
       expect(childIds("#list")).toEqual(["b", "c", "a"]);
     },
   );
+
+  // B1:
+  // Imagine `<ul id="list" phx-update="stream">` contains `[a, b, c, d, e]`,
+  // each with `phx-remove="[]"`. Deleting `c` starts a fade transition on `c`
+  // while keeping `c` in the DOM until the transition completes.
+  // Because `applyStream` only moves newly inserted or explicitly repositioned
+  // rows, `a` and `b` stay in front of `c` during the fade (never jumping `c`
+  // to index 0), and client-inserted non-stream nodes between rows stay put.
+  test("B1: deleting a row with phx-remove keeps the fading row in place", () => {
+    const finish: (() => void)[] = [];
+    jest
+      .spyOn(socket, "transitionRemoves")
+      .mockImplementation((_nodes, _view, done) => {
+        finish.push(done);
+      });
+
+    update({
+      0: {
+        k: {
+          0: { 0: "a" },
+          1: { 0: "b" },
+          2: { 0: "c" },
+          3: { 0: "d" },
+          4: { 0: "e" },
+          kc: 5,
+        },
+        stream: [
+          "0",
+          [
+            ["e", -1, null, false],
+            ["d", -1, null, false],
+            ["c", -1, null, false],
+            ["b", -1, null, false],
+            ["a", -1, null, false],
+          ],
+          [],
+        ],
+        s: ['<li id="', '" phx-remove="[]">item</li>'],
+      },
+      s: ['<ul id="list" phx-update="stream">', "</ul>"],
+    });
+
+    update({ 0: { k: { kc: 0 }, stream: ["0", [], ["c"]] } });
+    // During the fade, `c` must remain at its original index, not jump to 0.
+    expect(childIds("#list")).toEqual(["a", "b", "c", "d", "e"]);
+
+    finish.forEach((done) => done());
+    expect(childIds("#list")).toEqual(["a", "b", "d", "e"]);
+  });
+
+  // B2:
+  // Imagine a 20-row stream `[r0..r19]`. Moving the last row to the front via
+  // `stream_delete(r19) |> stream_insert(r19, at: 0)` should move only `r19`
+  // (1 DOM move), not all 19 rows in between.
+  test("B2: moving the last row to the front performs 1 DOM move instead of N-1", () => {
+    const k: Record<string, any> = { kc: 20 };
+    const ins: any[] = [];
+    for (let i = 0; i < 20; i++) {
+      k[i] = { 0: `r${i}` };
+      ins.push([`r${i}`, -1, null, false]);
+    }
+    ins.reverse();
+    update({
+      0: { k, stream: ["0", ins, []], s: ['<li id="', '">item</li>'] },
+      s: ['<ul id="list" phx-update="stream">', "</ul>"],
+    });
+
+    const listEl = find("#list");
+    const insertSpy = jest.spyOn(listEl, "insertBefore");
+    update({
+      0: {
+        k: { 0: { 0: "r19" }, kc: 1 },
+        stream: ["0", [["r19", 0, null, false]], ["r19"]],
+      },
+    });
+
+    expect(insertSpy).toHaveBeenCalledTimes(1);
+    expect(childIds("#list")[0]).toBe("r19");
+    expect(childIds("#list")[1]).toBe("r0");
+    expect(childIds("#list")).toHaveLength(20);
+  });
+
+  // Codex #1:
+  // Imagine a direct stream child IS a LiveComponent (`<p id="i">`).
+  // A component-only diff replaces its root tag with `<article id="i">`.
+  // The replacement must inherit `data-phx-stream="0"` so a subsequent
+  // `stream_delete` or `reset` still removes it.
+  test("component-only root tag replacement preserves stream membership for later delete", () => {
+    update({
+      0: {
+        k: { 0: { 0: 1 }, kc: 1 },
+        stream: ["0", [["i", -1, null, false]], []],
+        s: ["", ""],
+      },
+      c: { 1: { 0: "hello", r: 1, s: ['<p id="i">', "</p>"] } },
+      s: ['<div id="list" phx-update="stream">', "</div>"],
+    });
+    expect(childIds("#list")).toEqual(["i"]);
+
+    update({ c: { 1: { s: ['<article id="i">changed</article>'], r: 1 } } });
+    expect(find("#i").tagName).toBe("ARTICLE");
+
+    update({ 0: { k: { kc: 0 }, stream: ["0", [], ["i"]] } });
+    expect(childIds("#list")).toEqual([]);
+  });
+
+  // Codex #4:
+  // Imagine an empty outer stream appends row `i` (holding CID 1 with a nested
+  // stream containing CID 2) and row `j` with `limit: -1` in a single diff.
+  // Row `i` is evicted before reaching the DOM, leaving CID 2's inner stream
+  // unconsumed. Both CID 1 AND CID 2 must be reported to `cids_will_destroy`.
+  test("evicting a never-shown row with a nested stream reports nested CIDs too", () => {
+    update({
+      0: {
+        k: { kc: 0 },
+        stream: ["0", [], []],
+        s: ['<li id="', '">', "</li>"],
+      },
+      s: ['<ul id="outer" phx-update="stream">', "</ul>"],
+    });
+
+    update({
+      0: {
+        k: { 0: { 0: "i", 1: 1 }, 1: { 0: "j", 1: "kept" }, kc: 2 },
+        stream: [
+          "0",
+          [
+            ["j", -1, -1, false],
+            ["i", -1, null, false],
+          ],
+          [],
+        ],
+      },
+      c: {
+        1: {
+          0: {
+            k: { 0: { 0: 2 }, kc: 1 },
+            stream: ["1-0", [["card", -1, null, false]], []],
+            s: ["", ""],
+          },
+          r: 1,
+          s: ['<div id="inner" phx-update="stream">', "</div>"],
+        },
+        2: { 0: "hi", r: 1, s: ['<p id="card">', "</p>"] },
+      },
+    });
+
+    expect(childIds("#outer")).toEqual(["j"]);
+    expect([...pushed.flat()].sort()).toEqual([1, 2]);
+  });
+
+  // Codex #7:
+  // Imagine a stream row wraps two sibling nested LiveViews (`#c1`, `#c2`).
+  // Deleting the row (directly or after `phx-remove`) must destroy BOTH nested
+  // LiveViews instead of leaving orphaned views in the socket registry.
+  test.each([false, true])(
+    "deleting a stream wrapper destroys all nested child LiveViews (phx-remove=%s)",
+    (withRemove) => {
+      const finish: (() => void)[] = [];
+      jest
+        .spyOn(socket, "transitionRemoves")
+        .mockImplementation((_nodes, _view, done) => {
+          finish.push(done);
+        });
+      const attr = withRemove ? ' phx-remove="[]"' : "";
+      update({
+        0: {
+          k: { 0: { 0: "row" }, kc: 1 },
+          stream: ["0", [["row", -1, null, false]], []],
+          s: [
+            `<section id="`,
+            `"${attr}><div id="c1" data-phx-session="s1" data-phx-parent-id="root" data-phx-root-id="root"></div><div id="c2" data-phx-session="s2" data-phx-parent-id="root" data-phx-root-id="root"></div></section>`,
+          ],
+        },
+        s: ['<div id="list" phx-update="stream">', "</div>"],
+      });
+      const c1 = socket.getViewByEl(find("#c1"))!;
+      const c2 = socket.getViewByEl(find("#c2"))!;
+      expect(c1.isDestroyed()).toBe(false);
+      expect(c2.isDestroyed()).toBe(false);
+
+      update({ 0: { k: { kc: 0 }, stream: ["0", [], ["row"]] } });
+      finish.forEach((done) => done());
+
+      expect(c1.isDestroyed()).toBe(true);
+      expect(c2.isDestroyed()).toBe(true);
+    },
+  );
 });
