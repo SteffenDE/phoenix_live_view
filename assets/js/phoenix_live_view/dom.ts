@@ -241,7 +241,11 @@ const DOM = {
     return this.all(el, `${PHX_VIEW_SELECTOR}[${PHX_PARENT_ID}="${parentId}"]`);
   },
 
-  findExistingParentCIDs(viewId, cids) {
+  findExistingParentCIDs(
+    viewId,
+    cids,
+    roots: Array<Document | Element | DocumentFragment> = [document],
+  ) {
     // we only want to find parents that exist on the page
     // if a cid is not on the page, the only way it can be added back to the page
     // is if a parent adds it back, therefore if a cid does not exist on the page,
@@ -251,15 +255,17 @@ const DOM = {
     const childrenCids = new Set();
 
     cids.forEach((cid) => {
-      this.all(
-        document,
-        `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`,
-      ).forEach((parent) => {
-        parentCids.add(cid);
-        this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`)
-          .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!))
-          .forEach((childCID) => childrenCids.add(childCID));
-      });
+      roots.forEach((root) =>
+        this.all(
+          root,
+          `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`,
+        ).forEach((parent) => {
+          parentCids.add(cid);
+          this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`)
+            .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!))
+            .forEach((childCID) => childrenCids.add(childCID));
+        }),
+      );
     });
 
     childrenCids.forEach((childCid) => parentCids.delete(childCid));
@@ -529,6 +535,18 @@ const DOM = {
 
   firstPhxChild(el) {
     return this.isPhxChild(el) ? el : this.all(el, `[${PHX_PARENT_ID}]`)[0];
+  },
+
+  // Returns the element and the content of all portals in it, as selectors don't match
+  // the content of a template.
+  portalRoots(el: Element | DocumentFragment): (Element | DocumentFragment)[] {
+    const portals = DOM.all(el, `template[${PHX_PORTAL}]`);
+    return [
+      el,
+      ...portals.flatMap((portal) =>
+        DOM.portalRoots((portal as HTMLTemplateElement).content),
+      ),
+    ];
   },
 
   isPortalTemplate(el): el is HTMLTemplateElement {
@@ -843,8 +861,30 @@ const DOM = {
     ops.forEach(([name, op, _stashed]) => this.putSticky(el, name, op));
   },
 
+  // Reorder a child within its parent. When supported, use the atomic
+  // moveBefore (https://developer.mozilla.org/en-US/docs/Web/API/Node/moveBefore)
+  // so connected custom elements (and other state-bearing nodes like iframes)
+  // are not disconnected and reconnected by the move. Falls back to
+  // insertBefore otherwise. Passing `ref === null` moves to the end.
+  // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
+  moveOrInsertBefore(parent, child, ref) {
+    // Only use atomic `moveBefore` for already-connected nodes; calling it on
+    // a detached element throws `HierarchyRequestError` in Chromium.
+    if (child.isConnected && typeof parent.moveBefore === "function") {
+      try {
+        parent.moveBefore(child, ref);
+        return;
+      } catch {
+        // moveBefore can throw (e.g. HierarchyRequestError) in cases where
+        // an atomic move is not possible; fall back to insertBefore.
+      }
+    }
+    parent.insertBefore(child, ref);
+  },
+
   isLocked(el) {
-    return el.hasAttribute && el.hasAttribute(PHX_REF_LOCK);
+    const ref = el.getAttribute?.(PHX_REF_LOCK);
+    return ref != null && ref !== this.private(el, "expiredLock");
   },
 
   attributeIgnored(attribute, ignoredAttributes) {

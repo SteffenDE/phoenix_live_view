@@ -596,17 +596,19 @@ var DOM = {
   findPhxChildren(el, parentId) {
     return this.all(el, `${PHX_VIEW_SELECTOR}[${PHX_PARENT_ID}="${parentId}"]`);
   },
-  findExistingParentCIDs(viewId, cids) {
+  findExistingParentCIDs(viewId, cids, roots = [document]) {
     const parentCids = /* @__PURE__ */ new Set();
     const childrenCids = /* @__PURE__ */ new Set();
     cids.forEach((cid) => {
-      this.all(
-        document,
-        `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`
-      ).forEach((parent) => {
-        parentCids.add(cid);
-        this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`).map((el) => parseInt(el.getAttribute(PHX_COMPONENT))).forEach((childCID) => childrenCids.add(childCID));
-      });
+      roots.forEach(
+        (root) => this.all(
+          root,
+          `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`
+        ).forEach((parent) => {
+          parentCids.add(cid);
+          this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`).map((el) => parseInt(el.getAttribute(PHX_COMPONENT))).forEach((childCID) => childrenCids.add(childCID));
+        })
+      );
     });
     childrenCids.forEach((childCid) => parentCids.delete(childCid));
     return parentCids;
@@ -823,6 +825,17 @@ var DOM = {
   },
   firstPhxChild(el) {
     return this.isPhxChild(el) ? el : this.all(el, `[${PHX_PARENT_ID}]`)[0];
+  },
+  // Returns the element and the content of all portals in it, as selectors don't match
+  // the content of a template.
+  portalRoots(el) {
+    const portals = DOM.all(el, `template[${PHX_PORTAL}]`);
+    return [
+      el,
+      ...portals.flatMap(
+        (portal) => DOM.portalRoots(portal.content)
+      )
+    ];
   },
   isPortalTemplate(el) {
     return el.tagName === "TEMPLATE" && el.hasAttribute(PHX_PORTAL);
@@ -1043,8 +1056,25 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     ops.forEach(([name, op, _stashed]) => this.putSticky(el, name, op));
   },
+  // Reorder a child within its parent. When supported, use the atomic
+  // moveBefore (https://developer.mozilla.org/en-US/docs/Web/API/Node/moveBefore)
+  // so connected custom elements (and other state-bearing nodes like iframes)
+  // are not disconnected and reconnected by the move. Falls back to
+  // insertBefore otherwise. Passing `ref === null` moves to the end.
+  // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
+  moveOrInsertBefore(parent, child, ref) {
+    if (child.isConnected && typeof parent.moveBefore === "function") {
+      try {
+        parent.moveBefore(child, ref);
+        return;
+      } catch {
+      }
+    }
+    parent.insertBefore(child, ref);
+  },
   isLocked(el) {
-    return el.hasAttribute && el.hasAttribute(PHX_REF_LOCK);
+    const ref = el.getAttribute?.(PHX_REF_LOCK);
+    return ref != null && ref !== this.private(el, "expiredLock");
   },
   attributeIgnored(attribute, ignoredAttributes) {
     return ignoredAttributes.some(
@@ -1775,7 +1805,18 @@ var ElementRef = class _ElementRef {
     this.lockRef = el.hasAttribute(PHX_REF_LOCK) ? parseInt(el.getAttribute(PHX_REF_LOCK), 10) : null;
   }
   // public
-  maybeUndo(ref, phxEvent, eachCloneCallback) {
+  /** Restore the element before patching, while it still has the original refs. */
+  release(ref) {
+    if (!this.isWithin(ref))
+      return;
+    if (this.isLockUndoneBy(ref))
+      this.el.removeAttribute(PHX_REF_LOCK);
+    this.undoLoading(ref);
+    if (this.isFullyResolvedBy(ref))
+      this.el.removeAttribute(PHX_REF_SRC);
+  }
+  /** Notify listeners after patching. A hook may already have set new refs. */
+  dispatchUndoEvents(ref, phxEvent) {
     if (!this.isWithin(ref)) {
       dom_default.updatePrivate(this.el, PHX_PENDING_REFS, [], (pendingRefs) => {
         pendingRefs.push(ref);
@@ -1783,62 +1824,36 @@ var ElementRef = class _ElementRef {
       });
       return;
     }
-    this.undoLocks(ref, phxEvent, eachCloneCallback);
-    this.undoLoading(ref, phxEvent);
+    if (this.isLockUndoneBy(ref))
+      this.dispatchUndo("lock", this.lockRef, ref, phxEvent);
+    if (this.isLoadingUndoneBy(ref) && this.canUndoLoading(ref))
+      this.dispatchUndo("loading", this.loadingRef, ref, phxEvent);
     dom_default.updatePrivate(this.el, PHX_PENDING_REFS, [], (pendingRefs) => {
       return pendingRefs.filter((pendingRef) => {
-        let opts = {
-          detail: { ref: pendingRef, event: phxEvent },
-          bubbles: true,
-          cancelable: false
-        };
         if (this.loadingRef && this.loadingRef > pendingRef) {
-          this.el.dispatchEvent(
-            new CustomEvent(`phx:undo-loading:${pendingRef}`, opts)
-          );
+          this.dispatchUndo("loading", pendingRef, pendingRef, phxEvent);
         }
         if (this.lockRef && this.lockRef > pendingRef) {
-          this.el.dispatchEvent(
-            new CustomEvent(`phx:undo-lock:${pendingRef}`, opts)
-          );
+          this.dispatchUndo("lock", pendingRef, pendingRef, phxEvent);
         }
         return pendingRef > ref;
       });
     });
-    if (this.isFullyResolvedBy(ref)) {
-      this.el.removeAttribute(PHX_REF_SRC);
-    }
+  }
+  dispatchUndo(kind, elRef, ref, phxEvent) {
+    this.el.dispatchEvent(
+      new CustomEvent(`phx:undo-${kind}:${elRef}`, {
+        detail: { ref, event: phxEvent },
+        bubbles: true,
+        cancelable: false
+      })
+    );
   }
   // private
   isWithin(ref) {
     return !(this.loadingRef !== null && this.loadingRef > ref && this.lockRef !== null && this.lockRef > ref);
   }
-  // Check for cloned PHX_REF_LOCK element that has been morphed behind
-  // the scenes while this element was locked in the DOM.
-  // When we apply the cloned tree to the active DOM element, we must
-  //
-  //   1. execute pending mounted hooks for nodes now in the DOM
-  //   2. undo any ref inside the cloned tree that has since been ack'd
-  undoLocks(ref, phxEvent, eachCloneCallback) {
-    if (!this.isLockUndoneBy(ref)) {
-      return;
-    }
-    const clonedTree = dom_default.private(this.el, PHX_REF_LOCK);
-    if (clonedTree) {
-      eachCloneCallback(clonedTree);
-      dom_default.deletePrivate(this.el, PHX_REF_LOCK);
-    }
-    this.el.removeAttribute(PHX_REF_LOCK);
-    const opts = {
-      detail: { ref, event: phxEvent },
-      bubbles: true,
-      cancelable: false
-    };
-    this.el.dispatchEvent(
-      new CustomEvent(`phx:undo-lock:${this.lockRef}`, opts)
-    );
-  }
-  undoLoading(ref, phxEvent) {
+  undoLoading(ref) {
     if (!this.isLoadingUndoneBy(ref)) {
       if (this.canUndoLoading(ref) && this.el.classList.contains("phx-submit-loading")) {
         this.el.classList.remove("phx-change-loading");
@@ -1862,14 +1877,6 @@ var ElementRef = class _ElementRef {
         this.el.textContent = disableRestore;
         this.el.removeAttribute(PHX_DISABLE_WITH_RESTORE);
       }
-      const opts = {
-        detail: { ref, event: phxEvent },
-        bubbles: true,
-        cancelable: false
-      };
-      this.el.dispatchEvent(
-        new CustomEvent(`phx:undo-loading:${this.loadingRef}`, opts)
-      );
     }
     PHX_EVENT_CLASSES.forEach((name) => {
       if (name !== "phx-submit-loading" || this.canUndoLoading(ref)) {
@@ -1880,7 +1887,6 @@ var ElementRef = class _ElementRef {
   isLoadingUndoneBy(ref) {
     return this.loadingRef === null ? false : this.loadingRef <= ref;
   }
-  /** @internal */
   isLockUndoneBy(ref) {
     return this.lockRef === null ? false : this.lockRef <= ref;
   }
@@ -1924,29 +1930,23 @@ var DOMPostMorphRestorer = class {
   //      by storing the id of their previous sibling
   //   3) New elements are going to be put in the right place by morphdom during append.
   //      For prepend, we move them to the first position in the container
-  perform() {
-    const container = dom_default.byId(this.containerId);
+  perform(byId = (id) => document.getElementById(id)) {
+    const container = byId(this.containerId);
     if (!container) {
       return;
     }
     this.elementsToModify.forEach((elementToModify) => {
       if (elementToModify.previousElementId) {
-        maybe(
-          document.getElementById(elementToModify.previousElementId),
-          (previousElem) => {
-            maybe(
-              document.getElementById(elementToModify.elementId),
-              (elem) => {
-                const isInRightPlace = elem.previousElementSibling && elem.previousElementSibling.id == previousElem.id;
-                if (!isInRightPlace) {
-                  previousElem.insertAdjacentElement("afterend", elem);
-                }
-              }
-            );
-          }
-        );
+        maybe(byId(elementToModify.previousElementId), (previousElem) => {
+          maybe(byId(elementToModify.elementId), (elem) => {
+            const isInRightPlace = elem.previousElementSibling && elem.previousElementSibling.id == previousElem.id;
+            if (!isInRightPlace) {
+              previousElem.insertAdjacentElement("afterend", elem);
+            }
+          });
+        });
       } else {
-        maybe(document.getElementById(elementToModify.elementId), (elem) => {
+        maybe(byId(elementToModify.elementId), (elem) => {
           const isInRightPlace = elem.previousElementSibling == null;
           if (!isInRightPlace) {
             container.insertAdjacentElement("afterbegin", elem);
@@ -1957,7 +1957,7 @@ var DOMPostMorphRestorer = class {
     if (this.updateType == "prepend") {
       this.elementIdsToAdd.reverse().forEach((elemId) => {
         maybe(
-          document.getElementById(elemId),
+          byId(elemId),
           (elem) => container.insertAdjacentElement("afterbegin", elem)
         );
       });
@@ -2684,6 +2684,300 @@ function morphdomFactory(morphAttrs2) {
 var morphdom = morphdomFactory(morphAttrs);
 var index_default = morphdom;
 
+// js/phoenix_live_view/clone_patch.ts
+var FORM_FIELDS = ["input", "select", "textarea"];
+var syncAttributes = (el, target) => {
+  for (const { namespaceURI, name, localName, value } of target.attributes) {
+    if (el.getAttributeNS(namespaceURI, localName) === value)
+      continue;
+    if (namespaceURI)
+      el.setAttributeNS(namespaceURI, name, value);
+    else
+      el.setAttribute(name, value);
+  }
+  for (const { namespaceURI, localName } of Array.from(el.attributes)) {
+    if (!target.hasAttributeNS(namespaceURI, localName))
+      el.removeAttributeNS(namespaceURI, localName);
+  }
+};
+var ClonePatch = class {
+  constructor(view, clone2, callbacks, hasUpdateCallback) {
+    this.view = view;
+    this.clone = clone2;
+    this.callbacks = callbacks;
+    this.hasUpdateCallback = hasUpdateCallback;
+    // Changed nodes and everything around them
+    this.changes = /* @__PURE__ */ new Set();
+    // What an element on the page should look like. Callbacks can change it.
+    this.targets = /* @__PURE__ */ new Map();
+    // The nodes of the copy that the children of a target were made from
+    this.sources = /* @__PURE__ */ new Map();
+    this.withChildren = /* @__PURE__ */ new Set();
+    this.added = [];
+    this.returning = [];
+    this.unused = [];
+    this.portals = [];
+  }
+  perform() {
+    const { clone: clone2, view } = this;
+    this.collectChanges();
+    if (clone2.visited.delete(clone2.el)) {
+      this.patchChildren(clone2.el, view.el, clone2.el);
+    } else {
+      this.patchInside(clone2.el);
+    }
+    this.notifyAdded();
+    for (const [template, onPage] of this.portals) {
+      this.patchPortal(template, onPage);
+      this.notifyAdded();
+    }
+    this.unused.forEach(([node, parent]) => {
+      if (node.parentNode === parent)
+        this.discard(node);
+    });
+  }
+  collectChanges() {
+    const templates = /* @__PURE__ */ new Map();
+    this.clone.all("template").forEach((el) => {
+      if (dom_default.isPortalTemplate(el))
+        templates.set(el.content, el);
+    });
+    this.clone.visited.forEach((visited) => {
+      let node = visited;
+      while (node && !this.changes.has(node)) {
+        this.changes.add(node);
+        node = node.parentNode || templates.get(node);
+      }
+    });
+  }
+  /** Updates a node on the page unless it is locked. The change waits in this case. */
+  patch(node, onPage) {
+    if (!(node instanceof Element)) {
+      if (onPage.nodeValue !== node.nodeValue)
+        onPage.nodeValue = node.nodeValue;
+      return;
+    }
+    const el = onPage;
+    if (!this.changes.has(node) || dom_default.isLocked(el))
+      return;
+    const isVisited = this.clone.visited.delete(node);
+    if (dom_default.isPortalTemplate(node)) {
+      this.portals.push([node, el]);
+    } else if (FORM_FIELDS.includes(node.localName)) {
+      this.patchField(node, el);
+    } else if (!isVisited) {
+      this.patchInside(node);
+    } else {
+      const target = this.targetOf(node, !!this.view.getHook(el));
+      if (this.callbacks.onBeforeElUpdated(el, target) !== false) {
+        syncAttributes(el, target);
+        this.callbacks.onElUpdated(el);
+        this.patchChildren(node, el, target);
+      } else if (dom_default.isIgnored(el, this.view.binding("update"))) {
+        this.patchInside(node);
+      }
+    }
+  }
+  patchField(node, el) {
+    const target = this.targetOf(node, true);
+    if (node.localName !== "select") {
+      index_default(el, target, this.callbacks);
+      return;
+    }
+    dom_default.all(node, "*", (child) => this.clone.visited.delete(child));
+    index_default(el, target, {
+      ...this.callbacks,
+      onBeforeElUpdated: (from, to) => {
+        if (dom_default.isLocked(from)) {
+          this.clone.markVisited(node);
+          return false;
+        }
+        return this.callbacks.onBeforeElUpdated(from, to);
+      }
+    });
+  }
+  // Nothing was added, moved or removed here.
+  patchInside(node) {
+    node.childNodes.forEach((child) => {
+      const onPage = this.changes.has(child) && this.clone.onPage(child);
+      if (onPage)
+        this.patch(child, onPage);
+    });
+  }
+  patchChildren(node, onPage, target) {
+    const children = this.placeChildren(node, target);
+    if (dom_default.isPhxUpdate(onPage, this.view.binding("update"), [PHX_STREAM]))
+      return this.patchStream(onPage, children);
+    const isUsed = new Set(children);
+    const nextUsed = (node2) => {
+      while (node2 && !isUsed.has(node2))
+        node2 = node2.nextSibling;
+      return node2;
+    };
+    let next = nextUsed(onPage.firstChild);
+    for (const child of children) {
+      if (child === next || child === nextUsed(next && next.nextSibling)) {
+        next = nextUsed(child.nextSibling);
+      } else {
+        if (child.contains(onPage))
+          onPage.remove();
+        onPage.insertBefore(child, next);
+      }
+    }
+    onPage.childNodes.forEach((child) => {
+      if (!isUsed.has(child))
+        this.unused.push([child, onPage]);
+    });
+  }
+  // Like a regular patch, only place the items that the server inserted or moved, and only
+  // remove what it deleted. Client code can reorder the other items and add elements.
+  patchStream(onPage, children) {
+    const isUsed = new Set(children);
+    const others = `:scope > :not([${PHX_STREAM_REF}])`;
+    let next = null;
+    for (const child of children.reverse()) {
+      const source = this.clone.inCopy(child);
+      const isMoved = this.clone.moved.delete(source);
+      if (child.parentNode !== onPage || isMoved) {
+        if (child.contains(onPage))
+          onPage.remove();
+        const isItem = child.hasAttribute?.(PHX_STREAM_REF);
+        dom_default.moveOrInsertBefore(
+          onPage,
+          child,
+          next || (isItem ? onPage.querySelector(others) : null)
+        );
+      }
+      next = child;
+    }
+    onPage.childNodes.forEach((child) => {
+      if (!isUsed.has(child) && this.clone.inCopy(child))
+        this.unused.push([child, onPage]);
+    });
+  }
+  // A callback can add or remove children of a target that has them.
+  placeChildren(node, target) {
+    if (!this.withChildren.has(target))
+      return Array.from(node.childNodes, (child) => this.place(child));
+    return Array.from(target.childNodes, (child) => {
+      const source = this.sources.get(child);
+      if (source)
+        return this.place(source);
+      this.added.push(child);
+      return child;
+    });
+  }
+  /** Returns the up-to-date node for the page. */
+  place(node) {
+    const existing = this.clone.onPage(node) || this.clone.adopt(node);
+    if (existing) {
+      if (this.clone.visited.has(node))
+        this.changes.add(node);
+      if (existing.isConnected)
+        this.patch(node, existing);
+      else
+        this.returning.push([node, existing]);
+      return existing;
+    }
+    return node instanceof Element ? this.create(node) : this.add(node, node.cloneNode());
+  }
+  create(node) {
+    const el = this.targetOf(node, false);
+    this.clone.visited.delete(node);
+    this.add(node, el);
+    dom_default.maintainPrivateHooks(
+      el,
+      el,
+      this.view.binding("viewport-top"),
+      this.view.binding("viewport-bottom")
+    );
+    if (dom_default.isPortalTemplate(node)) {
+      this.portals.push([node, el]);
+    } else if (node instanceof HTMLTemplateElement) {
+      el.content.replaceChildren(
+        node.content.cloneNode(true)
+      );
+    }
+    el.replaceChildren(...this.placeChildren(node, el));
+    return el;
+  }
+  add(node, onPage) {
+    this.clone.link(node, onPage);
+    this.added.push(onPage);
+    return onPage;
+  }
+  notifyAdded() {
+    for (const [node, el] of this.returning)
+      this.patch(node, el);
+    this.returning = [];
+    const added = this.added;
+    this.added = [];
+    added.forEach((node) => this.callbacks.onNodeAdded(node));
+  }
+  discard(node) {
+    if (this.callbacks.onBeforeNodeDiscarded(node) === false)
+      return;
+    node.remove();
+    this.notifyDiscarded(node);
+  }
+  notifyDiscarded(node) {
+    this.callbacks.onNodeDiscarded(node);
+    node.childNodes.forEach((child) => this.notifyDiscarded(child));
+  }
+  patchPortal(template, onPage) {
+    onPage.content.replaceChildren(
+      template.content.cloneNode(true)
+    );
+    const content = template.content.firstElementChild;
+    const selector = template.getAttribute(PHX_PORTAL);
+    const container = document.querySelector(selector);
+    if (!container) {
+      throw new Error("portal target with selector " + selector + " not found");
+    }
+    if (!content?.id) {
+      throw new Error(
+        "phx-portal template must have a single root element with ID!"
+      );
+    }
+    const target = this.targetOf(
+      content,
+      FORM_FIELDS.includes(content.localName)
+    );
+    target.setAttribute(PHX_TELEPORTED_REF, this.view.id);
+    target.setAttribute(PHX_TELEPORTED_SRC, template.id);
+    const previous = document.getElementById(content.id);
+    const el = this.place(content);
+    if (previous && previous !== el && previous.getAttribute(PHX_TELEPORTED_SRC) === template.id) {
+      previous.replaceWith(el);
+      this.notifyDiscarded(previous);
+    }
+    if (!container.contains(el))
+      container.appendChild(el);
+    this.view.pushPortalElementId(el.id);
+  }
+  // A hook or callback can look at the children, too.
+  targetOf(node, withChildren) {
+    const existing = this.targets.get(node);
+    if (existing)
+      return existing;
+    const isDeep = withChildren || this.hasUpdateCallback;
+    const target = node.cloneNode(isDeep);
+    const add = (node2, target2) => {
+      this.targets.set(node2, target2);
+      if (!isDeep)
+        return;
+      this.withChildren.add(target2);
+      const children = target2.childNodes;
+      node2.childNodes.forEach((child, i) => {
+        this.sources.set(children[i], child);
+        add(child, children[i]);
+      });
+    };
+    add(node, target);
+    return target;
+  }
+};
+
 // js/phoenix_live_view/dom_patch.ts
 var DOMPatch = class {
   constructor(view, container, html, streams, targetCID, opts = {}) {
@@ -2697,15 +2991,21 @@ var DOMPatch = class {
     this.targetCID = targetCID;
     this.pendingRemoves = [];
     this.phxRemove = this.liveSocket.binding("remove");
-    this.targetContainer = targetCID ? dom_default.getComponent(this.view.id, targetCID) : container;
+    this.clone = opts.clone ?? null;
+    this.places = opts.places ?? null;
+    this.isFromClone = opts.isFromClone || false;
+    if (targetCID) {
+      this.targetContainer = this.clone ? this.clone.findComponent(targetCID) : dom_default.getComponent(this.view.id, targetCID);
+    } else {
+      this.targetContainer = container;
+    }
     this.beforeUpdatedCallbacks = [];
     this.afterAddedCallbacks = [];
     this.afterUpdatedCallbacks = [];
     this.afterPhxChildAddedCallbacks = [];
     this.afterDiscardedCallbacks = [];
     this.afterTransitionsDiscardedCallbacks = [];
-    this.withChildren = opts.withChildren || opts.undoRef !== void 0 || false;
-    this.undoRef = opts.undoRef ?? null;
+    this.withChildren = opts.withChildren || false;
   }
   beforeUpdated(callback) {
     this.beforeUpdatedCallbacks.push(callback);
@@ -2736,28 +3036,22 @@ var DOMPatch = class {
     );
   }
   perform(isJoinPatch) {
-    const { view, liveSocket, html, container } = this;
+    const { view, liveSocket, html, container, clone: clone2, isFromClone, targetCID } = this;
     const reportError = (code, message, metadata, context) => view.logError(code, message, metadata, context);
-    let targetContainer = this.targetContainer;
-    if (this.targetCID) {
-      const componentTarget = this.componentPatchTarget(targetContainer);
-      if (!componentTarget)
-        return;
-      targetContainer = componentTarget;
-    }
-    const rawHtml = typeof html === "string" ? html : "";
-    const toRoot = this.parseRoot(html);
-    if (!toRoot)
-      return true;
-    const { byContainer: incomingStreams } = toRoot instanceof Element ? extractStreams(toRoot, this.streams) : { byContainer: /* @__PURE__ */ new Map() };
-    incomingStreams.forEach((ops) => {
-      ops.forEach((op) => {
-        op.inserts.forEach((ins) => {
-          this.streamInserts[ins.id] = ins;
-        });
-      });
-    });
-    const focused = liveSocket.getActiveElement();
+    const { targetContainer } = this;
+    const detached = clone2 && !targetContainer.isConnected && clone2.pendingRemoval.get(view.componentID(targetContainer)) === targetContainer;
+    const findScopedById = (id) => {
+      if (detached) {
+        if (targetContainer.id === id)
+          return targetContainer;
+        return targetContainer.querySelector(`#${CSS.escape(id)}`);
+      }
+      if (clone2)
+        return clone2.byId(id);
+      const byId = document.getElementById(id);
+      return byId && view.ownsElement(byId) ? byId : null;
+    };
+    const focused = clone2 ? null : liveSocket.getActiveElement();
     const { selectionStart, selectionEnd } = focused && dom_default.hasSelectionRange(focused) ? focused : {};
     const phxUpdate = liveSocket.binding(PHX_UPDATE);
     const phxViewportTop = liveSocket.binding(PHX_VIEWPORT_TOP);
@@ -2767,6 +3061,7 @@ var DOMPatch = class {
     const added = [];
     const updates = [];
     const appendPrependUpdates = [];
+    const reused = /* @__PURE__ */ new Map();
     const afterMorph = [];
     const restoredNodes = /* @__PURE__ */ new WeakSet();
     const streamRestorables = /* @__PURE__ */ new Map();
@@ -2787,10 +3082,13 @@ var DOMPatch = class {
       }
     };
     const takeStreamRestorable = (el, containerEl) => {
+      const fromPlaces = this.places?.take(el, containerEl) ?? null;
+      if (fromPlaces)
+        return fromPlaces;
       const magic = el.getAttribute(PHX_MAGIC_ID);
       if (streamRestorables.size > 0) {
         const staged = el.id && streamRestorables.get(el.id) || magic && streamRestorables.get(magic) || null;
-        if (staged && !staged.isConnected) {
+        if (staged && !staged.parentElement) {
           if (staged.id)
             streamRestorables.delete(staged.id);
           const stagedMagic = staged.getAttribute(PHX_MAGIC_ID);
@@ -2800,17 +3098,13 @@ var DOMPatch = class {
         }
       }
       if (el.id) {
-        const existing = this.findLiveElement(el.id, targetContainer);
+        const existing = findScopedById(el.id);
         if (existing && !containerEl.contains(existing))
           return existing;
       }
       const cid = el.getAttribute(PHX_COMPONENT);
       if (cid && el.getAttribute(PHX_VIEW_REF) === view.id) {
-        const existing = dom_default.findComponent(
-          view.id,
-          parseInt(cid, 10),
-          targetContainer.isConnected ? document : targetContainer
-        );
+        const existing = detached ? dom_default.findComponent(view.id, parseInt(cid, 10), targetContainer) : clone2 ? clone2.findComponent(parseInt(cid, 10)) : dom_default.findComponent(view.id, parseInt(cid, 10));
         if (existing && !containerEl.contains(existing))
           return existing;
       }
@@ -2820,12 +3114,18 @@ var DOMPatch = class {
       if (restoredNodes.has(el))
         return;
       if (!(el instanceof Element)) {
-        added.push(el);
+        if (!clone2)
+          added.push(el);
         return;
       }
-      if (dom_default.isPortalTemplate(el)) {
-        portalCallbacks.push(() => this.teleport(el, morph));
+      this.keepStreamRef(el, el);
+      if (dom_default.isPortalTemplate(el) && !isFromClone) {
+        portalCallbacks.push(
+          () => clone2 ? this.patchPortal(el, el, morph) : this.teleport(el, morph)
+        );
       }
+      if (clone2)
+        return;
       if (el instanceof HTMLImageElement && el.srcset) {
         el.srcset = el.srcset;
       } else if (el instanceof HTMLVideoElement && el.autoplay) {
@@ -2838,7 +3138,9 @@ var DOMPatch = class {
         this.trackAfterPhxChildAdded(el);
       }
       if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
-        el = this.handleRuntimeHook(el, rawHtml);
+        const script = this.handleRuntimeHook(el, html);
+        view.clone?.replaceLink(el, script);
+        el = script;
       }
       added.push(el);
     };
@@ -2875,12 +3177,13 @@ var DOMPatch = class {
         child = next;
       }
     };
-    const morph = (targetContainer2, source, withChildren = this.withChildren) => {
+    const callbacksFor = (targetContainer2, withChildren) => {
+      const findExisting = (el) => this.places?.take(el, targetContainer2) ?? null;
+      const reusedSubtrees = /* @__PURE__ */ new WeakSet();
       const morphCallbacks = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
         // does not include the LV attrs (data-phx-session, etc.)
-        // when we are patching a live component, we do want to patch the root element as well;
-        // another case is the recursive patch of a stream item that was kept on reset (-> onBeforeNodeAdded)
+        // when we are patching a live component, we do want to patch the root element as well
         childrenOnly: targetContainer2.getAttribute(PHX_COMPONENT) === null && !withChildren,
         keyedRoot: targetContainer2.getAttribute(PHX_COMPONENT) != null,
         getNodeKey: (node) => {
@@ -2892,7 +3195,7 @@ var DOMPatch = class {
           if (isJoinPatch) {
             return node.id;
           }
-          if (dom_default.private(node, "clientsideIdAttribute")) {
+          if (dom_default.private(clone2?.onPage(node) ?? node, "clientsideIdAttribute")) {
             return node.getAttribute(PHX_MAGIC_ID);
           }
           return node.id || node.getAttribute(PHX_MAGIC_ID);
@@ -2902,7 +3205,7 @@ var DOMPatch = class {
           return from.getAttribute(phxUpdate) === PHX_STREAM;
         },
         onBeforeElChildrenUpdated: (fromEl, toEl) => {
-          if (fromEl.getAttribute(phxUpdate) === PHX_STREAM && toEl.children.length === 0) {
+          if (!isFromClone && fromEl.getAttribute(phxUpdate) === PHX_STREAM && toEl.children.length === 0) {
             return false;
           }
           return true;
@@ -2915,9 +3218,41 @@ var DOMPatch = class {
             return false;
           }
           dom_default.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
+          const existing = findExisting(el);
+          if (existing) {
+            reused.set(existing, [[existing, el]]);
+            return existing;
+          }
+          const inside = [];
+          dom_default.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
+            const existing2 = el.contains(child) && findExisting(child);
+            if (!existing2)
+              return;
+            child.replaceWith(existing2);
+            inside.push([existing2, child]);
+          });
+          if (inside.length > 0)
+            reused.set(el, inside);
           return el;
         },
         onNodeAdded: (el) => {
+          if (el.parentNode && reusedSubtrees.has(el.parentNode)) {
+            reusedSubtrees.add(el);
+            return;
+          }
+          if (!(el instanceof Element)) {
+            if (!clone2)
+              added.push(el);
+            return;
+          }
+          const waiting = reused.get(el);
+          if (waiting) {
+            reused.delete(el);
+            waiting.forEach(([existing, to]) => {
+              morph(existing, to, true);
+              reusedSubtrees.add(existing);
+            });
+          }
           notifyAddedEl(el);
         },
         onNodeDiscarded: (el) => this.onNodeDiscarded(el),
@@ -2928,7 +3263,7 @@ var DOMPatch = class {
           if (el.getAttribute(PHX_PRUNE) !== null) {
             return true;
           }
-          if (el.parentElement !== null && el.id && dom_default.isPhxUpdate(el.parentElement, phxUpdate, [
+          if (!isFromClone && el.parentElement !== null && el.id && dom_default.isPhxUpdate(el.parentElement, phxUpdate, [
             PHX_STREAM,
             "append",
             "prepend"
@@ -2938,13 +3273,20 @@ var DOMPatch = class {
           if (el.getAttribute(PHX_TELEPORTED_REF)) {
             return false;
           }
+          if (isFromClone && this.view.clone.park(el)) {
+            el.remove();
+            return false;
+          }
           if (this.maybePendingRemove(el)) {
             return false;
           }
           if (this.skipCIDSibling(el)) {
             return false;
           }
-          if (dom_default.isPortalTemplate(el)) {
+          if (this.places?.detach(el)) {
+            return false;
+          }
+          if (dom_default.isPortalTemplate(el) && !clone2) {
             const teleportedEl = document.getElementById(
               el.content.firstElementChild?.id || ""
             );
@@ -2963,6 +3305,9 @@ var DOMPatch = class {
           updates.push(el);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
+          if (fromEl === toEl)
+            return false;
+          this.keepStreamRef(fromEl, toEl);
           dom_default.syncPendingAttrs(fromEl, toEl);
           dom_default.maintainPrivateHooks(
             fromEl,
@@ -2974,10 +3319,9 @@ var DOMPatch = class {
           const isFocusedFormEl = focused && fromEl.isSameNode(focused) && dom_default.isEditableInput(fromEl);
           const focusedSelectChanged = isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
           if (this.skipCIDSibling(toEl)) {
-            this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
-            this.copyNestedPrivateLock(fromEl, toEl);
             return false;
           }
+          clone2?.markVisited(fromEl);
           if (dom_default.isPhxSticky(fromEl)) {
             [PHX_SESSION, PHX_STATIC, PHX_ROOT_ID].map((attr) => [
               attr,
@@ -3002,10 +3346,6 @@ var DOMPatch = class {
           if (fromEl.type === "number" && fromEl.validity && fromEl.validity.badInput) {
             return false;
           }
-          if (!dom_default.isPhxChild(toEl) && this.copyNestedPrivateLock(fromEl, toEl)) {
-            return false;
-          }
-          fromEl = this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
           if (dom_default.isPhxChild(toEl)) {
             const prevSession = fromEl.getAttribute(PHX_SESSION);
             dom_default.mergeAttrs(fromEl, toEl, { exclude: [PHX_STATIC] });
@@ -3018,6 +3358,11 @@ var DOMPatch = class {
           }
           dom_default.copyPrivates(toEl, fromEl);
           if (dom_default.isPortalTemplate(toEl)) {
+            if (clone2) {
+              dom_default.mergeAttrs(fromEl, toEl);
+              portalCallbacks.push(() => this.patchPortal(fromEl, toEl, morph));
+              return false;
+            }
             portalCallbacks.push(() => this.teleport(toEl, morph));
             fromEl.content.replaceChildren(toEl.content.cloneNode(true));
             return false;
@@ -3033,7 +3378,7 @@ var DOMPatch = class {
             if (focusedSelectChanged) {
               fromEl.blur();
             }
-            if (dom_default.isPhxUpdate(toEl, phxUpdate, ["append", "prepend"])) {
+            if (!isFromClone && dom_default.isPhxUpdate(toEl, phxUpdate, ["append", "prepend"])) {
               appendPrependUpdates.push(
                 new DOMPostMorphRestorer(
                   fromEl,
@@ -3049,8 +3394,13 @@ var DOMPatch = class {
           }
         }
       };
-      index_default(targetContainer2, source, morphCallbacks);
+      return morphCallbacks;
     };
+    const morph = (targetContainer2, source, withChildren = this.withChildren) => index_default(
+      targetContainer2,
+      source,
+      callbacksFor(targetContainer2, withChildren)
+    );
     const applyStream = (liveContainer, ops) => {
       const liveMap = /* @__PURE__ */ new Map();
       const initialIds = [];
@@ -3073,18 +3423,47 @@ var DOMPatch = class {
         initialRefById
       );
       const finalSet = new Set(ids);
+      const hasReset = ops.some((op) => op.reset);
+      let containerChanged = false;
       for (const [id, child] of liveMap) {
         if (!finalSet.has(id)) {
+          containerChanged = true;
           if (!this.maybePendingRemove(child)) {
-            child.remove();
-            indexStreamRestorable(child);
-            deferredStreamDiscards.push(child);
+            const detachedSelf = this.places?.detach(child) ?? false;
+            if (!detachedSelf) {
+              child.remove();
+              indexStreamRestorable(child);
+              deferredStreamDiscards.push(child);
+            }
           }
         }
       }
       for (const [id, itemEl] of items) {
         if (!finalSet.has(id)) {
-          this.trackAfterDiscarded(itemEl);
+          if (this.places) {
+            const compSelector = `[${PHX_VIEW_REF}="${view.id}"][${PHX_COMPONENT}]`;
+            const liveChild = liveMap.get(id);
+            const liveCids = /* @__PURE__ */ new Set();
+            if (liveChild) {
+              if (liveChild.matches(compSelector)) {
+                liveCids.add(liveChild.getAttribute(PHX_COMPONENT));
+              }
+              dom_default.all(liveChild, compSelector, (el) => {
+                liveCids.add(el.getAttribute(PHX_COMPONENT));
+              });
+            }
+            const itemComps = [
+              ...itemEl.matches(compSelector) ? [itemEl] : [],
+              ...dom_default.all(itemEl, compSelector)
+            ];
+            for (const comp of itemComps) {
+              if (!liveCids.has(comp.getAttribute(PHX_COMPONENT))) {
+                this.places.detach(comp);
+              }
+            }
+          } else {
+            this.trackAfterDiscarded(itemEl);
+          }
         }
       }
       let anchor = nonStreamAnchor;
@@ -3117,6 +3496,7 @@ var DOMPatch = class {
             morph(existing, itemEl, true);
           }
         } else if (itemEl) {
+          containerChanged = true;
           const ref = refById.get(id);
           if (ref)
             this.setStreamRef(itemEl, ref);
@@ -3124,6 +3504,7 @@ var DOMPatch = class {
           if (restorable && restorable.nodeName === itemEl.nodeName) {
             if (ref)
               this.setStreamRef(restorable, ref);
+            clone2?.moved.add(restorable);
             afterMorph.push(() => morph(restorable, itemEl, true));
             node = restorable;
           } else {
@@ -3134,6 +3515,7 @@ var DOMPatch = class {
               phxViewportBottom
             );
             restoreStreamDescendants(itemEl, liveContainer, morph);
+            clone2?.moved.add(itemEl);
             node = itemEl;
             isNewDetached = true;
           }
@@ -3141,26 +3523,54 @@ var DOMPatch = class {
         if (node) {
           if (isNewDetached) {
             if (!frag)
-              frag = document.createDocumentFragment();
+              frag = liveContainer.ownerDocument.createDocumentFragment();
             frag.insertBefore(node, frag.firstChild);
             fragAdded.push(node);
           } else {
             flushFrag();
             if (node.parentElement !== liveContainer || node.nextElementSibling !== anchor) {
-              this.moveOrInsertBefore(liveContainer, node, anchor);
+              if (hasReset || !existing || touched.has(id)) {
+                clone2?.moved.add(node);
+                containerChanged = true;
+              }
+              dom_default.moveOrInsertBefore(liveContainer, node, anchor);
             }
             anchor = node;
           }
         }
       }
       flushFrag();
+      if (containerChanged) {
+        clone2?.markVisited(liveContainer);
+      }
     };
     this.trackBeforeUpdated(container, container);
     liveSocket.time("morphdom", () => {
+      if (isFromClone) {
+        new ClonePatch(
+          view,
+          view.clone,
+          callbacksFor(targetContainer, true),
+          liveSocket.hasUpdateCallback()
+        ).perform();
+        return;
+      }
+      const source = typeof html === "string" ? this.parse(html) : html;
+      if (this.places && source instanceof Element) {
+        this.places.prepare(source);
+      }
+      const { byContainer: incomingStreams } = source instanceof Element ? extractStreams(source, this.streams) : { byContainer: /* @__PURE__ */ new Map() };
+      incomingStreams.forEach((ops) => {
+        ops.forEach((op) => {
+          op.inserts.forEach((ins) => {
+            this.streamInserts[ins.id] = ins;
+          });
+        });
+      });
       if (isJoinPatch) {
         const nonStreamIds = /* @__PURE__ */ new Set();
-        if (toRoot instanceof Element) {
-          dom_default.all(toRoot, `[${phxUpdate}="${PHX_STREAM}"]`, (s) => {
+        if (source instanceof Element) {
+          dom_default.all(source, `[${phxUpdate}="${PHX_STREAM}"]`, (s) => {
             for (let c = s.firstElementChild; c; c = c.nextElementSibling) {
               if (c.id)
                 nonStreamIds.add(c.id);
@@ -3182,7 +3592,12 @@ var DOMPatch = class {
           });
         });
       }
-      morph(targetContainer, toRoot);
+      if (targetCID === null)
+        clone2?.markVisited(targetContainer);
+      const parent = targetContainer.parentNode;
+      morph(targetContainer, source);
+      if (parent && targetContainer.parentNode !== parent)
+        clone2?.markVisited(parent);
       let pass = 0;
       let progressed = true;
       while (progressed && pass < 8) {
@@ -3195,10 +3610,7 @@ var DOMPatch = class {
           progressed = true;
         }
         for (const [containerId, ops] of Array.from(incomingStreams)) {
-          const liveContainer = this.findLiveElement(
-            containerId,
-            targetContainer
-          );
+          const liveContainer = findScopedById(containerId);
           if (!liveContainer)
             continue;
           incomingStreams.delete(containerId);
@@ -3212,26 +3624,12 @@ var DOMPatch = class {
         }
       }
       for (const el of deferredStreamDiscards) {
-        if (!el.isConnected) {
+        if (!el.parentElement) {
           this.onNodeDiscarded(el);
         }
       }
-      this.view.portalElementIds.forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) {
-          const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
-          if (srcId) {
-            const source = document.getElementById(srcId);
-            if (!source) {
-              el.remove();
-              this.onNodeDiscarded(el);
-              this.view.dropPortalElementId(id);
-            }
-          }
-        }
-      });
     });
-    if (liveSocket.isDebugEnabled()) {
+    if (liveSocket.isDebugEnabled() && !clone2) {
       detectDuplicateIds(reportError);
       detectInvalidStreamInserts(this.streamInserts, reportError);
       Array.from(document.querySelectorAll("input[name=id]")).forEach(
@@ -3249,9 +3647,13 @@ var DOMPatch = class {
     }
     if (appendPrependUpdates.length > 0) {
       liveSocket.time("post-morph append/prepend restoration", () => {
-        appendPrependUpdates.forEach((update) => update.perform());
+        appendPrependUpdates.forEach(
+          (update) => update.perform(clone2 ? (id) => clone2.byId(id) : void 0)
+        );
       });
     }
+    if (clone2)
+      return true;
     liveSocket.silenceEvents(
       () => dom_default.restoreFocus(focused, selectionStart, selectionEnd)
     );
@@ -3279,6 +3681,11 @@ var DOMPatch = class {
     }
     return true;
   }
+  parse(html) {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    return template.content.firstElementChild;
+  }
   trackBeforeUpdated(fromEl, toEl) {
     this.beforeUpdatedCallbacks.forEach((cb) => cb(fromEl, toEl));
   }
@@ -3298,15 +3705,15 @@ var DOMPatch = class {
     this.afterTransitionsDiscardedCallbacks.forEach((cb) => cb(els));
   }
   onNodeDiscarded(el) {
-    if (dom_default.isPhxChild(el) || dom_default.isPhxSticky(el)) {
+    if (!this.clone && (dom_default.isPhxChild(el) || dom_default.isPhxSticky(el))) {
       this.liveSocket.destroyViewByEl(el);
     }
     this.trackAfterDiscarded(el);
   }
   maybePendingRemove(node) {
-    if (node.getAttribute && node.getAttribute(this.phxRemove) !== null) {
-      if (!dom_default.private(node, "pendingRemove")) {
-        dom_default.putPrivate(node, "pendingRemove", true);
+    if (!this.clone && node.getAttribute && node.getAttribute(this.phxRemove) !== null) {
+      if (dom_default.private(node, "removing") !== this.view.id) {
+        dom_default.putPrivate(node, "removing", this.view.id);
         this.pendingRemoves.push(node);
       }
       return true;
@@ -3320,65 +3727,6 @@ var DOMPatch = class {
       PHX_STREAM_REF,
       (el2) => el2.setAttribute(PHX_STREAM_REF, ref)
     );
-  }
-  parseRoot(input) {
-    if (typeof input === "string") {
-      const tpl = document.createElement("template");
-      tpl.innerHTML = input.trim();
-      return tpl.content.firstChild;
-    }
-    if (input.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
-      return input.firstChild;
-    }
-    return input;
-  }
-  findLiveElement(id, root) {
-    if (!root.isConnected) {
-      if (root.id === id)
-        return root;
-      return root.querySelector(`#${CSS.escape(id)}`);
-    }
-    const byId = document.getElementById(id);
-    if (!byId || !this.view.ownsElement(byId))
-      return null;
-    let target = byId;
-    while (true) {
-      let outermostLock = null;
-      for (let lock = target.closest(`[${PHX_REF_LOCK}]`); lock; lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`) || null) {
-        if (target === byId && !this.view.ownsElement(lock))
-          break;
-        if (this.undoRef !== null && new ElementRef(lock).isLockUndoneBy(this.undoRef)) {
-          continue;
-        }
-        if (dom_default.private(lock, PHX_REF_LOCK)) {
-          outermostLock = lock;
-        }
-      }
-      if (!outermostLock)
-        break;
-      const clone2 = dom_default.private(outermostLock, PHX_REF_LOCK);
-      const inClone = clone2.id === id ? clone2 : clone2.querySelector(`#${CSS.escape(id)}`);
-      if (!inClone)
-        return null;
-      target = inClone;
-    }
-    return target;
-  }
-  // Reorder a child within its parent. When supported, use the atomic
-  // moveBefore (https://developer.mozilla.org/en-US/docs/Web/API/Node/moveBefore)
-  // so connected custom elements (and other state-bearing nodes like iframes)
-  // are not disconnected and reconnected by the move. Falls back to
-  // insertBefore otherwise. Passing `ref === null` moves to the end.
-  // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
-  moveOrInsertBefore(parent, child, ref) {
-    if (child.isConnected && typeof parent.moveBefore === "function") {
-      try {
-        parent.moveBefore(child, ref);
-        return;
-      } catch {
-      }
-    }
-    parent.insertBefore(child, ref);
   }
   transitionPendingRemoves() {
     const { pendingRemoves, liveSocket } = this;
@@ -3408,42 +3756,29 @@ var DOMPatch = class {
   skipCIDSibling(el) {
     return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
   }
-  componentPatchTarget(target, boundary = null) {
-    let outermostLock = null;
-    for (let lock = target.parentElement?.closest(`[${PHX_REF_LOCK}]`); lock && lock !== boundary; lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`)) {
-      if (boundary === null && !this.view.ownsElement(lock))
-        break;
-      outermostLock = lock;
-    }
-    if (!outermostLock)
-      return target;
-    const clone2 = this.maybeCloneLockedElement(outermostLock, false);
-    const component = dom_default.findComponent(this.view.id, this.targetCID, clone2);
-    return component ? this.componentPatchTarget(component, clone2) : null;
+  // A patch from the copy has no stream operations, only the items with their ref.
+  keepStreamRef(el, toEl) {
+    const ref = this.isFromClone && toEl.getAttribute(PHX_STREAM_REF);
+    if (ref)
+      this.setStreamRef(el, ref);
   }
-  maybeCloneLockedElement(fromEl, isFocusedFormEl) {
-    if (!fromEl.hasAttribute(PHX_REF_SRC))
-      return fromEl;
-    const ref = new ElementRef(fromEl);
-    if (!fromEl.hasAttribute(PHX_REF_LOCK) || this.undoRef !== null && ref.isLockUndoneBy(this.undoRef)) {
-      return fromEl;
+  // In the copy, the content of a portal stays in its template.
+  patchPortal(template, toTemplate, morph) {
+    const source = toTemplate.content.firstElementChild;
+    if (!source || this.skipCIDSibling(source))
+      return;
+    let target = template === toTemplate ? null : template.content.firstElementChild;
+    if (!target || target.localName !== source.localName || target.id !== source.id) {
+      const previous = target;
+      target = template.ownerDocument.createElementNS(
+        source.namespaceURI,
+        source.localName
+      );
+      if (previous?.id === source.id)
+        target.append(...previous.childNodes);
+      template.content.replaceChildren(target);
     }
-    dom_default.applyStickyOperations(fromEl);
-    const clone2 = fromEl.hasAttribute(PHX_REF_LOCK) ? dom_default.private(fromEl, PHX_REF_LOCK) || fromEl.cloneNode(true) : null;
-    if (!clone2)
-      return fromEl;
-    dom_default.putPrivate(fromEl, PHX_REF_LOCK, clone2);
-    return isFocusedFormEl ? fromEl : clone2;
-  }
-  copyNestedPrivateLock(fromEl, toEl) {
-    if (this.undoRef === null || !dom_default.private(toEl, PHX_REF_LOCK))
-      return false;
-    dom_default.putPrivate(fromEl, PHX_REF_LOCK, dom_default.private(toEl, PHX_REF_LOCK));
-    if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
-      fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
-      fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
-    }
-    return true;
+    morph(target, source, true);
   }
   teleport(el, morph) {
     const targetSelector = el.getAttribute(PHX_PORTAL);
@@ -3486,7 +3821,7 @@ var DOMPatch = class {
   handleRuntimeHook(el, source) {
     const name = el.getAttribute(PHX_RUNTIME_HOOK);
     let nonce = el.hasAttribute("nonce") ? el.getAttribute("nonce") : null;
-    if (el.hasAttribute("nonce")) {
+    if (el.hasAttribute("nonce") && typeof source === "string") {
       const template = document.createElement("template");
       template.innerHTML = source;
       nonce = template.content.querySelector(`script[${PHX_RUNTIME_HOOK}="${CSS.escape(name)}"]`)?.getAttribute("nonce") ?? null;
@@ -3499,6 +3834,341 @@ var DOMPatch = class {
     }
     el.replaceWith(script);
     return script;
+  }
+};
+
+// js/phoenix_live_view/view_clone.ts
+var ViewClone = class _ViewClone {
+  constructor(view) {
+    this.view = view;
+    /** Whether the page must be patched after a diff or a released lock. */
+    this.needsPatch = false;
+    /** Elements that moved into a locked element. They are not on the page for now. */
+    this.parked = /* @__PURE__ */ new Map();
+    // Elements that a patch visited and that the page did not receive yet. The server sent
+    // nothing for the other ones, so the page keeps its own version of them.
+    this.visited = /* @__PURE__ */ new Set();
+    /** Stream items that a patch put at a new position in the copy. */
+    this.moved = /* @__PURE__ */ new Set();
+    // The nodes on the page that belong to the nodes of the copy, and the other way around
+    this.links = /* @__PURE__ */ new WeakMap();
+    this.origins = /* @__PURE__ */ new WeakMap();
+    this.keys = null;
+    // Inert counterparts of components waiting for a destruction reply.
+    this.pendingRemoval = /* @__PURE__ */ new Map();
+    const doc2 = document.implementation.createHTMLDocument("");
+    this.el = doc2.importNode(view.el, true);
+    this.linkAll(this.el, view.el);
+    const waiting = new Set(view.pendingRemoval.values());
+    waiting.forEach((el) => {
+      for (let up = el.parentElement; up; up = up.parentElement) {
+        if (waiting.has(up))
+          return;
+      }
+      const copy = doc2.importNode(el, true);
+      this.linkAll(copy, el);
+      const tree = doc2.createDocumentFragment();
+      tree.append(copy);
+      this.clean(tree);
+      copy.remove();
+      view.indexComponents([copy], this.pendingRemoval);
+    });
+    doc2.body.appendChild(this.el);
+    dom_default.findPhxChildren(this.el, view.id).forEach((el) => el.replaceChildren());
+    dom_default.findPhxSticky(this.el).forEach((el) => el.replaceChildren());
+    this.copyPortals();
+    this.roots().forEach((root) => this.clean(root));
+  }
+  /** Must be called for each element that a patch updates in the copy. */
+  markVisited(el) {
+    this.visited.add(el);
+  }
+  link(node, onPage) {
+    this.links.set(node, onPage);
+    this.origins.set(onPage, node);
+  }
+  linkAll(node, onPage) {
+    this.link(node, onPage);
+    const children = onPage.childNodes;
+    node.childNodes.forEach((child, i) => this.linkAll(child, children[i]));
+  }
+  onPage(node) {
+    return this.links.get(node);
+  }
+  inCopy(onPage) {
+    return this.origins.get(onPage);
+  }
+  /** A node on the page was replaced with another one. */
+  replaceLink(old, onPage) {
+    const node = this.inCopy(old);
+    if (node)
+      this.link(node, onPage);
+  }
+  /**
+   * An element can be removed from the copy and added again while its old version is still
+   * on the page, for example in a locked element.
+   */
+  adopt(node) {
+    if (!(node instanceof Element))
+      return null;
+    const existing = this.findExisting(node);
+    if (!existing)
+      return null;
+    const root = this.inCopy(existing)?.getRootNode();
+    if (root && (root === this.el.ownerDocument || root instanceof DocumentFragment))
+      return null;
+    this.link(node, existing);
+    this.markVisited(node);
+    return existing;
+  }
+  startUpdate() {
+    this.needsPatch = true;
+    this.keys = null;
+  }
+  /** The copy and the content of its portals. */
+  roots() {
+    return dom_default.portalRoots(this.el);
+  }
+  all(selector) {
+    return this.roots().flatMap((root) => dom_default.all(root, selector));
+  }
+  byId(id) {
+    return this.all(`[id="${CSS.escape(id)}"]`)[0] || null;
+  }
+  findComponent(cid) {
+    const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}="${cid}"]`;
+    return this.all(selector)[0] || null;
+  }
+  static keyOf(el) {
+    return el.id || el.getAttribute(PHX_MAGIC_ID);
+  }
+  has(el) {
+    this.keys ??= new Set(
+      this.all(`[id], [${PHX_MAGIC_ID}]`).map((el2) => _ViewClone.keyOf(el2))
+    );
+    const key = _ViewClone.keyOf(el);
+    return key !== null && this.keys.has(key);
+  }
+  // Reuse a live element if its copy is awaiting a possible reinsertion.
+  holdRemoved(el) {
+    const cid = this.view.componentID(el);
+    if (cid === null || el.getAttribute(PHX_VIEW_REF) !== this.view.id || !this.pendingRemoval.has(cid))
+      return false;
+    const expire = (node) => dom_default.putPrivate(node, "expiredLock", node.getAttribute(PHX_REF_LOCK));
+    if (dom_default.isLocked(el))
+      expire(el);
+    dom_default.all(el, `[${PHX_REF_LOCK}]`, expire);
+    this.view.pendingRemoval.set(cid, el);
+    dom_default.all(
+      el,
+      `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`,
+      (child) => {
+        const nested = this.view.componentID(child);
+        if (this.pendingRemoval.has(nested))
+          this.view.pendingRemoval.set(nested, child);
+      }
+    );
+    return true;
+  }
+  /**
+   * Keep all parts of a removed element that are still in the copy. Only the removed
+   * element itself runs phx-remove. It keeps the rest of its content while it fades.
+   */
+  park(el, isInside = false) {
+    if (this.has(el)) {
+      this.parked.set(_ViewClone.keyOf(el), el);
+      return true;
+    }
+    const isFading = !isInside && el.hasAttribute(this.view.binding("remove"));
+    if (!isFading && this.holdRemoved(el))
+      return true;
+    dom_default.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
+      if (el.contains(child) && this.view.ownsElement(child) && (!isFading || this.has(child)) && this.park(child, true))
+        child.remove();
+    });
+    return false;
+  }
+  // A parked column and one of its cards can be removed independently.
+  // Separate them before collecting a subtree if only one is still needed.
+  separateParkedComponents() {
+    const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
+    for (const el of [...this.parked.values()]) {
+      if (el.parentElement)
+        continue;
+      for (const child of dom_default.all(el, selector)) {
+        const root = child.getRootNode();
+        if (!(root instanceof Element) || this.has(root) === this.has(child))
+          continue;
+        const lock = child.parentElement.closest(`[${PHX_REF_LOCK}]`);
+        if (this.has(child) || !lock || !dom_default.isLocked(lock)) {
+          child.remove();
+          this.parked.set(_ViewClone.keyOf(child), child);
+        }
+      }
+    }
+  }
+  /** Returns the existing element that belongs to an added element. */
+  findExisting(el) {
+    const key = _ViewClone.keyOf(el);
+    if (key === null)
+      return null;
+    const attr = el.id ? "id" : PHX_MAGIC_ID;
+    const selector = `[${attr}="${CSS.escape(key)}"]`;
+    const existing = this.parked.get(key) || [...this.parked.values(), document].map((root) => root.querySelector(selector)).find((el2) => el2);
+    if (!existing || existing.localName !== el.localName || existing.isConnected && !this.view.ownsElement(existing)) {
+      return null;
+    }
+    this.parked.delete(key);
+    return existing;
+  }
+  // In the copy, the content of a portal stays in its template.
+  copyPortals() {
+    this.all(`[${PHX_TELEPORTED_REF}]`).forEach((el) => el.remove());
+    this.copyPortalsIn(this.el);
+  }
+  copyPortalsIn(root) {
+    dom_default.all(root, "template").forEach((template) => {
+      if (!dom_default.isPortalTemplate(template))
+        return;
+      const id = template.content.firstElementChild?.id;
+      const teleported = id ? document.getElementById(id) : null;
+      if (teleported?.hasAttribute(PHX_TELEPORTED_REF)) {
+        const copy = this.el.ownerDocument.importNode(teleported, true);
+        this.linkAll(copy, teleported);
+        copy.removeAttribute(PHX_TELEPORTED_REF);
+        copy.removeAttribute(PHX_TELEPORTED_SRC);
+        dom_default.findPhxChildren(copy, this.view.id).forEach(
+          (el) => el.replaceChildren()
+        );
+        template.content.replaceChildren(copy);
+      }
+      this.copyPortalsIn(template.content);
+    });
+  }
+  clean(root) {
+    const pending = [PHX_REF_SRC, PHX_DISABLED, PHX_READONLY];
+    dom_default.all(root, pending.map((attr) => `[${attr}]`).join(), (el) => {
+      PHX_PENDING_ATTRS.forEach((attr) => el.removeAttribute(attr));
+      PHX_EVENT_CLASSES.forEach((name) => dom_default.removeClass(el, name));
+      for (const [attr, name] of [
+        [PHX_DISABLED, "disabled"],
+        [PHX_READONLY, "readonly"]
+      ]) {
+        if (!el.hasAttribute(attr))
+          continue;
+        el.toggleAttribute(name, el.getAttribute(attr) === "true");
+        el.removeAttribute(attr);
+      }
+      if (el.hasAttribute(PHX_DISABLE_WITH_RESTORE)) {
+        el.textContent = el.getAttribute(PHX_DISABLE_WITH_RESTORE);
+        el.removeAttribute(PHX_DISABLE_WITH_RESTORE);
+      }
+    });
+    dom_default.all(root, `[${PHX_STREAM_REF}]`, (el) => {
+      const ref = el.getAttribute(PHX_STREAM_REF);
+      dom_default.putSticky(
+        el,
+        PHX_STREAM_REF,
+        (el2) => el2.setAttribute(PHX_STREAM_REF, ref)
+      );
+    });
+  }
+};
+
+// js/phoenix_live_view/component_places.ts
+var ComponentPlaces = class {
+  constructor(view, clone2, changedCIDs) {
+    this.view = view;
+    this.clone = clone2;
+    this.changedCIDs = changedCIDs;
+    this.detached = /* @__PURE__ */ new Map();
+    this.index = null;
+  }
+  get pending() {
+    return (this.clone || this.view).pendingRemoval;
+  }
+  existing(cid) {
+    if (!this.index) {
+      this.index = /* @__PURE__ */ new Map();
+      const components = this.clone ? this.clone.all(this.selector) : dom_default.all(document, this.selector);
+      for (const el of components) {
+        const id = this.cidOf(el);
+        if (!this.index.has(id))
+          this.index.set(id, el);
+      }
+    }
+    return this.detached.get(cid) || this.index.get(cid) || this.pending.get(cid);
+  }
+  prepare(source) {
+    dom_default.portalRoots(source).forEach(
+      (root) => dom_default.all(root, this.selector, (el) => {
+        if (!this.hasChanged(el) && this.isComplete(el))
+          el.setAttribute(PHX_SKIP, "");
+      })
+    );
+  }
+  take(el, target) {
+    const cid = this.cidOf(el);
+    if (cid === null)
+      return null;
+    const existing = this.existing(cid);
+    if (!existing || target.contains(existing) || existing === el || existing.localName !== el.localName)
+      return null;
+    this.detached.delete(cid);
+    if (this.pending.has(cid)) {
+      this.view.reclaimComponent(this.pending, cid);
+      for (const child of dom_default.all(existing, this.selector)) {
+        this.view.reclaimComponent(this.pending, this.cidOf(child));
+      }
+    }
+    return existing;
+  }
+  /**
+   * Must be called before an element is removed. Keeps the components in it until the
+   * update ends. Returns whether the element itself is a component.
+   */
+  detach(el) {
+    if (this.cidOf(el) !== null) {
+      this.view.indexComponents([el], this.detached);
+      el.remove();
+      return true;
+    }
+    this.outermost(el).forEach((child) => this.detach(child));
+    return false;
+  }
+  finish() {
+    return [...this.detached.values()].filter(
+      (el) => !el.parentElement && !el.isConnected
+    );
+  }
+  get selector() {
+    return `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
+  }
+  cidOf(el) {
+    return el.getAttribute(PHX_VIEW_REF) === this.view.id ? this.view.componentID(el) : null;
+  }
+  // A component can be taken out of a removed one. If the removed one returns without
+  // changes, the server still expects it to contain the component.
+  isComplete(el) {
+    const cid = this.cidOf(el);
+    const existing = this.existing(cid);
+    if (!existing || !this.pending.has(cid))
+      return !!existing;
+    const cids = dom_default.all(existing, this.selector).map((el2) => this.cidOf(el2));
+    return dom_default.all(el, this.selector).every(
+      (child) => cids.includes(this.cidOf(child))
+    );
+  }
+  hasChanged(el) {
+    return [el, ...dom_default.all(el, this.selector)].some(
+      (el2) => this.changedCIDs.has(this.cidOf(el2))
+    );
+  }
+  outermost(el) {
+    return dom_default.all(el, this.selector).filter((child) => {
+      const parent = child.parentElement.closest(this.selector);
+      return !parent || !el.contains(parent) || parent === el;
+    });
   }
 };
 
@@ -5033,11 +5703,9 @@ var prependFormDataKey = (key, prefix) => {
   return baseKey;
 };
 var View = class _View {
-  static closestView(el) {
-    const liveViewEl = el.closest(PHX_VIEW_SELECTOR);
-    return liveViewEl ? dom_default.private(liveViewEl, "view") : null;
-  }
   constructor(el, liveSocket, parentView, flash = null, liveReferer = null) {
+    /** Live components removed by a diff, until cids_will_destroy replies. */
+    this.pendingRemoval = /* @__PURE__ */ new Map();
     this.rendered = null;
     this.isDead = false;
     this.liveSocket = liveSocket;
@@ -5102,6 +5770,11 @@ var View = class _View {
       };
     });
     this.portalElementIds = /* @__PURE__ */ new Set();
+    this.clone = null;
+  }
+  static closestView(el) {
+    const liveViewEl = el.closest(PHX_VIEW_SELECTOR);
+    return liveViewEl ? dom_default.private(liveViewEl, "view") : null;
   }
   setHref(href) {
     this.href = href;
@@ -5139,6 +5812,7 @@ var View = class _View {
   }
   destroy(callback = function() {
   }) {
+    this.clearPendingRemovals();
     js_default.dropFocus(this);
     this.destroyAllChildren();
     this.destroyPortalElements();
@@ -5346,6 +6020,10 @@ var View = class _View {
     });
   }
   dropPendingRefs() {
+    this.clearPendingRemovals();
+    const parked = Array.from(this.clone?.parked.values() || []);
+    this.clone = null;
+    this.destroyElements(parked, false);
     dom_default.all(document, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (el) => {
       el.removeAttribute(PHX_REF_LOADING);
       el.removeAttribute(PHX_REF_SRC);
@@ -5445,6 +6123,7 @@ var View = class _View {
     const patch = new DOMPatch(this, this.el, html, streams, null);
     patch.markPrunableContentForRemoval();
     this.performPatch(patch, false, true);
+    this.removeUnusedPortals(false);
     this.joinNewChildren();
     this.execNewMounted();
     this.joinPending = false;
@@ -5685,7 +6364,7 @@ var View = class _View {
       this.pendingJoinOps = [];
     });
   }
-  update(diff, events, isPending = false) {
+  update(diff, events, { isPending = false, deferEvents = false } = {}) {
     if (this.isJoinPending() || this.liveSocket.hasPendingLink() && this.root.isMain()) {
       if (!isPending) {
         this.pendingDiffs.push({ diff, events, joinCount: this.joinCount });
@@ -5694,17 +6373,32 @@ var View = class _View {
     }
     this.rendered.mergeDiff(diff);
     let phxChildrenAdded = false;
-    if (this.rendered.isComponentOnlyDiff(diff)) {
+    if (!this.clone && (this.hasLocks() || this.pendingRemoval.size && this.rendered.componentCIDs(diff).some(
+      (cid) => this.pendingRemoval.has(cid)
+    )))
+      this.clone = new ViewClone(this);
+    if (this.clone && (this.clone.needsPatch || !isEmpty(diff))) {
+      if (!isEmpty(diff)) {
+        this.patchClone(this.clone, diff);
+        this.resetHiddenComponents(diff);
+      }
+      if (this.patchFromClone())
+        this.joinNewChildren();
+      if (!deferEvents)
+        this.liveSocket.dispatchEvents(events);
+      return true;
+    }
+    const componentOnly = this.rendered.isComponentOnlyDiff(diff);
+    const changedCIDs = new Set(this.rendered.componentCIDs(diff));
+    const places = new ComponentPlaces(this, null, changedCIDs);
+    if (componentOnly) {
       this.liveSocket.time("component patch complete", () => {
         const parentCids = dom_default.findExistingParentCIDs(
           this.id,
           this.rendered.componentCIDs(diff)
         );
         parentCids.forEach((parentCID) => {
-          if (this.componentPatch(
-            this.rendered.getComponent(diff, parentCID),
-            parentCID
-          )) {
+          if (!isEmpty(this.rendered.getComponent(diff, parentCID)) && dom_default.findComponent(this.id, parentCID) && this.componentPatch(parentCID, places)) {
             phxChildrenAdded = true;
           }
         });
@@ -5712,15 +6406,133 @@ var View = class _View {
     } else if (!isEmpty(diff)) {
       this.liveSocket.time("full patch complete", () => {
         const [html, streams] = this.renderContainer(diff, "update");
-        const patch = new DOMPatch(this, this.el, html, streams, null);
+        const patch = new DOMPatch(this, this.el, html, streams, null, {
+          places
+        });
         phxChildrenAdded = this.performPatch(patch, true);
       });
     }
-    this.liveSocket.dispatchEvents(events);
+    const discarded = places.finish();
+    const delayed = [], immediate = [];
+    for (const el of discarded)
+      (this.canWait(el, null) ? delayed : immediate).push(el);
+    this.indexComponents(delayed, this.pendingRemoval);
+    this.maybePushComponentsDestroyed(this.componentIDsIn(delayed));
+    this.destroyElements(immediate);
+    this.removeUnusedPortals(true);
+    this.resetHiddenComponents(diff);
+    if (!deferEvents)
+      this.liveSocket.dispatchEvents(events);
     if (phxChildrenAdded) {
       this.joinNewChildren();
     }
     return true;
+  }
+  hasLocks() {
+    const selector = `[${PHX_REF_LOCK}]`;
+    return dom_default.all(document, selector).some(
+      (el) => el !== this.el && this.ownsElement(el)
+    ) || this.parkedElements(selector, true).length > 0;
+  }
+  // Ref releases also reach pending removals. CID liveness deliberately
+  // excludes them, otherwise they could keep themselves alive forever.
+  parkedElements(selector, includePending = false) {
+    const roots = Array.from(this.clone?.parked.values() || []);
+    if (includePending)
+      roots.push(...this.pendingRemoval.values());
+    return roots.flatMap(
+      (el) => (el.matches(selector) ? [el] : []).concat(dom_default.all(el, selector))
+    );
+  }
+  // Apply a diff to the copy, as if nothing was locked.
+  patchClone(clone2, diff) {
+    clone2.startUpdate();
+    const removed = [];
+    const componentOnly = this.rendered.isComponentOnlyDiff(diff);
+    const changedCIDs = new Set(this.rendered.componentCIDs(diff));
+    const places = new ComponentPlaces(this, clone2, changedCIDs);
+    const perform = (html, streams, cid) => {
+      const patch = new DOMPatch(this, clone2.el, html, streams, cid, {
+        clone: clone2,
+        places
+      });
+      patch.afterDiscarded((el) => el instanceof Element && removed.push(el));
+      patch.perform(false);
+    };
+    if (componentOnly) {
+      dom_default.findExistingParentCIDs(
+        this.id,
+        this.rendered.componentCIDs(diff),
+        clone2.roots()
+      ).forEach((cid) => {
+        if (isEmpty(this.rendered.getComponent(diff, cid)))
+          return;
+        const { buffer, streams } = this.rendered.componentToString(cid);
+        perform(buffer, streams, cid);
+      });
+    } else {
+      const [html, streams] = this.renderContainer(diff, "update");
+      perform(html, streams, null);
+    }
+    if (componentOnly)
+      this.patchWaiting(diff, places, clone2);
+    const discarded = places.finish();
+    this.indexComponents(
+      discarded.filter((el) => this.canWait(el, clone2)),
+      clone2.pendingRemoval
+    );
+    removed.push(...discarded);
+    const cids = this.componentIDsIn(removed);
+    cids.filter((cid) => !clone2.findComponent(cid)).forEach((cid) => this.rendered.resetRender(cid));
+    this.maybePushComponentsDestroyed(
+      cids.filter((cid) => !clone2.pendingRemoval.has(cid))
+    );
+  }
+  // Patch the page from the copy, except for locked elements.
+  patchFromClone() {
+    const clone2 = this.clone;
+    clone2.needsPatch = false;
+    this.pendingRemoval.forEach((el, cid) => {
+      if (!clone2.findComponent(cid))
+        return;
+      this.pendingRemoval.delete(cid);
+      clone2.parked.set(ViewClone.keyOf(el), el);
+    });
+    const patch = new DOMPatch(this, this.el, clone2.el, /* @__PURE__ */ new Set(), null, {
+      isFromClone: true
+    });
+    const phxChildrenAdded = this.performPatch(patch, true);
+    const isLocked = this.hasLocks();
+    clone2.parked.forEach(
+      (el, key) => el.isConnected && clone2.parked.delete(key)
+    );
+    clone2.separateParkedComponents();
+    const unused = Array.from(clone2.parked).filter(
+      ([, el]) => !isLocked || !clone2.has(el)
+    );
+    if (unused.length) {
+      unused.forEach(([key]) => clone2.parked.delete(key));
+      const els = unused.map(([, el]) => el);
+      this.destroyElements(els.filter((el) => !clone2.holdRemoved(el)));
+    }
+    const waiting = /* @__PURE__ */ new Set([
+      ...clone2.pendingRemoval.keys(),
+      ...this.pendingRemoval.keys()
+    ]);
+    this.maybePushComponentsDestroyed(
+      [...waiting].filter((cid) => !this.destroyReports.has(cid))
+    );
+    this.removeUnusedPortals(true);
+    if (!isLocked && clone2.pendingRemoval.size === 0)
+      this.clone = null;
+    return phxChildrenAdded;
+  }
+  componentIDsIn(elements) {
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    const cids = elements.flatMap(
+      (el) => [el, ...dom_default.all(el, selector)].filter((el2) => el2.matches(selector)).map((el2) => this.componentID(el2))
+    );
+    return Array.from(new Set(cids)).filter((cid) => isCid(cid));
   }
   renderContainer(diff, kind) {
     return this.liveSocket.time(`toString diff (${kind})`, () => {
@@ -5730,13 +6542,58 @@ var View = class _View {
       return [`<${tag}>${html}</${tag}>`, streams];
     });
   }
-  componentPatch(diff, cid) {
-    if (isEmpty(diff))
-      return false;
+  componentPatch(cid, places) {
     const { buffer: html, streams } = this.rendered.componentToString(cid);
-    const patch = new DOMPatch(this, this.el, html, streams, cid);
-    const childrenAdded = this.performPatch(patch, true);
-    return childrenAdded;
+    const patch = new DOMPatch(this, this.el, html, streams, cid, { places });
+    return this.performPatch(patch, true);
+  }
+  // Components that are not on the page were not rendered with their changes.
+  // They must be rendered completely when they are added.
+  resetHiddenComponents(diff) {
+    const cids = this.rendered.componentCIDs(diff);
+    if (cids.length < 2) {
+      if (cids.length && !this.hasComponent(cids[0]))
+        this.rendered.resetRender(cids[0]);
+      return;
+    }
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    const visible = new Set(
+      [
+        ...dom_default.all(document, selector),
+        ...this.clone?.all(selector) || [],
+        ...this.parkedElements(selector)
+      ].map((el) => this.componentID(el))
+    );
+    for (const cid of cids)
+      if (!visible.has(cid))
+        this.rendered.resetRender(cid);
+  }
+  // Remove the content of portals whose template is not on the page anymore.
+  removeUnusedPortals(pruneCids) {
+    const templates = new Set(
+      [document, ...this.clone?.parked.values() || []].flatMap(
+        (root) => dom_default.all(root, `template[${PHX_PORTAL}]`).map(({ id }) => id)
+      )
+    );
+    this.portalElementIds.forEach((id) => {
+      const el = document.getElementById(id);
+      const templateId = el?.getAttribute(PHX_TELEPORTED_SRC);
+      if (!templateId || templates.has(templateId))
+        return;
+      el.remove();
+      this.dropPortalElementId(id);
+      this.destroyElements([el], pruneCids);
+    });
+  }
+  destroyElements(els, pruneCids = true) {
+    els.forEach(
+      (el) => [el, ...dom_default.all(el, "*")].forEach((child) => {
+        if (dom_default.isPhxChild(child) || dom_default.isPhxSticky(child)) {
+          this.liveSocket.destroyViewByEl(child);
+        }
+      })
+    );
+    this.afterElementsRemoved(els, pruneCids);
   }
   getHook(el) {
     return this.viewHooks[ViewHook.elementID(el)];
@@ -5837,7 +6694,7 @@ var View = class _View {
           );
           return false;
         }
-        return !this.update(diff, events, true);
+        return !this.update(diff, events, { isPending: true });
       }
     );
     this.eachChild((child) => child.applyPendingUpdates());
@@ -6037,6 +6894,7 @@ var View = class _View {
     }
   }
   onClose(reason) {
+    this.clearPendingRemovals();
     if (this.isDestroyed()) {
       return;
     }
@@ -6152,9 +7010,15 @@ var View = class _View {
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
                 if (ref !== null) {
-                  this.undoRefs(ref, payload.event);
+                  let applied = false;
+                  this.undoRefs(ref, payload.event, null, () => {
+                    applied = this.update(diff, events, { deferEvents: true });
+                  });
+                  if (applied)
+                    this.liveSocket.dispatchEvents(events);
+                } else {
+                  this.update(diff, events);
                 }
-                this.update(diff, events);
                 finish(reply);
               });
             });
@@ -6201,44 +7065,32 @@ var View = class _View {
       });
     });
   }
-  undoRefs(ref, phxEvent, onlyEls) {
+  // The update of the reply is shown together with the updates that were held back.
+  undoRefs(ref, phxEvent, onlyEls, update) {
     if (!this.isConnected()) {
+      update?.();
       return;
     }
     const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
+    const views = this.liveSocket.views();
+    const viewsWithClone = views.filter((view) => view.clone);
+    let els = dom_default.all(document, selector).concat(
+      views.flatMap((view) => view.parkedElements(selector, true))
+    );
     if (onlyEls) {
-      onlyEls = new Set(onlyEls);
-      dom_default.all(document, selector, (parent) => {
-        if (onlyEls && !onlyEls.has(parent)) {
-          return;
-        }
-        dom_default.all(
-          parent,
-          selector,
-          (child) => this.undoElRef(child, ref, phxEvent)
-        );
-        this.undoElRef(parent, ref, phxEvent);
-      });
-    } else {
-      dom_default.all(document, selector, (el) => this.undoElRef(el, ref, phxEvent));
+      const parents = els.filter((el) => onlyEls.includes(el));
+      els = parents.flatMap((el) => dom_default.all(el, selector).concat(el));
     }
-  }
-  undoElRef(el, ref, phxEvent) {
-    const elRef = new ElementRef(el);
-    elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
-      const patch = new DOMPatch(this, el, clonedTree, /* @__PURE__ */ new Set(), null, {
-        undoRef: ref
-      });
-      const phxChildrenAdded = this.performPatch(patch, true);
-      dom_default.all(
-        el,
-        `[${PHX_REF_SRC}="${this.refSrc()}"]`,
-        (child) => this.undoElRef(child, ref, phxEvent)
-      );
-      if (phxChildrenAdded) {
-        this.joinNewChildren();
+    const refs = Array.from(new Set(els), (el) => new ElementRef(el));
+    refs.forEach((elRef) => elRef.release(ref));
+    viewsWithClone.forEach((view) => view.clone.needsPatch = true);
+    update?.();
+    viewsWithClone.forEach((view) => {
+      if (view.clone?.needsPatch && view.patchFromClone()) {
+        view.joinNewChildren();
       }
     });
+    refs.forEach((elRef) => elRef.dispatchUndoEvents(ref, phxEvent));
   }
   refSrc() {
     return this.el.id;
@@ -7139,20 +7991,60 @@ var View = class _View {
       return acc;
     }, /* @__PURE__ */ Object.create(null));
   }
-  // Whether the component is on the page or in the clone that collects the
-  // updates for a locked element. Clones can be nested.
-  findComponentOrClone(cid, root = document) {
-    if (dom_default.findComponent(this.id, cid, root))
-      return true;
-    return dom_default.all(root, `[${PHX_REF_LOCK}]`).some((lock) => {
-      const clone2 = dom_default.private(lock, PHX_REF_LOCK);
-      const owned = root !== document || this.ownsElement(lock);
-      return clone2 && owned && this.findComponentOrClone(cid, clone2);
-    });
+  // Component-only updates can arrive while a component is detached. In
+  // particular, apply each stream operation before the next diff replaces it.
+  patchWaiting(diff, places, clone2) {
+    const waiting = clone2.pendingRemoval;
+    if (!waiting.size)
+      return;
+    for (const cid of this.rendered.componentCIDs(diff)) {
+      const target = waiting.get(cid);
+      if (!target || target.isConnected || isEmpty(this.rendered.getComponent(diff, cid)))
+        continue;
+      const { buffer, streams } = this.rendered.componentToString(cid);
+      const patch = new DOMPatch(this, target, buffer, streams, null, {
+        places,
+        clone: clone2
+      });
+      patch.perform(false);
+    }
+  }
+  // Keep the existing teardown timing for replacements, nested views and
+  // portals. Their lifetimes extend beyond this single component subtree.
+  canWait(el, clone2) {
+    const cid = this.componentID(el);
+    return !(clone2 ? clone2.findComponent(cid) : dom_default.findComponent(this.id, cid)) && !el.querySelector(`${PHX_VIEW_SELECTOR}, template[${PHX_PORTAL}]`);
+  }
+  indexComponents(roots, components) {
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    for (const root of roots) {
+      for (const el of [root, ...dom_default.all(root, selector)]) {
+        components.set(this.componentID(el), el);
+      }
+    }
+  }
+  // An old reply must not collect the same component on a subsequent removal.
+  reclaimComponent(pending, cid) {
+    if (pending.delete(cid))
+      this.destroyReports.delete(cid);
+  }
+  clearPendingRemovals() {
+    this.destroyReports.clear();
+    this.clone?.pendingRemoval.clear();
+    const removed = Array.from(this.pendingRemoval.values()).filter(
+      (el) => !el.parentElement
+    );
+    this.pendingRemoval.clear();
+    this.destroyElements(removed, false);
+  }
+  // A component can wait in the copy until a lock is released.
+  hasComponent(cid) {
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}="${cid}"]`;
+    return !!(dom_default.findComponent(this.id, cid) || this.clone?.findComponent(cid) || this.parkedElements(selector).length);
   }
   maybePushComponentsDestroyed(destroyedCIDs) {
     let willDestroyCIDs = destroyedCIDs.filter((cid) => {
-      return dom_default.findComponent(this.id, cid) === null;
+      return !this.hasComponent(cid);
     });
     const onError = (result, cids) => {
       if (!this.isDestroyed()) {
@@ -7172,6 +8064,14 @@ var View = class _View {
         if (this.destroyReports.get(cid) !== report)
           return false;
         this.destroyReports.delete(cid);
+        if (this.clone?.pendingRemoval.delete(cid) && this.clone.pendingRemoval.size === 0 && !this.hasLocks())
+          this.clone = null;
+        const el = this.pendingRemoval.get(cid);
+        if (el) {
+          this.pendingRemoval.delete(cid);
+          if (!el.isConnected)
+            this.destroyElements([el], false);
+        }
         return true;
       });
       this.pushWithReply(null, "cids_will_destroy", {
@@ -7180,7 +8080,7 @@ var View = class _View {
         if (result.type === "ok") {
           this.liveSocket.requestDOMUpdate(() => {
             let completelyDestroyCIDs = takeLatest().filter((cid) => {
-              return !this.findComponentOrClone(cid);
+              return !this.hasComponent(cid);
             });
             if (completelyDestroyCIDs.length > 0) {
               this.pushWithReply(null, "cids_destroyed", {
@@ -7239,6 +8139,8 @@ var View = class _View {
 // js/phoenix_live_view/live_socket.ts
 var BUFFERS = Object.freeze({ RenderingBuffer, ReportingBuffer });
 var isUsedInput = (el) => dom_default.isUsedInput(el);
+var noCallback = () => {
+};
 var LiveSocket = class {
   /**
    * Creates a new LiveSocket instance.
@@ -7303,7 +8205,7 @@ var LiveSocket = class {
         onPatchStart: closure(),
         onPatchEnd: closure(),
         onNodeAdded: closure(),
-        onBeforeElUpdated: closure()
+        onBeforeElUpdated: noCallback
       },
       opts.dom || {}
     );
@@ -7505,6 +8407,10 @@ var LiveSocket = class {
     this.unloaded = true;
     this.destroyAllViews();
     this.disconnect();
+  }
+  /** @internal */
+  hasUpdateCallback() {
+    return this.domCallbacks.onBeforeElUpdated !== noCallback;
   }
   /** @internal */
   triggerDOM(kind, args) {
@@ -7823,6 +8729,15 @@ var LiveSocket = class {
     const view = new View(el, this, null, flash, liveReferer);
     this.roots[view.id] = view;
     return view;
+  }
+  /** @internal */
+  views() {
+    return Object.values(this.roots).flatMap((root) => [
+      root,
+      ...Object.values(root.children || {}).flatMap(
+        (children) => Object.values(children)
+      )
+    ]);
   }
   /** @internal */
   owner(childEl, callback) {
