@@ -293,6 +293,29 @@ export default class DOMPatch {
             continue;
           }
         }
+        if (current.firstElementChild && hasRestorables) {
+          // A locked parent will hold its incoming `toEl` instead of morphing
+          // immediately. Do not restore parked descendants into a locked
+          // parent's target tree prematurely (which would mix live DOM into
+          // the held target and risk replacing the descendant with a skip
+          // placeholder on a subsequent morph).
+          let live: Element | null = current.id
+            ? this.findLiveElement(current.id)
+            : null;
+          if (!live) {
+            const magic = current.getAttribute(PHX_MAGIC_ID);
+            if (magic) {
+              const found = document.querySelector(
+                `[${PHX_MAGIC_ID}="${CSS.escape(magic)}"]`,
+              );
+              if (found && this.view.ownsElement(found)) live = found;
+            }
+          }
+          if (live && pending.isLocked(live)) {
+            child = next;
+            continue;
+          }
+        }
         if (current.firstElementChild) {
           restoreDescendants(current, morphRoot, doMorph);
         }
@@ -573,7 +596,13 @@ export default class DOMPatch {
             (pending.patches.size > 0 || pending.streams.size > 0)
           ) {
             const stale = pending.takeSkippedUpdate(freshMagicId);
-            if (stale) pending.mergeSkipped(stale, toEl);
+            if (stale) {
+              pending.mergeSkipped(stale, toEl);
+              // Keep `stale` available in `replacedPending` so a child that
+              // moved out of `fromEl` to a later sibling with `data-phx-skip`
+              // can still steal its unapplied edit during this same morph.
+              replacedPending.push(stale);
+            }
           }
 
           if (

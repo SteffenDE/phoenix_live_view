@@ -2044,20 +2044,7 @@ var PendingPatch = class {
       ...this.markRemovedStreams(prev || fromEl, toEl, fullRoot || toEl, extraRoots)
     );
     this.mergeSkipped(prev, toEl);
-    if (this.patches.size > 0 || this.streams.size > 0 || replacedPending.length > 0) {
-      const skipped = this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`);
-      for (const placeholder of skipped) {
-        const magicId = placeholder.getAttribute(PHX_MAGIC_ID);
-        const stolen = this.takeSkippedUpdate(magicId, replacedPending, true);
-        if (!stolen)
-          continue;
-        if (placeholder === toEl) {
-          toEl = stolen;
-        } else {
-          placeholder.replaceWith(stolen);
-        }
-      }
-    }
+    toEl = this.fillSkipped(toEl, replacedPending);
     const skippedMagicIds = new Set(
       this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`).map(
         (el) => el.getAttribute(PHX_MAGIC_ID)
@@ -2091,6 +2078,31 @@ var PendingPatch = class {
     this.patches.set(fromEl, toEl);
     this.magicIds = null;
     return replaced;
+  }
+  /**
+   * Resolves any `data-phx-skip` placeholders in `toEl` whose `PHX_MAGIC_ID`
+   * still has an unapplied update in another pending patch, queued stream item,
+   * or `replacedPending` tree. Fast-paths in O(1) via `getMagicIds()` when no
+   * non-skipped magic IDs are pending.
+   */
+  fillSkipped(toEl, replacedPending = []) {
+    const hasPendingMagic = (this.patches.size > 0 || this.streams.size > 0) && this.getMagicIds().size > 0;
+    if (!hasPendingMagic && replacedPending.length === 0) {
+      return toEl;
+    }
+    const skipped = this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`);
+    for (const placeholder of skipped) {
+      const magicId = placeholder.getAttribute(PHX_MAGIC_ID);
+      const stolen = this.takeSkippedUpdate(magicId, replacedPending, true);
+      if (!stolen)
+        continue;
+      if (placeholder === toEl) {
+        toEl = stolen;
+      } else {
+        placeholder.replaceWith(stolen);
+      }
+    }
+    return toEl;
   }
   isProtectedFromSubsumption(el, ancestor, skippedMagicIds) {
     for (let node = this.parentOnPage(el); node && node !== ancestor; ) {
@@ -2327,7 +2339,7 @@ var PendingPatch = class {
         const opt = child.id ? optsById.get(child.id) : void 0;
         if (opt) {
           inserts.push(opt);
-          items.set(child.id, child);
+          items.set(child.id, this.fillSkipped(child));
           child.remove();
         }
       }
@@ -2388,11 +2400,6 @@ var PendingPatch = class {
         pending.itemRefs = /* @__PURE__ */ new Map();
         op.items.forEach((_el, id) => pending.itemRefs.set(id, op.ref));
       } else {
-        if (!hasUpdateOnly) {
-          pending.ops = pending.ops.filter(
-            (prevOp) => prevOp.ref !== op.ref || prevOp.inserts.some((ins) => ins.limit !== null)
-          );
-        }
         pending.ops.push(op);
         for (const [id, prevEl] of Array.from(pending.items)) {
           if (pending.itemRefs.get(id) === op.ref) {
@@ -3751,6 +3758,23 @@ var DOMPatch = class {
             continue;
           }
         }
+        if (current.firstElementChild && hasRestorables) {
+          let live = current.id ? this.findLiveElement(current.id) : null;
+          if (!live) {
+            const magic = current.getAttribute(PHX_MAGIC_ID);
+            if (magic) {
+              const found = document.querySelector(
+                `[${PHX_MAGIC_ID}="${CSS.escape(magic)}"]`
+              );
+              if (found && this.view.ownsElement(found))
+                live = found;
+            }
+          }
+          if (live && pending.isLocked(live)) {
+            child = next;
+            continue;
+          }
+        }
         if (current.firstElementChild) {
           restoreDescendants(current, morphRoot, doMorph);
         }
@@ -3952,8 +3976,10 @@ var DOMPatch = class {
           const freshMagicId = toEl.getAttribute(PHX_MAGIC_ID);
           if (freshMagicId && (pending.patches.size > 0 || pending.streams.size > 0)) {
             const stale = pending.takeSkippedUpdate(freshMagicId);
-            if (stale)
+            if (stale) {
               pending.mergeSkipped(stale, toEl);
+              replacedPending.push(stale);
+            }
           }
           if (dom_default.isIgnored(fromEl, phxUpdate) || fromEl.form && fromEl.form.isSameNode(externalFormTriggered)) {
             this.trackBeforeUpdated(fromEl, toEl);
@@ -6569,6 +6595,7 @@ var View = class _View {
         }
         toDestroy.push(el);
       });
+      const reportsBefore = batch.pruneCids && batch.replacedPending.length > 0 ? new Map(this.destroyReports) : null;
       if (toDestroy.length > 0) {
         this.finalizeRemoved(toDestroy, batch.pruneCids);
       }
@@ -6599,7 +6626,11 @@ var View = class _View {
               }
             }
           });
-          this.maybePushComponentsDestroyed(Array.from(cids));
+          this.maybePushComponentsDestroyed(
+            Array.from(cids).filter(
+              (cid) => this.destroyReports.get(cid) === reportsBefore?.get(cid)
+            )
+          );
         }
       }
     }
@@ -6633,7 +6664,9 @@ var View = class _View {
         this.discardBatch.restorable.set(magic, el);
     };
     indexEl(root);
-    dom_default.all(root, `[id], [${PHX_MAGIC_ID}]`, indexEl);
+    if (root.firstElementChild) {
+      dom_default.all(root, `[id], [${PHX_MAGIC_ID}]`, indexEl);
+    }
   }
   /** @internal */
   hasRestorables() {
@@ -6701,12 +6734,14 @@ var View = class _View {
       if (dom_default.isPhxChild(el) || dom_default.isPhxSticky(el)) {
         this.liveSocket.destroyViewByEl(el);
       }
-      dom_default.findPhxChildren(el, this.id).forEach(
-        (child) => this.liveSocket.destroyViewByEl(child)
-      );
-      dom_default.findPhxSticky(el).forEach(
-        (child) => this.liveSocket.destroyViewByEl(child)
-      );
+      if (el.firstElementChild) {
+        dom_default.findPhxChildren(el, this.id).forEach(
+          (child) => this.liveSocket.destroyViewByEl(child)
+        );
+        dom_default.findPhxSticky(el).forEach(
+          (child) => this.liveSocket.destroyViewByEl(child)
+        );
+      }
     });
     this.afterElementsRemoved(detached, pruneCids);
     if (pruneCids && droppedPendingCids.length > 0) {

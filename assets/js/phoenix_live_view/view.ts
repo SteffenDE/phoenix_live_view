@@ -856,6 +856,14 @@ export default class View {
         }
         toDestroy.push(el);
       });
+      // Snapshot `destroyReports` before finalizing removed live nodes so that
+      // if an evicted row's old DOM and pending `itemEl` carry the same CID,
+      // we do not push a duplicate `cids_will_destroy` in the same batch while
+      // still allowing reports that predate this batch to be superseded.
+      const reportsBefore =
+        batch.pruneCids && batch.replacedPending.length > 0
+          ? new Map(this.destroyReports)
+          : null;
       if (toDestroy.length > 0) {
         this.finalizeRemoved(toDestroy, batch.pruneCids);
       }
@@ -898,7 +906,11 @@ export default class View {
               }
             }
           });
-          this.maybePushComponentsDestroyed(Array.from(cids));
+          this.maybePushComponentsDestroyed(
+            Array.from(cids).filter(
+              (cid) => this.destroyReports.get(cid) === reportsBefore?.get(cid),
+            ),
+          );
         }
       }
     }
@@ -931,7 +943,9 @@ export default class View {
       if (magic && magic !== key) this.discardBatch!.restorable.set(magic, el);
     };
     indexEl(root);
-    DOM.all(root, `[id], [${PHX_MAGIC_ID}]`, indexEl);
+    if (root.firstElementChild) {
+      DOM.all(root, `[id], [${PHX_MAGIC_ID}]`, indexEl);
+    }
   }
 
   /** @internal */
@@ -1015,12 +1029,14 @@ export default class View {
       if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
         this.liveSocket.destroyViewByEl(el);
       }
-      DOM.findPhxChildren(el, this.id).forEach((child) =>
-        this.liveSocket.destroyViewByEl(child),
-      );
-      DOM.findPhxSticky(el).forEach((child) =>
-        this.liveSocket.destroyViewByEl(child),
-      );
+      if (el.firstElementChild) {
+        DOM.findPhxChildren(el, this.id).forEach((child) =>
+          this.liveSocket.destroyViewByEl(child),
+        );
+        DOM.findPhxSticky(el).forEach((child) =>
+          this.liveSocket.destroyViewByEl(child),
+        );
+      }
     });
     this.afterElementsRemoved(detached, pruneCids);
     if (pruneCids && droppedPendingCids.length > 0) {

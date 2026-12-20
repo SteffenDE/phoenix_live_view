@@ -290,6 +290,52 @@ test.each<[string, Step[]]>([
       view(move("b", "outer", 1)),
     ],
   ],
+  // Imagine `#parent` and `#inner` are locked (seed 4222):
+  //   1. Diff 1 moves `#a` into locked `#parent` (`#a` is parked).
+  //   2. Diff 2 edits `#a`, moves `#parent` into `#after`, AND wraps `#after`
+  //      in a new unkeyed `<i>` element.
+  // `restoreDescendants` on the new `<i>` must NOT restore parked `#a` inside
+  // locked `#parent`'s incoming target tree before `#parent` holds it, or `#a`
+  // gets replaced with an empty skip placeholder.
+  [
+    "a parked card stays intact when its locked wrapper moves into a new element",
+    [
+      lock("parent"),
+      lock("inner"),
+      view(move("a", "parent", 1)),
+      view(
+        assign("a", "inner"),
+        move("parent", "after", 2),
+        { change: "wrap", zone: "after" },
+      ),
+    ],
+  ],
+  // Imagine `#inner` (containing `#parent -> #b`) is locked (seed 4653):
+  //   1. Diff 1 edits `#b` inside locked `#inner`.
+  //   2. Diff 2 moves `#parent` to `#before` (earlier in DOM order, consuming
+  //      `#parent`'s stale pending subtree) and moves `#b` to `#after` with
+  //      `data-phx-skip`.
+  // Pushing the consumed stale subtree onto `replacedPending` ensures `#b`
+  // still receives its unapplied edit when morphdom reaches `#after`.
+  [
+    "an edited child keeps its edit when its parent moves out earlier in the DOM",
+    [
+      lock("inner"),
+      view(assign("b", "inner")),
+      view(move("b", "after", 2), move("parent", "before", 1)),
+    ],
+  ],
+  // Imagine `#outer` is locked, `#b` is edited inside `#parent`, and then
+  // `#parent` moves out to `#before` while `#b` moves to `#inner` (seed 7586).
+  [
+    "an edited child keeps its edit when its parent moves out and the child stays locked",
+    [
+      lock("outer"),
+      view(assign("b", "extra")),
+      lock("list"),
+      view(move("b", "inner", 2), move("parent", "before", 2)),
+    ],
+  ],
   // Imagine `#inner` (containing `#parent -> #b`) is locked:
   //   1. Diff 1 removes `#parent` from `#inner` (held while `#inner` is locked).
   //   2. While `#parent` is still visible on the frozen DOM, the user locks `#parent`.

@@ -197,27 +197,7 @@ export default class PendingPatch {
       ...this.markRemovedStreams(prev || fromEl, toEl, fullRoot || toEl, extraRoots),
     );
     this.mergeSkipped(prev, toEl);
-    // If a component was updated inside another lock (or a pending tree
-    // replaced earlier in this same morph) and then moved into `fromEl` with
-    // `data-phx-skip`, pull its unapplied update into `toEl` so moving between
-    // two locked regions never loses edits.
-    if (
-      this.patches.size > 0 ||
-      this.streams.size > 0 ||
-      replacedPending.length > 0
-    ) {
-      const skipped = this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`);
-      for (const placeholder of skipped) {
-        const magicId = placeholder.getAttribute(PHX_MAGIC_ID)!;
-        const stolen = this.takeSkippedUpdate(magicId, replacedPending, true);
-        if (!stolen) continue;
-        if (placeholder === toEl) {
-          toEl = stolen;
-        } else {
-          placeholder.replaceWith(stolen);
-        }
-      }
-    }
+    toEl = this.fillSkipped(toEl, replacedPending);
     const skippedMagicIds = new Set(
       this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`).map(
         (el) => el.getAttribute(PHX_MAGIC_ID)!,
@@ -251,6 +231,36 @@ export default class PendingPatch {
     this.patches.set(fromEl, toEl);
     this.magicIds = null;
     return replaced;
+  }
+
+  /**
+   * Resolves any `data-phx-skip` placeholders in `toEl` whose `PHX_MAGIC_ID`
+   * still has an unapplied update in another pending patch, queued stream item,
+   * or `replacedPending` tree. Fast-paths in O(1) via `getMagicIds()` when no
+   * non-skipped magic IDs are pending.
+   */
+  private fillSkipped(
+    toEl: Element,
+    replacedPending: Element[] = [],
+  ): Element {
+    const hasPendingMagic =
+      (this.patches.size > 0 || this.streams.size > 0) &&
+      this.getMagicIds().size > 0;
+    if (!hasPendingMagic && replacedPending.length === 0) {
+      return toEl;
+    }
+    const skipped = this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`);
+    for (const placeholder of skipped) {
+      const magicId = placeholder.getAttribute(PHX_MAGIC_ID)!;
+      const stolen = this.takeSkippedUpdate(magicId, replacedPending, true);
+      if (!stolen) continue;
+      if (placeholder === toEl) {
+        toEl = stolen;
+      } else {
+        placeholder.replaceWith(stolen);
+      }
+    }
+    return toEl;
   }
 
   private isProtectedFromSubsumption(
@@ -506,7 +516,10 @@ export default class PendingPatch {
         const opt = child.id ? optsById.get(child.id) : undefined;
         if (opt) {
           inserts.push(opt);
-          items.set(child.id, child);
+          // A deletion on the source stream in this same diff may discard the
+          // only pending copy of a deferred edit. Resolve skipped components
+          // before queueing either stream.
+          items.set(child.id, this.fillSkipped(child));
           child.remove();
         }
       }
@@ -571,17 +584,9 @@ export default class PendingPatch {
         pending.itemRefs = new Map();
         op.items.forEach((_el, id) => pending!.itemRefs.set(id, op.ref));
       } else {
-        // Scoped reset for `op.ref`: preserve ops and items from other streams
-        // sharing this container, AND keep any earlier op of `op.ref` that
-        // applied a `limit` (because its limit may have evicted rows belonging
-        // to another stream in the same container).
-        if (!hasUpdateOnly) {
-          pending.ops = pending.ops.filter(
-            (prevOp) =>
-              prevOp.ref !== op.ref ||
-              prevOp.inserts.some((ins) => ins.limit !== null),
-          );
-        }
+        // Keep the full operation history until the locked container replays:
+        // a limit's effect on a shared container can depend on earlier inserts
+        // and updates across stream refs, even ops without their own limit.
         pending.ops.push(op);
         for (const [id, prevEl] of Array.from(pending.items)) {
           if (pending.itemRefs.get(id) === op.ref) {

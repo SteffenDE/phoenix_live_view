@@ -2167,5 +2167,179 @@ describe("locked elements", () => {
         expect(pushed).toEqual([[1]]);
       },
     );
+
+    // Imagine the following DOM and sequence of events:
+    //   Two locked sections each containing a stream: `#first` (`ref = "0"`,
+    //   holding row `a` with LiveComponent CID 1 `"old"`) and `#second`
+    //   (`ref = "1"`, initially empty).
+    //   1. Both `#from` and `#to` are locked.
+    //   2. Diff 1 updates CID 1 to `"edited"` while row `a` is re-inserted into
+    //      locked `#first` (queued in `#first`'s pending stream).
+    //   3. Diff 2 deletes row `a` from `#first` and inserts row `b` containing
+    //      unchanged CID 1 (`data-phx-skip`) into `#second`.
+    //   4. Both locks clear (in either order).
+    // `extractStreams` must fill skipped placeholders via `fillSkipped` BEFORE
+    // `#first`'s delete discards the only pending copy of `"edited"`.
+    test.each([false, true])(
+      "an edit follows a card between two locked streams (reverse unlock=%s)",
+      (reverse) => {
+        start("");
+        const pushed: number[][] = [];
+        view.pushWithReply = (_ref: any, event: string, payload: any) => {
+          if (event === "cids_will_destroy") pushed.push(payload.cids);
+          return Promise.resolve({ type: "ok", resp: { cids: payload.cids } });
+        };
+
+        update({
+          0: {
+            k: { 0: { 0: "a", 1: 1 }, kc: 1 },
+            stream: ["0", [["a", -1, null, false]], []],
+            s: ['<li id="', '">', "</li>"],
+          },
+          1: {
+            k: { kc: 0 },
+            stream: ["1", [], []],
+            s: ['<li id="', '">', "</li>"],
+          },
+          s: [
+            '<section id="from"><ul id="first" phx-update="stream">',
+            '</ul></section><section id="to"><ul id="second" phx-update="stream">',
+            "</ul></section>",
+          ],
+          c: { 1: { 0: "old", r: 1, s: ['<article id="card">', "</article>"] } },
+        });
+        const card = find("#card");
+        const refs = (reverse ? ["#to", "#from"] : ["#from", "#to"]).map((s) =>
+          lock(s),
+        );
+
+        update({
+          0: {
+            k: { 0: { 0: "a", 1: 1 }, kc: 1 },
+            stream: ["0", [["a", -1, null, false]], []],
+          },
+          c: { 1: { 0: "edited" } },
+        });
+        update({
+          0: { k: { kc: 0 }, stream: ["0", [], ["a"]] },
+          1: {
+            k: { 0: { 0: "b", 1: 1 }, kc: 1 },
+            stream: ["1", [["b", -1, null, false]], []],
+          },
+        });
+        refs.forEach((ref) => ack(ref));
+
+        expect(find("#second").contains(find("#card"))).toBe(true);
+        expect(find("#card")).toBe(card);
+        expect(card.textContent).toBe("edited");
+        expect(pushed).toEqual([]);
+      },
+    );
+
+    // Imagine `<ul id="shared" phx-update="stream">` starts with `[a]` (Stream 0):
+    //   1. Stream 1 inserts `b` (no limit -> `[a, b]`).
+    //   2. Stream 0 inserts `c` with `limit: -2` (evicts `a` -> `[b, c]`).
+    //   3. Stream 1 resets to empty -> expected `[c]`.
+    // And a second variant:
+    //   1. Stream 1 inserts `b` (no limit -> `[a, b]`).
+    //   2. Stream 1 *updates* existing `b` with `limit: -1` (since `b` already
+    //      exists, `limit` does NOT run -> `[a, b]`).
+    //   3. Stream 1 resets to empty -> expected `[a]`.
+    // Retaining the full op history in `queueStream` until unlock ensures both
+    // locked sequences match the unlocked result identically.
+    test.each([false, true])(
+      "scoped reset preserves cross-stream limit history (locked=%s)",
+      (locked) => {
+        const op = (
+          ref: string,
+          rows: [string, number | null][],
+          reset = false,
+        ) => ({
+          k: {
+            ...Object.fromEntries(rows.map(([id], i) => [i, { 0: id }])),
+            kc: rows.length,
+          },
+          stream: reset
+            ? [ref, rows.map(([id, lim]) => [id, -1, lim, false]), [], true]
+            : [ref, rows.map(([id, lim]) => [id, -1, lim, false]), []],
+        });
+        const initShared = () => {
+          start("");
+          update({
+            0: { ...op("0", [["a", null]]), s: ['<li id="', '"></li>'] },
+            1: { ...op("1", []), s: ['<li id="', '"></li>'] },
+            s: ['<ul id="shared" phx-update="stream">', "", "</ul>"],
+          });
+        };
+        const ids = () =>
+          Array.from(find("#shared").children).map((el) => el.id);
+
+        // Case 1: Stream 1 insert -> Stream 0 limit -2 -> Stream 1 reset => ["c"]
+        initShared();
+        const ref1 = locked ? lock("#shared") : null;
+        update({ 1: op("1", [["b", null]]) });
+        update({ 0: op("0", [["c", -2]]) });
+        update({ 1: op("1", [], true) });
+        if (ref1 !== null) ack(ref1);
+        expect(ids()).toEqual(["c"]);
+
+        // Case 2: Stream 1 insert -> Stream 1 limited update -> Stream 1 reset => ["a"]
+        initShared();
+        const ref2 = locked ? lock("#shared") : null;
+        update({ 1: op("1", [["b", null]]) });
+        update({ 1: op("1", [["b", -1]]) });
+        update({ 1: op("1", [], true) });
+        if (ref2 !== null) ack(ref2);
+        expect(ids()).toEqual(["a"]);
+      },
+    );
+
+    // Imagine `<ul id="items" phx-update="stream">` contains live row `a` with
+    // LiveComponent CID 1. In a single diff, `a` updates CID 1 AND `b` is
+    // appended with `limit: -1` (evicting `a`). Both the old live row `a` and
+    // the incoming pending row `a` carry CID 1, so `withDiscardBatch` must push
+    // `cids_will_destroy: [1]` exactly ONCE (not twice).
+    test("reports an existing component once when its updated row is evicted", () => {
+      start("");
+      const pushed: number[][] = [];
+      view.pushWithReply = (_ref: any, event: string, payload: any) => {
+        if (event === "cids_will_destroy") pushed.push(payload.cids);
+        return new Promise(() => {});
+      };
+
+      update({
+        0: {
+          k: { 0: { 0: "a", 1: 1 }, kc: 1 },
+          stream: ["0", [["a", -1, null, false]], []],
+          s: ['<li id="', '">', "</li>"],
+        },
+        s: ['<ul id="items" phx-update="stream">', "</ul>"],
+        c: { 1: { 0: "hello", r: 1, s: ['<article id="card">', "</article>"] } },
+      });
+
+      update({
+        0: {
+          k: {
+            0: { 0: "a", 1: 1 },
+            1: { 0: "b", 1: "" },
+            kc: 2,
+          },
+          stream: [
+            "0",
+            [
+              ["b", -1, -1, false],
+              ["a", -1, null, false],
+            ],
+            [],
+          ],
+        },
+        c: { 1: { 0: "edited" } },
+      });
+
+      expect(Array.from(find("#items").children).map((el) => el.id)).toEqual([
+        "b",
+      ]);
+      expect(pushed).toEqual([[1]]);
+    });
   });
 });
