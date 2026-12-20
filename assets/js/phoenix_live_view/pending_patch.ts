@@ -189,6 +189,7 @@ export default class PendingPatch {
     toEl: Element,
     fullRoot?: Element,
     extraRoots: Iterable<Element> = [],
+    replacedPending: Element[] = [],
   ): Element[] {
     const prev = this.take(fromEl);
     const replaced: Element[] = prev ? [prev] : [];
@@ -196,6 +197,27 @@ export default class PendingPatch {
       ...this.markRemovedStreams(prev || fromEl, toEl, fullRoot || toEl, extraRoots),
     );
     this.mergeSkipped(prev, toEl);
+    // If a component was updated inside another lock (or a pending tree
+    // replaced earlier in this same morph) and then moved into `fromEl` with
+    // `data-phx-skip`, pull its unapplied update into `toEl` so moving between
+    // two locked regions never loses edits.
+    if (
+      this.patches.size > 0 ||
+      this.streams.size > 0 ||
+      replacedPending.length > 0
+    ) {
+      const skipped = this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`);
+      for (const placeholder of skipped) {
+        const magicId = placeholder.getAttribute(PHX_MAGIC_ID)!;
+        const stolen = this.takeSkippedUpdate(magicId, replacedPending, true);
+        if (!stolen) continue;
+        if (placeholder === toEl) {
+          toEl = stolen;
+        } else {
+          placeholder.replaceWith(stolen);
+        }
+      }
+    }
     const skippedMagicIds = new Set(
       this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`).map(
         (el) => el.getAttribute(PHX_MAGIC_ID)!,
@@ -379,6 +401,7 @@ export default class PendingPatch {
   takeSkippedUpdate(
     magicId: string,
     extraRoots: Element[] = [],
+    cloneRootMatch = false,
   ): Element | null {
     const hasPending = this.patches.size > 0 || this.streams.size > 0;
     if (!hasPending && extraRoots.length === 0) {
@@ -389,19 +412,20 @@ export default class PendingPatch {
       return null;
     }
     const selector = `[${PHX_MAGIC_ID}="${CSS.escape(magicId)}"]:not([${PHX_SKIP}])`;
-    const search = (root: Element): Element | null => {
+    const search = (root: Element, canCloneRoot: boolean): Element | null => {
       const found = this.all(root, selector)[0];
       if (!found) return null;
       if (found !== root) {
         const placeholder = found.cloneNode(false) as Element;
         placeholder.setAttribute(PHX_SKIP, "");
         found.replaceWith(placeholder);
+        return found;
       }
-      return found;
+      return canCloneRoot ? (found.cloneNode(true) as Element) : found;
     };
     if (inPending) {
       for (const root of this.pendingRoots()) {
-        const found = search(root);
+        const found = search(root, cloneRootMatch);
         if (found) {
           this.magicIds = null;
           return found;
@@ -409,7 +433,7 @@ export default class PendingPatch {
       }
     }
     for (const root of extraRoots) {
-      const found = search(root);
+      const found = search(root, false);
       if (found) return found;
     }
     return null;
@@ -548,9 +572,15 @@ export default class PendingPatch {
         op.items.forEach((_el, id) => pending!.itemRefs.set(id, op.ref));
       } else {
         // Scoped reset for `op.ref`: preserve ops and items from other streams
-        // sharing this container.
+        // sharing this container, AND keep any earlier op of `op.ref` that
+        // applied a `limit` (because its limit may have evicted rows belonging
+        // to another stream in the same container).
         if (!hasUpdateOnly) {
-          pending.ops = pending.ops.filter((prevOp) => prevOp.ref !== op.ref);
+          pending.ops = pending.ops.filter(
+            (prevOp) =>
+              prevOp.ref !== op.ref ||
+              prevOp.inserts.some((ins) => ins.limit !== null),
+          );
         }
         pending.ops.push(op);
         for (const [id, prevEl] of Array.from(pending.items)) {
@@ -801,8 +831,23 @@ export default class PendingPatch {
     };
   }
 
+  /**
+   * Finds a LiveComponent CID living inside a parked subtree (for example, a
+   * nested card inside an unchanged wrapper component that was parked while
+   * waiting for a locked destination — the pending tree only has a skipped
+   * placeholder for the wrapper, while the card itself is inside `parked`).
+   */
+  findComponentInParked(cid: number): Element | null {
+    if (this.parked.size === 0) return null;
+    const selector = `[${PHX_VIEW_REF}="${this.viewEl.id}"][${PHX_COMPONENT}="${cid}"]`;
+    return this.findInParked(selector)[0] || null;
+  }
+
   hasComponent(cid: number): boolean {
-    return this.findComponent(cid) !== null;
+    return (
+      this.findComponent(cid) !== null ||
+      this.findComponentInParked(cid) !== null
+    );
   }
 
   /**

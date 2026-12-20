@@ -1952,5 +1952,220 @@ describe("locked elements", () => {
       expect(find("#list").children.length).toBe(0);
       expect(find("#r1")).toBeNull();
     });
+
+    // Imagine the following DOM and sequence of events:
+    //   Parent LiveView locks `#dst` inside a child LiveView.
+    //   The child LiveView has an unchanged wrapper LiveComponent (CID 1)
+    //   containing a nested card LiveComponent (CID 2, `"old"`).
+    //   1. Child moves CID 1 (unchanged, so `#dst`'s pending `toEl` only holds
+    //      `<div id="wrapper" data-phx-skip>`) into locked `#dst`. `#wrapper`
+    //      (with `#card` inside it) is parked off-DOM.
+    //   2. Server sends a component-only update (`send_update`) to CID 2 (`"edited"`).
+    //   3. Parent unlocks `#dst`.
+    // `resolveComponentTargets` and `hasComponent` must find CID 2 inside the
+    // parked `#wrapper`, hold CID 2's update without reporting CID 2 destroyed,
+    // and apply `"edited"` when `#dst` unlocks!
+    test("parked wrapper component retains and updates its nested LiveComponent", () => {
+      start(
+        '<button id="btn"></button><div id="child" data-phx-session="child" data-phx-parent-id="root" data-phx-root-id="root"></div>',
+      );
+      const child: any = socket.getViewByEl(find("#child"));
+      stubChannel(child);
+      const pushed: number[][] = [];
+      child.pushWithReply = (_ref: any, event: string, payload: any) => {
+        if (event === "cids_will_destroy") pushed.push(payload.cids);
+        return Promise.resolve({ type: "ok", resp: { cids: payload.cids } });
+      };
+      child.onJoin({
+        rendered: {
+          0: 1,
+          1: "",
+          c: {
+            1: { 0: 2, s: ['<div id="wrapper">', "</div>"], r: 1 },
+            2: { 0: "old", s: ['<div id="card">', "</div>"], r: 1 },
+          },
+          s: ['<div id="src">', '</div><div id="dst">', "</div>"],
+        },
+        liveview_version: socket.version(),
+      });
+      child.isConnected = () => true;
+      const card = find("#card");
+      expect(card.textContent).toBe("old");
+
+      const [parentRef] = view.putRef(
+        [{ el: find("#btn"), lock: true, loading: true }],
+        "event",
+        "click",
+        { loading: "#dst" },
+      );
+
+      // Move unchanged wrapper (CID 1) into locked #dst -> parked with CID 2 inside
+      child.update({ 0: "", 1: 1 }, []);
+      expect(find("#wrapper")).toBeNull();
+      expect(pushed).toEqual([]);
+
+      // Targeted send_update to nested CID 2 while parked
+      child.update({ c: { 2: { 0: "edited" } } }, []);
+      expect(pushed).toEqual([]);
+
+      // Unlock #dst -> wrapper returns and CID 2 flushes "edited"
+      view.undoRefs(parentRef, "event");
+      expect(find("#dst > #wrapper > #card")).toBe(card);
+      expect(card.textContent).toBe("edited");
+      expect(pushed).toEqual([]);
+    });
+
+    // Imagine the following DOM and sequence of events:
+    //   `<div id="col-a"><div id="card" data-phx-component="1">old</div></div>`
+    //   `<div id="col-b"></div>`
+    //   1. Both `#col-a` and `#col-b` are locked.
+    //   2. Diff 1 updates `#card` to `"edited"` while in `#col-a` (held in
+    //      `#col-a`'s pending tree).
+    //   3. Diff 2 moves `#card` from `#col-a` to `#col-b` without changing its
+    //      assigns (`#col-b`'s `toEl` only contains `<div id="card" data-phx-skip>`).
+    //   4. Both locks clear.
+    // Works regardless of whether the source or destination column appears
+    // first in DOM order: `PendingPatch.hold` pulls the unapplied `"edited"`
+    // subtree into `#col-b`'s pending patch.
+    test.each(["src-first", "dst-first"] as const)(
+      "moving an updated component between two locked columns keeps its edit (%s)",
+      (order) => {
+        start("");
+        const template =
+          order === "src-first"
+            ? ['<div id="col-a">', '</div><div id="col-b">', "</div>"]
+            : ['<div id="col-b">', '</div><div id="col-a">', "</div>"];
+        const init =
+          order === "src-first" ? { 0: 1, 1: "" } : { 0: "", 1: 1 };
+        const moved =
+          order === "src-first" ? { 0: "", 1: 1 } : { 0: 1, 1: "" };
+
+        update({
+          ...init,
+          c: { 1: { 0: "old", s: ['<div id="card">', "</div>"], r: 1 } },
+          s: template,
+        });
+        const card = find("#card");
+        const refA = lock("#col-a");
+        const refB = lock("#col-b");
+
+        update({ c: { 1: { 0: "edited" } } });
+        expect(card.textContent).toBe("old");
+
+        update(moved);
+        ack(refA);
+        ack(refB);
+        expect(find("#col-b > #card")).toBe(card);
+        expect(card.textContent).toBe("edited");
+      },
+    );
+
+    // Imagine the following DOM and sequence of events:
+    //   `<ul id="shared" phx-update="stream">` holds Stream A (`ref = "0"`,
+    //   containing `a1`) and Stream B (`ref = "1"`, initially empty).
+    //   1. `#shared` is locked.
+    //   2. Diff 1 inserts `b1` into Stream B with `limit: -1` (evicting `a1`!).
+    //   3. Diff 2 resets Stream B (`ref = "1"`) to empty.
+    //   4. `#shared` unlocks.
+    // Filtering out Stream B's earlier op during step 3 would lose its
+    // `limit: -1` effect and wrongly resurrect `a1`. Keeping ops with limits
+    // ensures the locked result matches the unlocked result (empty).
+    test("scoped stream reset does not undo an earlier limit on a shared container", () => {
+      const streamDiff = (
+        ref: string,
+        rows: [string, string, number | null][],
+        reset = false,
+      ) => ({
+        k: {
+          ...Object.fromEntries(
+            rows.map(([id, text], i) => [i, { 0: id, 1: text }]),
+          ),
+          kc: rows.length,
+        },
+        stream: reset
+          ? [ref, rows.map(([id, _t, lim]) => [id, -1, lim, false]), [], true]
+          : [ref, rows.map(([id, _t, lim]) => [id, -1, lim, false]), []],
+      });
+      start("");
+      update({
+        0: {
+          ...streamDiff("0", [["a1", "A1", null]]),
+          s: ['<li id="', '">', "</li>"],
+        },
+        1: {
+          ...streamDiff("1", []),
+          s: ['<li id="', '">', "</li>"],
+        },
+        s: ['<ul id="shared" phx-update="stream">', "", "</ul>"],
+      });
+      const ids = () => Array.from(find("#shared").children).map((el) => el.id);
+      expect(ids()).toEqual(["a1"]);
+
+      const ref = lock("#shared");
+      update({ 1: streamDiff("1", [["b1", "B1", -1]]) });
+      update({ 1: streamDiff("1", [], true) });
+      expect(ids()).toEqual(["a1"]);
+
+      ack(ref);
+      expect(ids()).toEqual([]);
+    });
+
+    // Imagine the following DOM and sequence of events:
+    //   `<ul id="items" phx-update="stream">` already contains live row `r1`
+    //   (plain text `"old"`).
+    //   1. Either while unlocked (in one diff) or while `#items` is locked:
+    //      - `r1` is updated to render a brand-new LiveComponent CID 1, AND
+    //      - `r2` is appended with `limit: -1`, evicting `r1` before CID 1 ever
+    //        reaches the live DOM.
+    // Even though `r1` existed in `liveMap`, CID 1 only existed in the incoming
+    // `itemEl` and was never mounted on `r1`. `applyStream` must still report
+    // CID 1 via `cids_will_destroy` so it does not leak on the server.
+    test.each([false, true])(
+      "destroys a new component on an existing stream row evicted by a limit (locked=%s)",
+      (locked) => {
+        start("");
+        const pushed: number[][] = [];
+        view.pushWithReply = (_ref: any, event: string, payload: any) => {
+          if (event === "cids_will_destroy") pushed.push(payload.cids);
+          return Promise.resolve({ type: "ok", resp: { cids: payload.cids } });
+        };
+
+        update({
+          0: {
+            k: { 0: { 0: "r1", 1: "old" }, kc: 1 },
+            stream: ["0", [["r1", -1, null, false]], []],
+            s: ['<li id="', '">', "</li>"],
+          },
+          s: ['<ul id="items" phx-update="stream">', "</ul>"],
+        });
+
+        const ref = locked ? lock("#items") : null;
+        update({
+          0: {
+            k: {
+              0: { 0: "r1", 1: 1 },
+              1: { 0: "r2", 1: "new" },
+              kc: 2,
+            },
+            stream: [
+              "0",
+              [
+                ["r1", -1, null, false],
+                ["r2", -1, -1, false],
+              ],
+              [],
+            ],
+          },
+          c: { 1: { 0: "comp", s: ['<div id="c1">', "</div>"], r: 1 } },
+        });
+        if (ref !== null) ack(ref);
+
+        expect(Array.from(find("#items").children).map((el) => el.id)).toEqual([
+          "r2",
+        ]);
+        expect(find("#c1")).toBeNull();
+        expect(pushed).toEqual([[1]]);
+      },
+    );
   });
 });

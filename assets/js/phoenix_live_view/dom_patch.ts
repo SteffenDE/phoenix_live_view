@@ -484,7 +484,13 @@ export default class DOMPatch {
                 );
                 if (stolen) {
                   pending
-                    .hold(fromEl, stolen, stolen, allIncomingStreamItems)
+                    .hold(
+                      fromEl,
+                      stolen,
+                      stolen,
+                      allIncomingStreamItems,
+                      replacedPending,
+                    )
                     .forEach((prev) => {
                       replacedPending.push(prev);
                       view.trackReplacedPending(prev);
@@ -548,6 +554,7 @@ export default class DOMPatch {
                 toEl,
                 toRoot instanceof Element ? toRoot : toEl,
                 allIncomingStreamItems,
+                replacedPending,
               )
               .forEach((prev) => {
                 replacedPending.push(prev);
@@ -699,10 +706,11 @@ export default class DOMPatch {
           this.removeEl(child);
         }
       }
-      // Report any never-mounted queued items that were evicted (e.g. by a
-      // stream limit) so LiveComponents inside them are destroyed on the server.
+      // Report any queued/incoming items that did not survive in `finalSet`
+      // (including existing rows that received a new LiveComponent update and
+      // were then evicted by a limit before that update reached the live DOM).
       for (const [id, itemEl] of items) {
-        if (!finalSet.has(id) && !liveMap.has(id)) {
+        if (!finalSet.has(id)) {
           replacedPending.push(itemEl);
           view.trackReplacedPending(itemEl);
         }

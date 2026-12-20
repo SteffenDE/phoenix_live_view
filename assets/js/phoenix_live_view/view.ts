@@ -872,10 +872,28 @@ export default class View {
           cids.forEach((cid) => {
             if (!this.pendingPatch.hasComponent(cid)) {
               const live = this.findComponent(cid);
-              // If the component only survives on the page inside a locked
-              // ancestor that dropped it, reset change tracking so a later
-              // re-insertion renders its latest state instead of PHX_SKIP.
-              if (!live || this.pendingPatch.lockedAncestor(live, true)) {
+              // Only reset change tracking if the component is absent or
+              // survives solely inside a locked *ancestor* whose pending patch
+              // dropped it (check all enclosing locked ancestors, not just the
+              // nearest one, in case an inner lock has no pending patch while
+              // an outer lock dropped the component).
+              let droppedInLock = !live;
+              if (live) {
+                for (
+                  let lock = this.pendingPatch.lockedAncestor(live, false);
+                  lock;
+                  lock = this.pendingPatch.lockedAncestor(lock, false)
+                ) {
+                  if (
+                    this.pendingPatch.get(lock) &&
+                    !this.pendingPatch.isProtectedInLockedAncestor(live, lock)
+                  ) {
+                    droppedInLock = true;
+                    break;
+                  }
+                }
+              }
+              if (droppedInLock) {
                 this.rendered!.resetRender(cid);
               }
             }
@@ -1233,9 +1251,16 @@ export default class View {
         this.liveSocket.time("component patch complete", () => {
           const cids = this.rendered!.componentCIDs(diff);
           const { targets, absent } = this.resolveComponentTargets(cids);
-          targets.forEach(({ cid, inPending, liveEl }) => {
+          targets.forEach(({ cid, inPending, liveEl, parkedEl }) => {
             if (inPending) {
               this.patchPendingComponent(cid, inPending.replace);
+            } else if (parkedEl) {
+              // The component currently sits inside a parked ancestor (e.g. an
+              // unchanged `data-phx-skip` wrapper waiting for a locked
+              // destination). Hold its rendered update on `parkedEl` so it
+              // survives cleanup and flushes automatically as soon as the
+              // parked wrapper returns to the live DOM.
+              this.holdComponentPatch(cid, parkedEl);
             } else if (liveEl) {
               const lock = this.pendingPatch.lockedAncestor(liveEl, false);
               if (lock) {
@@ -1251,13 +1276,32 @@ export default class View {
                   // `liveEl` is still visible on the frozen DOM inside `lock`,
                   // yet `pendingPatch.patches.get(lock)` does NOT contain `cid`
                   // (an earlier diff removed it while `lock` was held). Drop
-                  // this diff — and crucially call `rendered.resetRender(cid)`!
-                  // Why? `Rendered.mergeDiff` already merged the diff into
-                  // `this.rendered`. If the server adds `cid` back before
-                  // `lock` unlocks without changing its assigns again, `Rendered`
-                  // would otherwise emit `data-phx-skip` and leave the stale
-                  // pre-lock DOM on screen (the original PR #4525 bug).
+                  // this diff and reset change tracking on `cid` AND any
+                  // ancestor LiveComponents inside `lock`!
+                  // Why ancestors too? If an outer removed component (e.g.
+                  // `#parent`) returns before `lock` unlocks without its own
+                  // assigns changing, `Rendered` would otherwise emit
+                  // `data-phx-skip` on `#parent` and never render `cid`'s new
+                  // state inside it.
                   this.rendered!.resetRender(cid);
+                  for (
+                    let anc = liveEl.parentElement;
+                    anc && anc !== lock;
+                    anc = anc.parentElement
+                  ) {
+                    if (
+                      anc.getAttribute(PHX_VIEW_REF) === this.id &&
+                      anc.hasAttribute(PHX_COMPONENT)
+                    ) {
+                      const ancCid = parseInt(
+                        anc.getAttribute(PHX_COMPONENT)!,
+                        10,
+                      );
+                      if (!Number.isNaN(ancCid)) {
+                        this.rendered!.resetRender(ancCid);
+                      }
+                    }
+                  }
                 }
               } else if (
                 this.componentPatch(
@@ -1317,6 +1361,7 @@ export default class View {
         el: Element;
         inPending: { el: Element; replace: (next: Element) => void } | null;
         liveEl: Element | null;
+        parkedEl: Element | null;
       }
     >();
     const absent: number[] = [];
@@ -1324,16 +1369,45 @@ export default class View {
     for (const cid of cids) {
       const liveEl = this.findComponent(cid);
       if (liveEl && !this.pendingPatch.lockedAncestor(liveEl, false)) {
-        found.set(cid, { cid, el: liveEl, inPending: null, liveEl });
+        found.set(cid, {
+          cid,
+          el: liveEl,
+          inPending: null,
+          liveEl,
+          parkedEl: null,
+        });
         continue;
       }
       const inPending = this.pendingPatch.findComponent(cid);
       if (inPending) {
-        found.set(cid, { cid, el: inPending.el, inPending, liveEl: null });
+        found.set(cid, {
+          cid,
+          el: inPending.el,
+          inPending,
+          liveEl: null,
+          parkedEl: null,
+        });
         continue;
       }
       if (liveEl) {
-        found.set(cid, { cid, el: liveEl, inPending: null, liveEl });
+        found.set(cid, {
+          cid,
+          el: liveEl,
+          inPending: null,
+          liveEl,
+          parkedEl: null,
+        });
+        continue;
+      }
+      const parkedEl = this.pendingPatch.findComponentInParked(cid);
+      if (parkedEl) {
+        found.set(cid, {
+          cid,
+          el: parkedEl,
+          inPending: null,
+          liveEl: null,
+          parkedEl,
+        });
       } else {
         absent.push(cid);
       }
@@ -1353,6 +1427,7 @@ export default class View {
       cid: number;
       inPending: { el: Element; replace: (next: Element) => void } | null;
       liveEl: Element | null;
+      parkedEl: Element | null;
     }> = [];
     found.forEach((entry, cid) => {
       if (!childCids.has(cid)) targets.push(entry);

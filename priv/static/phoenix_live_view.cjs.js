@@ -2037,13 +2037,27 @@ var PendingPatch = class {
    *      subsume descendants that are actually present in `toEl` and not
    *      shielded by a stream / ignore / skipped ancestor.
    */
-  hold(fromEl, toEl, fullRoot, extraRoots = []) {
+  hold(fromEl, toEl, fullRoot, extraRoots = [], replacedPending = []) {
     const prev = this.take(fromEl);
     const replaced = prev ? [prev] : [];
     replaced.push(
       ...this.markRemovedStreams(prev || fromEl, toEl, fullRoot || toEl, extraRoots)
     );
     this.mergeSkipped(prev, toEl);
+    if (this.patches.size > 0 || this.streams.size > 0 || replacedPending.length > 0) {
+      const skipped = this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`);
+      for (const placeholder of skipped) {
+        const magicId = placeholder.getAttribute(PHX_MAGIC_ID);
+        const stolen = this.takeSkippedUpdate(magicId, replacedPending, true);
+        if (!stolen)
+          continue;
+        if (placeholder === toEl) {
+          toEl = stolen;
+        } else {
+          placeholder.replaceWith(stolen);
+        }
+      }
+    }
     const skippedMagicIds = new Set(
       this.all(toEl, `[${PHX_SKIP}][${PHX_MAGIC_ID}]`).map(
         (el) => el.getAttribute(PHX_MAGIC_ID)
@@ -2219,7 +2233,7 @@ var PendingPatch = class {
    *      was already overwritten earlier in Diff 2) lets `#open` morph `#c` to
    *      `v1` immediately, leaving a `data-phx-skip` placeholder behind.
    */
-  takeSkippedUpdate(magicId, extraRoots = []) {
+  takeSkippedUpdate(magicId, extraRoots = [], cloneRootMatch = false) {
     const hasPending = this.patches.size > 0 || this.streams.size > 0;
     if (!hasPending && extraRoots.length === 0) {
       return null;
@@ -2229,7 +2243,7 @@ var PendingPatch = class {
       return null;
     }
     const selector = `[${PHX_MAGIC_ID}="${CSS.escape(magicId)}"]:not([${PHX_SKIP}])`;
-    const search = (root) => {
+    const search = (root, canCloneRoot) => {
       const found = this.all(root, selector)[0];
       if (!found)
         return null;
@@ -2237,12 +2251,13 @@ var PendingPatch = class {
         const placeholder = found.cloneNode(false);
         placeholder.setAttribute(PHX_SKIP, "");
         found.replaceWith(placeholder);
+        return found;
       }
-      return found;
+      return canCloneRoot ? found.cloneNode(true) : found;
     };
     if (inPending) {
       for (const root of this.pendingRoots()) {
-        const found = search(root);
+        const found = search(root, cloneRootMatch);
         if (found) {
           this.magicIds = null;
           return found;
@@ -2250,7 +2265,7 @@ var PendingPatch = class {
       }
     }
     for (const root of extraRoots) {
-      const found = search(root);
+      const found = search(root, false);
       if (found)
         return found;
     }
@@ -2374,7 +2389,9 @@ var PendingPatch = class {
         op.items.forEach((_el, id) => pending.itemRefs.set(id, op.ref));
       } else {
         if (!hasUpdateOnly) {
-          pending.ops = pending.ops.filter((prevOp) => prevOp.ref !== op.ref);
+          pending.ops = pending.ops.filter(
+            (prevOp) => prevOp.ref !== op.ref || prevOp.inserts.some((ins) => ins.limit !== null)
+          );
         }
         pending.ops.push(op);
         for (const [id, prevEl] of Array.from(pending.items)) {
@@ -2606,8 +2623,20 @@ var PendingPatch = class {
       }
     };
   }
+  /**
+   * Finds a LiveComponent CID living inside a parked subtree (for example, a
+   * nested card inside an unchanged wrapper component that was parked while
+   * waiting for a locked destination — the pending tree only has a skipped
+   * placeholder for the wrapper, while the card itself is inside `parked`).
+   */
+  findComponentInParked(cid) {
+    if (this.parked.size === 0)
+      return null;
+    const selector = `[${PHX_VIEW_REF}="${this.viewEl.id}"][${PHX_COMPONENT}="${cid}"]`;
+    return this.findInParked(selector)[0] || null;
+  }
   hasComponent(cid) {
-    return this.findComponent(cid) !== null;
+    return this.findComponent(cid) !== null || this.findComponentInParked(cid) !== null;
   }
   /**
    * Checks whether a live element `liveEl` inside a locked ancestor `lock` is
@@ -3856,7 +3885,13 @@ var DOMPatch = class {
                   replacedPending
                 );
                 if (stolen) {
-                  pending.hold(fromEl, stolen, stolen, allIncomingStreamItems).forEach((prev) => {
+                  pending.hold(
+                    fromEl,
+                    stolen,
+                    stolen,
+                    allIncomingStreamItems,
+                    replacedPending
+                  ).forEach((prev) => {
                     replacedPending.push(prev);
                     view.trackReplacedPending(prev);
                   });
@@ -3905,7 +3940,8 @@ var DOMPatch = class {
               fromEl,
               toEl,
               toRoot instanceof Element ? toRoot : toEl,
-              allIncomingStreamItems
+              allIncomingStreamItems,
+              replacedPending
             ).forEach((prev) => {
               replacedPending.push(prev);
               view.trackReplacedPending(prev);
@@ -4004,7 +4040,7 @@ var DOMPatch = class {
         }
       }
       for (const [id, itemEl] of items) {
-        if (!finalSet.has(id) && !liveMap.has(id)) {
+        if (!finalSet.has(id)) {
           replacedPending.push(itemEl);
           view.trackReplacedPending(itemEl);
         }
@@ -6549,7 +6585,16 @@ var View = class _View {
           cids.forEach((cid) => {
             if (!this.pendingPatch.hasComponent(cid)) {
               const live = this.findComponent(cid);
-              if (!live || this.pendingPatch.lockedAncestor(live, true)) {
+              let droppedInLock = !live;
+              if (live) {
+                for (let lock = this.pendingPatch.lockedAncestor(live, false); lock; lock = this.pendingPatch.lockedAncestor(lock, false)) {
+                  if (this.pendingPatch.get(lock) && !this.pendingPatch.isProtectedInLockedAncestor(live, lock)) {
+                    droppedInLock = true;
+                    break;
+                  }
+                }
+              }
+              if (droppedInLock) {
                 this.rendered.resetRender(cid);
               }
             }
@@ -6820,9 +6865,11 @@ var View = class _View {
         this.liveSocket.time("component patch complete", () => {
           const cids = this.rendered.componentCIDs(diff);
           const { targets, absent } = this.resolveComponentTargets(cids);
-          targets.forEach(({ cid, inPending, liveEl }) => {
+          targets.forEach(({ cid, inPending, liveEl, parkedEl }) => {
             if (inPending) {
               this.patchPendingComponent(cid, inPending.replace);
+            } else if (parkedEl) {
+              this.holdComponentPatch(cid, parkedEl);
             } else if (liveEl) {
               const lock = this.pendingPatch.lockedAncestor(liveEl, false);
               if (lock) {
@@ -6830,6 +6877,17 @@ var View = class _View {
                   this.holdComponentPatch(cid, liveEl);
                 } else {
                   this.rendered.resetRender(cid);
+                  for (let anc = liveEl.parentElement; anc && anc !== lock; anc = anc.parentElement) {
+                    if (anc.getAttribute(PHX_VIEW_REF) === this.id && anc.hasAttribute(PHX_COMPONENT)) {
+                      const ancCid = parseInt(
+                        anc.getAttribute(PHX_COMPONENT),
+                        10
+                      );
+                      if (!Number.isNaN(ancCid)) {
+                        this.rendered.resetRender(ancCid);
+                      }
+                    }
+                  }
                 }
               } else if (this.componentPatch(
                 this.rendered.getComponent(diff, cid),
@@ -6880,16 +6938,45 @@ var View = class _View {
     for (const cid of cids) {
       const liveEl = this.findComponent(cid);
       if (liveEl && !this.pendingPatch.lockedAncestor(liveEl, false)) {
-        found.set(cid, { cid, el: liveEl, inPending: null, liveEl });
+        found.set(cid, {
+          cid,
+          el: liveEl,
+          inPending: null,
+          liveEl,
+          parkedEl: null
+        });
         continue;
       }
       const inPending = this.pendingPatch.findComponent(cid);
       if (inPending) {
-        found.set(cid, { cid, el: inPending.el, inPending, liveEl: null });
+        found.set(cid, {
+          cid,
+          el: inPending.el,
+          inPending,
+          liveEl: null,
+          parkedEl: null
+        });
         continue;
       }
       if (liveEl) {
-        found.set(cid, { cid, el: liveEl, inPending: null, liveEl });
+        found.set(cid, {
+          cid,
+          el: liveEl,
+          inPending: null,
+          liveEl,
+          parkedEl: null
+        });
+        continue;
+      }
+      const parkedEl = this.pendingPatch.findComponentInParked(cid);
+      if (parkedEl) {
+        found.set(cid, {
+          cid,
+          el: parkedEl,
+          inPending: null,
+          liveEl: null,
+          parkedEl
+        });
       } else {
         absent.push(cid);
       }
