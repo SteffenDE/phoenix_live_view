@@ -3125,13 +3125,20 @@ export default class View {
     return into;
   }
 
+  // The page includes teleported content. A detached child view may have
+  // received no updates yet, so it may not have a copy of its own.
+  private placements(selector: string): Element[] {
+    const els = DOM.all(document, selector);
+    if (this.clone)
+      return els.concat(
+        this.clone.all(selector),
+        this.parkedElements(selector),
+      );
+    return this.el.isConnected ? els : els.concat(DOM.all(this.el, selector));
+  }
+
   private collectPresentCIDs(): Set<number> {
-    const selector = this.componentSelector();
-    const cids = this.collectCIDs(DOM.all(document, selector));
-    if (this.clone) this.collectCIDs(this.clone.all(selector), cids);
-    else if (!this.el.isConnected)
-      this.collectCIDs(DOM.all(this.el, selector), cids);
-    return this.collectCIDs(this.parkedElements(selector), cids);
+    return this.collectCIDs(this.placements(this.componentSelector()));
   }
 
   private clearDestroyReports() {
@@ -3248,7 +3255,7 @@ export default class View {
       if (!root.firstElementChild) return;
       this.collectCIDs(DOM.all(root, this.componentSelector()), cids);
       for (const template of DOM.all(root, "template")) {
-        scan((template as HTMLTemplateElement).content);
+        if (template instanceof HTMLTemplateElement) scan(template.content);
       }
     };
     scan(toEl instanceof HTMLTemplateElement ? toEl.content : toEl);
@@ -3279,26 +3286,11 @@ export default class View {
     const cids = new Set<number>();
     if (!this.skippedComponents) return cids;
     const selector = `[${this.binding(PHX_UPDATE)}="ignore"],[data-phx-update="ignore"],template`;
-    const addFrom = (el: Element) => {
-      if (el.isConnected && !this.ownsElement(el)) return;
+    for (const el of this.placements(selector)) {
       const stored: number[] | undefined = DOM.private(el, "ignoredCIDs");
-      if (stored) {
-        for (const cid of stored) cids.add(cid);
-      }
-    };
-    const scanRoot = (root: Element | DocumentFragment) => {
-      if (root instanceof Element && root.matches(selector)) addFrom(root);
-      if (root.firstElementChild) DOM.all(root, selector, addFrom);
-    };
-    scanRoot(this.el);
-    this.portalElementIds.forEach((id) => {
-      const portalEl = document.getElementById(id);
-      if (portalEl) scanRoot(portalEl);
-    });
-    if (this.clone) {
-      for (const root of this.clone.roots()) scanRoot(root);
+      if (!stored || (el.isConnected && !this.ownsElement(el))) continue;
+      for (const cid of stored) cids.add(cid);
     }
-    for (const el of this.parkedElements(selector)) addFrom(el);
     return cids;
   }
 

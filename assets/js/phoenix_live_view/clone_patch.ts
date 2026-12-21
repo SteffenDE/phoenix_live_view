@@ -106,9 +106,6 @@ export default class ClonePatch {
       if (this.callbacks.onBeforeElUpdated(el, target) !== false) {
         if (node instanceof HTMLTemplateElement) {
           DOM.copyIgnoredCIDs(el, node);
-          (el as HTMLTemplateElement).content.replaceChildren(
-            node.content.cloneNode(true),
-          );
         }
         syncAttributes(el, target);
         this.callbacks.onElUpdated(el);
@@ -304,10 +301,10 @@ export default class ClonePatch {
       this.view.binding("viewport-top"),
       this.view.binding("viewport-bottom"),
     );
+    DOM.copyIgnoredCIDs(el, node);
     if (DOM.isPortalTemplate(node)) {
       this.portals.push([node, el]);
     } else if (node instanceof HTMLTemplateElement) {
-      DOM.copyIgnoredCIDs(el, node);
       (el as HTMLTemplateElement).content.replaceChildren(
         node.content.cloneNode(true),
       );
