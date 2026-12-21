@@ -1072,4 +1072,42 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
       expect(Object.keys(view.rendered.get().c)).toEqual([]);
     },
   );
+
+  // Imagine `#from` holds CID 1 and is locked while Diff 1 removes CID 1.
+  // Before `#from` unlocks, Diff 2 updates CID 1 to render a new child CID 2.
+  // Because CID 1 is still visible on the page, NEITHER CID 1 nor CID 2 may
+  // be reported while `#from` stays locked (otherwise the server could delete
+  // CID 2 while CID 1 stays unmarked, crashing if CID 1 later returns unchanged).
+  // Once CID 1 returns in `#to`, both CID 1 and CID 2 render cleanly with zero
+  // destroy reports.
+  test("a newly rendered child is not reported before its still-visible locked parent", () => {
+    const calls: { event: string; cids: number[] }[] = [];
+    view.pushWithReply = (_ref: any, event: string, { cids }: any) => {
+      calls.push({ event, cids });
+      return new Promise(() => {});
+    };
+
+    update({
+      0: 1,
+      1: "",
+      s: ['<section id="from">', '</section><section id="to">', "</section>"],
+      c: { 1: { 0: "details", r: 1, s: ['<p id="card">', "</p>"] } },
+    });
+
+    const ref = hold("from");
+    update({ 0: "" });
+    update({
+      c: { 1: { 0: 2 }, 2: { 0: "kid", r: 1, s: ['<i id="kid">', "</i>"] } },
+    });
+    // Neither parent nor child may be reported while the parent is still on screen.
+    expect(calls).toEqual([]);
+
+    // Parent returns unchanged in `#to` while `#from` is still locked.
+    update({ 1: 1 });
+    ack(ref);
+
+    expect(by("to").contains(by("card"))).toBe(true);
+    expect(by("kid").textContent).toBe("kid");
+    expect(calls).toEqual([]);
+  });
 });

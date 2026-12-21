@@ -204,7 +204,7 @@ export default class DOMPatch {
     // Only elements whose `phx-remove` transition has already started carry
     // the `"fading"` marker (set in `runPendingRemoves`). Elements queued
     // earlier in THIS diff have not started fading yet and can still be
-    // reclaimed and canceled (R3-1).
+    // reclaimed and canceled.
     const isAlreadyFading = (el: Element): boolean =>
       DOM.private(el, "fading") === this.view.id;
 
@@ -257,7 +257,7 @@ export default class DOMPatch {
           null;
         // Allow reclaiming descendants inside a detached row (e.g. a nested
         // LiveView inside a removed section), while skipping anything already
-        // reattached to the live document or copy root (Codex R2 #4).
+        // reattached to the live document or copy root.
         const isDetachedFromRoot = staged
           ? clone
             ? !clone.el.contains(staged)
@@ -537,11 +537,11 @@ export default class DOMPatch {
               if (teleportedEl) {
                 // Park wanted descendants (or the teleported root itself) before
                 // sweeping the removed portal wrapper so hooks and child views
-                // moving into a locked destination stay alive (Codex R4 #4).
-                if (isFromClone && this.view.clone!.park(teleportedEl)) {
-                  teleportedEl.remove();
-                } else {
-                  teleportedEl.remove();
+                // moving into a locked destination stay alive.
+                const parked =
+                  isFromClone && this.view.clone!.park(teleportedEl);
+                teleportedEl.remove();
+                if (!parked) {
                   morphCallbacks.onNodeDiscarded!(teleportedEl);
                 }
                 this.view.dropPortalElementId(teleportedEl.id);
@@ -747,7 +747,7 @@ export default class DOMPatch {
 
       // 1. Remove deleted or evicted live stream items, detaching any
       //    LiveComponents for `ComponentPlaces` and deferring discard so
-      //    cross-stream moves (N12) can reuse them.
+      //    cross-stream moves can reuse them.
       for (const [id, child] of liveMap) {
         if (!finalSet.has(id)) {
           containerChanged = true;
@@ -761,8 +761,8 @@ export default class DOMPatch {
           }
         }
       }
-      // Report any incoming stream items evicted before reaching the DOM (N5)
-      // without mounting or keeping them around (H4).
+      // Report any incoming stream items evicted before reaching the DOM
+      // without mounting or keeping them around.
       for (const [id, itemEl] of items) {
         if (!finalSet.has(id)) {
           discardUnmountedItem(itemEl);
@@ -773,7 +773,7 @@ export default class DOMPatch {
       //    non-stream children. Only newly inserted, transferred, tag-replaced,
       //    or explicitly repositioned items (re-entered after delete/reset/limit)
       //    are moved, so untouched siblings, fading phx-remove rows, and
-      //    client-added nodes stay in place (B1/B2/H1).
+      //    client-added nodes stay in place.
       let anchor: Element | null = nonStreamAnchor;
       let frag: DocumentFragment | null = null;
       let fragAdded: Element[] = [];
@@ -874,7 +874,7 @@ export default class DOMPatch {
               }
               // Skip fading siblings when checking whether `node` is already
               // right before `anchor`, so reset/reposition does not shift
-              // surviving rows behind them (R2-4).
+              // surviving rows behind them.
               let next = node.nextElementSibling;
               while (next && DOM.private(next, "removing") === this.view.id) {
                 next = next.nextElementSibling;
@@ -1170,7 +1170,7 @@ export default class DOMPatch {
     // Mark rows as actively fading and reset change-tracking for components
     // inside them: because already-fading elements are not reused, a re-insert
     // before the fade ends must render full HTML rather than a `data-phx-skip`
-    // shell (R2-2 / R3-1).
+    // shell.
     pendingRemoves.forEach((el) => DOM.putPrivate(el, "fading", view.id));
     view.resetComponentRenders(pendingRemoves);
     const { liveSocket } = view;

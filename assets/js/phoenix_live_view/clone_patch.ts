@@ -174,7 +174,7 @@ export default class ClonePatch {
     const isUsed = new Set(children);
     // Anchor appends before trailing non-stream children only (e.g. an
     // empty-state row after all stream items), matching `applyStream` so
-    // client-inserted nodes between stream rows do not pull appends ahead (R2-1).
+    // client-inserted nodes between stream rows do not pull appends ahead.
     let firstTrailingOther: Node | null | undefined = undefined;
     const getFirstOther = () => {
       if (firstTrailingOther === undefined) {
@@ -235,7 +235,7 @@ export default class ClonePatch {
         // items are before trailing non-stream children
         const anchor = next || (isItem ? getFirstOther() : null);
         // Skip outgoing/fading siblings (not in `isUsed`) so reset/reposition
-        // does not shift surviving rows behind rows about to fade out (R3-2).
+        // does not shift surviving rows behind rows about to fade out.
         let nextSibling = child.nextSibling;
         while (nextSibling && !isUsed.has(nextSibling)) {
           nextSibling = nextSibling.nextSibling;
@@ -360,12 +360,14 @@ export default class ClonePatch {
     const previous = document.getElementById(content.id);
     const el = this.place(content) as Element;
     // A changed wrapper tag leaves the old wrapper outside the patched
-    // tree. Its surviving children have moved to the new wrapper by now.
+    // tree. Park any surviving descendants (e.g. components moving to a
+    // locked destination) before discarding the replaced wrapper.
     if (
       previous &&
       previous !== el &&
       previous.getAttribute(PHX_TELEPORTED_SRC) === template.id
     ) {
+      this.clone.parkDescendants(previous);
       previous.replaceWith(el);
       this.notifyDiscarded(previous);
     }

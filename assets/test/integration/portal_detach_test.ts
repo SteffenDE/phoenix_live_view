@@ -333,4 +333,147 @@ describe("portal and stream lifetimes while detached", () => {
     expect(events).toEqual(["mount"]);
     expect(reports).toEqual([]);
   });
+
+  // Imagine a host component (CID 2) containing a `<.portal>` wrapping a hooked
+  // LiveComponent `#card` (CID 1, with a nested LiveView or stream) moved into
+  // locked `#to`, so the host is parked while the teleported `#wrap` stays on
+  // the page. When the server deletes the host (either in the reply releasing
+  // `#to` or in a diff while `#to` is still locked), `patchFromClone` must
+  // re-sweep unused portals after destroying obsolete parked elements so
+  // `#wrap` is removed, its hook/child LiveView destroyed, and both CIDs reported.
+  test.each(["reply", "while-locked"])(
+    "removing a parked host with a portal cleans up its teleported content and child LiveView (%s)",
+    (timing) => {
+      const nested =
+        '<div id="child" data-phx-session="child" data-phx-parent-id="root" data-phx-root-id="root"></div>';
+      update({
+        0: 2,
+        1: "",
+        s: [
+          '<div id="target"></div><section id="from">',
+          '</section><section id="to">',
+          "</section>",
+        ],
+        c: {
+          1: {
+            s: [`<article id="card" phx-hook="Card">${nested}</article>`],
+            r: 1,
+          },
+          2: {
+            0: portal(1),
+            s: ['<article id="host">', "</article>"],
+            r: 1,
+          },
+        },
+      });
+      const child: any = socket.getViewByEl(by("child"));
+      stubChannel(child);
+      child.onJoin({
+        rendered: { 0: "ok", s: ["<b>", "</b>"] },
+        liveview_version: socket.version(),
+      });
+      child.isConnected = () => true;
+
+      const ref = hold("to");
+      update({ 0: "", 1: 2 });
+      expect(by("card")).not.toBeNull();
+      expect(child.isDestroyed()).toBe(false);
+
+      if (timing === "reply") {
+        view.undoRefs(ref, "event", null, () => update({ 1: "" }));
+      } else {
+        update({ 1: "" });
+        expect(by("wrap")).toBeNull();
+        expect(by("card")).toBeNull();
+        expect(child.isDestroyed()).toBe(true);
+        expect(events).toEqual(["mount", "destroy"]);
+        ack(ref);
+      }
+
+      expect(by("target").innerHTML).toBe("");
+      expect(by("card")).toBeNull();
+      expect(child.isDestroyed()).toBe(true);
+      expect(events).toEqual(["mount", "destroy"]);
+      expect(reports.flat().sort()).toEqual([1, 2]);
+      expect(view.clone).toBeNull();
+    },
+  );
+
+  // Imagine a portal `<template id="row" data-phx-portal="#target">` wrapping
+  // `#card` (with a stream or nested LiveView) inside `<div id="wrap">`.
+  // In ONE diff while `#to` is locked, the portal's container tag changes from
+  // `<div>` to `<section>` (still `id="wrap"`) AND `#card` moves out of the
+  // portal into locked `#to`. `ClonePatch.patchPortal` must park surviving
+  // descendants of the replaced wrapper before discarding it so `#card`'s hook
+  // and child LiveView survive through unlock.
+  test.each(["stream", "nested-lv"])(
+    "replacing a portal wrapper tag during a single-diff move into a locked destination keeps surviving %s",
+    (variant) => {
+      const nested =
+        '<div id="child" data-phx-session="child" data-phx-parent-id="root" data-phx-root-id="root"></div>';
+      const cardComp =
+        variant === "nested-lv"
+          ? {
+              s: [`<article id="card" phx-hook="Card">${nested}</article>`],
+              r: 1,
+            }
+          : {
+              0: { ...rows(["old"], "1-0"), s: ['<li id="', '">item</li>'] },
+              r: 1,
+              s: [
+                '<article id="card" phx-hook="Card"><ul id="comments" phx-update="stream">',
+                "</ul></article>",
+              ],
+            };
+      update({
+        0: portal(1),
+        1: "",
+        s: [
+          '<div id="target"></div><section id="from">',
+          '</section><section id="to">',
+          "</section>",
+        ],
+        c: { 1: cardComp },
+      });
+      const old = by("card");
+      const child: any =
+        variant === "nested-lv" ? socket.getViewByEl(by("child")) : null;
+      if (child) {
+        stubChannel(child);
+        child.onJoin({
+          rendered: { 0: "ok", s: ["<b>", "</b>"] },
+          liveview_version: socket.version(),
+        });
+        child.isConnected = () => true;
+      }
+
+      const ref = hold("to");
+      const replacedPortal = {
+        0: "",
+        s: [
+          '<template id="row" data-phx-portal="#target"><section id="wrap">',
+          "</section></template>",
+        ],
+      };
+      update({ 0: replacedPortal, 1: 1 });
+      expect(events).toEqual(["mount"]);
+      if (child) expect(child.isDestroyed()).toBe(false);
+
+      ack(ref);
+      expect(by("card")).toBe(old);
+      expect(by("to").contains(old)).toBe(true);
+      expect(by("wrap").tagName).toBe("SECTION");
+      expect(view.getHook(old)).toBeTruthy();
+      expect(events).toEqual(["mount"]);
+      if (child) {
+        expect(child.isDestroyed()).toBe(false);
+        expect(socket.getViewByEl(by("child"))).toBe(child);
+      } else {
+        expect(Array.from(by("comments").children, (el) => el.id)).toEqual([
+          "old",
+        ]);
+      }
+      expect(reports).toEqual([]);
+    },
+  );
 });

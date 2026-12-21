@@ -3,6 +3,7 @@ import { Channel } from "phoenix";
 import {
   BEFORE_UNLOAD_LOADER_TIMEOUT,
   CHECKABLE_INPUTS,
+  COMPONENTS,
   CONSECUTIVE_RELOADS,
   PHX_AUTO_RECOVER,
   PHX_COMPONENT,
@@ -1005,7 +1006,7 @@ export default class View {
 
     // While a lock is active or a child LiveView is parked behind a parent's
     // lock (`!this.el.isConnected`), patch an inert copy first so hooks and
-    // child joins only run once the element is back on the page (N20/H3).
+    // child joins only run once the element is back on the page.
     if (!this.clone && (this.hasLocks() || !this.el.isConnected))
       this.clone = new ViewClone(this);
     if (this.clone && (this.clone.needsPatch || !isEmpty(diff))) {
@@ -1035,7 +1036,7 @@ export default class View {
       : null;
     // Share pending `phx-remove`, staged stream restorables, and deferred
     // discards across sibling component patches so a destination component
-    // patch can claim a moved row/child-view before teardown runs (Codex #3 & R2 #4).
+    // patch can claim a moved row/child-view before teardown runs.
     const streamTransfer: StreamTransferState | undefined =
       parentCids && parentCids.size > 1
         ? {
@@ -1168,12 +1169,7 @@ export default class View {
       .filter((cid) =>
         presentInClone ? !presentInClone.has(cid) : !clone.findComponent(cid),
       )
-      .forEach((cid) => {
-        this.rendered!.resetRender(cid);
-        // Track CIDs removed from the authoritative copy even if a lock or
-        // fade delays the initial `cids_will_destroy` report (Codex R4 #3).
-        clone.removedCIDs.add(cid);
-      });
+      .forEach((cid) => this.rendered!.resetRender(cid));
     this.maybePushComponentsDestroyed(cids);
     clone.pruneVisited();
   }
@@ -1181,7 +1177,7 @@ export default class View {
   // Patch the page from the copy, except for locked elements.
   private patchFromClone(): boolean {
     // A child LiveView parked behind a parent's lock waits in its copy until
-    // the parent reattaches it to the live document (N20/H3).
+    // the parent reattaches it to the live document.
     if (!this.el.isConnected) return false;
     const clone = this.clone!;
     clone.needsPatch = false;
@@ -1193,17 +1189,24 @@ export default class View {
     clone.parked.forEach(
       (el, key) => el.isConnected && clone.parked.delete(key),
     );
-    // Clean up unused portals before finalizing parked components so any
-    // surviving descendant extracted from a discarded portal wrapper enters
-    // `clone.parked` and goes through the same parked lifecycle (Codex R4 #4).
-    this.removeUnusedPortals(true);
-    clone.separateParkedComponents();
-    const unused = Array.from(clone.parked).filter(
-      ([, el]) => !isLocked || !clone.has(el),
-    );
-    if (unused.length) {
+    const destroyUnusedParked = () => {
+      const unused = Array.from(clone.parked).filter(
+        ([, el]) => !isLocked || !clone.has(el),
+      );
+      if (!unused.length) return false;
       unused.forEach(([key]) => clone.parked.delete(key));
       this.destroyElements(unused.map(([, el]) => el));
+      return true;
+    };
+    // Sweep unused portals before and after destroying obsolete parked
+    // elements: the first pass extracts surviving descendants from directly
+    // dropped portals, and any subsequent pass cleans up portals whose
+    // template lived inside a destroyed parked element.
+    this.removeUnusedPortals(true);
+    clone.separateParkedComponents();
+    while (destroyUnusedParked()) {
+      this.removeUnusedPortals(true);
+      clone.separateParkedComponents();
     }
     if (!isLocked) this.clone = null;
     // Any child LiveView that was parked while its host waited behind a lock
@@ -1295,25 +1298,31 @@ export default class View {
     if (this.portalElementIds.size === 0) return;
     // A parked root can itself be the portal <template> (e.g. a streamed
     // portal row waiting for a locked destination), so reuse parkedElements
-    // which checks both roots and descendants.
+    // which checks both roots and descendants. Loop so nested portals whose
+    // outer portal wrapper was just removed are also cleaned up.
     const selector = `template[${PHX_PORTAL}]`;
-    const templates = new Set(
-      [...DOM.all(document, selector), ...this.parkedElements(selector)].map(
-        ({ id }) => id,
-      ),
-    );
-    this.portalElementIds.forEach((id) => {
-      const el = document.getElementById(id);
-      const templateId = el?.getAttribute(PHX_TELEPORTED_SRC);
-      if (!templateId || templates.has(templateId)) return;
-      el!.remove();
-      this.dropPortalElementId(id);
-      // Park surviving descendants before destroying an unused portal wrapper
-      // when a parent removal dropped the portal template (Codex R4 #4).
-      if (!this.clone?.park(el!)) {
-        this.destroyElements([el!], pruneCids);
+    let removedAny = true;
+    while (removedAny && this.portalElementIds.size > 0) {
+      removedAny = false;
+      const templates = new Set(
+        [...DOM.all(document, selector), ...this.parkedElements(selector)].map(
+          ({ id }) => id,
+        ),
+      );
+      for (const id of Array.from(this.portalElementIds)) {
+        const el = document.getElementById(id);
+        const templateId = el?.getAttribute(PHX_TELEPORTED_SRC);
+        if (!templateId || templates.has(templateId)) continue;
+        removedAny = true;
+        el!.remove();
+        this.dropPortalElementId(id);
+        // Park surviving descendants before destroying an unused portal wrapper
+        // when a parent removal dropped the portal template.
+        if (!this.clone?.park(el!)) {
+          this.destroyElements([el!], pruneCids);
+        }
       }
-    });
+    }
   }
 
   private destroyElements(els: Array<Element>, pruneCids = true) {
@@ -3113,21 +3122,18 @@ export default class View {
   // On the server, rendering a component clears its deletion mark (diff.ex),
   // so `cids_destroyed` from an earlier `cids_will_destroy` will ignore it.
   // If a diff rendered a component that already has a pending destruction
-  // report (in either phase) — or a newly rendered child under such a parent
-  // (Codex R3 #2) — and it is still absent, re-report it so it does not leak
-  // on the server (C6). Never start destruction for a never-removed CID (e.g.
-  // one still referenced inside `phx-update="ignore"` - Codex R2 #1).
+  // report (in either phase) — or a newly rendered child under such a parent —
+  // and it is still absent, re-report it so it does not leak on the server.
+  // Never start destruction for a never-removed CID (e.g. one still referenced
+  // inside `phx-update="ignore"`).
   private reReportAbsentDiffCIDs(
     diff,
     cids: number[],
     prevReports: Map<number, symbol>,
     prevDestroying: Set<number>,
   ) {
-    const cloneRemoved = this.clone?.removedCIDs;
     if (
-      (prevReports.size === 0 &&
-        prevDestroying.size === 0 &&
-        !cloneRemoved?.size) ||
+      (prevReports.size === 0 && prevDestroying.size === 0) ||
       cids.length === 0
     )
       return;
@@ -3157,15 +3163,7 @@ export default class View {
       }
     };
     for (const cid of cids) {
-      let isRemovedInClone = false;
-      if (cloneRemoved?.has(cid)) {
-        if (this.clone!.findComponent(cid)) {
-          cloneRemoved.delete(cid);
-        } else {
-          isRemovedInClone = true;
-        }
-      }
-      if (prevReports.has(cid) || prevDestroying.has(cid) || isRemovedInClone) {
+      if (prevReports.has(cid) || prevDestroying.has(cid)) {
         destroying.add(cid);
         const compDiff = this.rendered!.getComponent(diff, cid);
         if (compDiff) addChildCIDs(compDiff);
@@ -3194,7 +3192,7 @@ export default class View {
   }
 
   // A component can wait in the copy until a lock is released, or sit inside
-  // a parked child LiveView before its first diff creates a copy (R2-3).
+  // a parked child LiveView before its first diff creates a copy.
   private hasComponent(cid: number): boolean {
     return !!(
       DOM.findComponent(this.id, cid) ||
@@ -3206,7 +3204,46 @@ export default class View {
     );
   }
 
+  // A component kept visible behind a lock or fade was not patched with
+  // newer children, so its removed DOM does not contain them. Expand with
+  // children recorded in `Rendered` so parent and children are reported
+  // together when the parent actually leaves (never before it, since the
+  // server only revives children of a marked parent in diff.ex).
+  private withRenderedChildren(cids: number[]): number[] {
+    if (cids.length === 0) return cids;
+    const components = this.rendered?.get()[COMPONENTS];
+    if (!components) return cids;
+    const all = new Set<number>(cids);
+    const walk = (node: any) => {
+      if (typeof node === "number") {
+        if (!all.has(node) && components[node]) {
+          all.add(node);
+          walk(components[node]);
+        }
+      } else if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+      } else if (node && typeof node === "object") {
+        for (const key in node) {
+          if (
+            key === "s" ||
+            key === "r" ||
+            key === "p" ||
+            key === "kc" ||
+            key === "stream"
+          )
+            continue;
+          walk(node[key]);
+        }
+      }
+    };
+    for (const cid of cids) {
+      if (components[cid]) walk(components[cid]);
+    }
+    return all.size === cids.length ? cids : Array.from(all);
+  }
+
   maybePushComponentsDestroyed(destroyedCIDs) {
+    destroyedCIDs = this.withRenderedChildren(destroyedCIDs);
     const present =
       destroyedCIDs.length >= 2 ? this.collectPresentCIDs() : null;
     let willDestroyCIDs = destroyedCIDs.filter((cid) =>

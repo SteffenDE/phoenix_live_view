@@ -147,12 +147,12 @@ export function extractStreams(
  * empty-state rows).
  *
  * Computing final membership, order, and `touched` IDs before touching the DOM:
- * - Eliminates morphdom positive-`:at` reorder loops (N7) and mixed-`:at`
- *   ordering bugs (N8).
- * - Prevents updating an item that a limit evicts in the same diff (N5) and
- *   prevents running `phx-remove` multiple times per row (N6).
+ * - Eliminates morphdom positive-`:at` reorder loops and mixed-`:at`
+ *   ordering bugs.
+ * - Prevents updating an item that a limit evicts in the same diff and
+ *   prevents running `phx-remove` multiple times per row.
  * - Keeps non-stream empty-state rows completely outside positive and negative
- *   limits (N9, N10).
+ *   limits.
  * - Scopes real server resets (`op.ref !== ""`) to items belonging to `op.ref`
  *   so multiple independent streams can share a single container.
  * - For containers shared by multiple streams, evaluates all resets and

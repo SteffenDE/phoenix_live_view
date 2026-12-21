@@ -32,8 +32,6 @@ export default class ViewClone {
   readonly visited = new Set<Node>();
   /** Stream items that a patch put at a new position in the copy. */
   readonly moved = new WeakSet<Node>();
-  /** CIDs removed from the copy while a lock/fade may still keep them visible. */
-  readonly removedCIDs = new Set<number>();
   // The nodes on the page that belong to the nodes of the copy, and the other way around
   private links = new WeakMap<Node, Node>();
   private origins = new WeakMap<Node, Node>();
@@ -56,7 +54,7 @@ export default class ViewClone {
   }
 
   // The server already removed elements that are fading out on the page;
-  // drop their copies so a later diff does not resurrect them (Claude R4-1).
+  // drop their copies so a later diff does not resurrect them.
   private dropFading(onPage: Element) {
     const removeAttr = this.view.binding("remove");
     const dropIfRemoving = (el: Element) => {
@@ -108,7 +106,7 @@ export default class ViewClone {
     if (!existing) return null;
     const root = this.inCopy(existing)?.getRootNode();
     // Only reject origins still reachable in the current copy or its active
-    // portal templates (a removed template's DocumentFragment is stale - Codex R4 #5).
+    // portal templates (a removed template's DocumentFragment is stale).
     if (
       root &&
       (root === this.el.ownerDocument ||
@@ -206,29 +204,36 @@ export default class ViewClone {
    * element itself runs phx-remove. It keeps the rest of its content while it fades.
    */
   park(el: Element): boolean {
-    const isFading = (node: Element) =>
-      DOM.private(node, "fading") === this.view.id;
     // An element already fading from an earlier diff must finish its transition
-    // rather than being parked/cut short when its ID is reinserted elsewhere (R2-5).
-    if (isFading(el)) return false;
+    // rather than being parked/cut short when its ID is reinserted elsewhere.
+    if (DOM.private(el, "fading") === this.view.id) return false;
     if (this.has(el)) {
       this.parked.set(ViewClone.keyOf(el)!, el);
       return true;
     }
+    this.parkDescendants(el);
+    return false;
+  }
+
+  /**
+   * Park keyed descendants of `el` that are still in the copy without parking
+   * `el` itself (e.g. when a portal wrapper is replaced by a new tag with the
+   * same ID).
+   */
+  parkDescendants(el: Element) {
     // Single document-order pass: removing a parked descendant excludes its
-    // own subtree via `el.contains(child)` without exponential recursion (R4-2).
+    // own subtree via `el.contains(child)` without exponential recursion.
     DOM.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
       if (
         el.contains(child) &&
         this.view.ownsElement(child) &&
-        !isFading(child) &&
+        DOM.private(child, "fading") !== this.view.id &&
         this.has(child)
       ) {
         this.parked.set(ViewClone.keyOf(child)!, child);
         child.remove();
       }
     });
-    return false;
   }
 
   // A parked column and one of its cards can be removed independently.
