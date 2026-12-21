@@ -581,7 +581,7 @@ export default class DOMPatch {
             const isIgnored = DOM.isIgnored(fromEl, phxUpdate);
             if (isIgnored) {
               ignoredContainers.add(fromEl);
-              this.view.noteIgnoredContent(toEl);
+              if (!isFromClone) this.view.noteIgnoredContent(fromEl, toEl);
             }
             this.trackBeforeUpdated(fromEl, toEl);
             DOM.mergeAttrs(fromEl, toEl, {

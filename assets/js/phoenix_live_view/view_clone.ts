@@ -80,6 +80,10 @@ export default class ViewClone {
 
   private linkAll(node: Node, onPage: Node) {
     this.link(node, onPage);
+    if (onPage instanceof Element) {
+      const ignoredCIDs = DOM.private(onPage, "ignoredCIDs");
+      if (ignoredCIDs) DOM.putPrivate(node, "ignoredCIDs", ignoredCIDs);
+    }
     const children = onPage.childNodes;
     node.childNodes.forEach((child, i) => this.linkAll(child, children[i]));
   }

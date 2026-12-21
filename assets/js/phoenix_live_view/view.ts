@@ -141,6 +141,7 @@ export default class View {
   // Active per-update/per-unlock batch of candidate removed CIDs so reachability
   // runs once on the settled DOM instead of on intermediate states.
   private pendingRemovalCIDs: Set<number> | null = null;
+  private pendingDiffCIDs: Set<number> | null = null;
 
   constructor(
     el: Element,
@@ -3144,21 +3145,35 @@ export default class View {
   private withRemovalBatch<T>(fn: () => T, extraCIDs?: number[]): T {
     const isOuter = !this.pendingRemovalCIDs;
     const hadClone = !!this.clone;
-    if (isOuter) this.pendingRemovalCIDs = new Set();
-    if (extraCIDs) {
-      for (const cid of extraCIDs) this.pendingRemovalCIDs!.add(cid);
+    if (isOuter) {
+      this.pendingRemovalCIDs = new Set();
+      this.pendingDiffCIDs = null;
     }
+    if (extraCIDs && extraCIDs.length > 0) {
+      this.pendingDiffCIDs ??= new Set();
+      for (const cid of extraCIDs) {
+        this.pendingRemovalCIDs!.add(cid);
+        this.pendingDiffCIDs.add(cid);
+      }
+    }
+    let succeeded = false;
     try {
-      return fn();
+      const result = fn();
+      succeeded = true;
+      return result;
     } finally {
       if (isOuter) {
         const batch = this.pendingRemovalCIDs!;
+        const fromDiff = this.pendingDiffCIDs;
         this.pendingRemovalCIDs = null;
-        if (this.unmountedAlive.size > 0) {
-          for (const cid of this.unmountedAlive) batch.add(cid);
-        }
-        if (batch.size > 0) {
-          this.pushDeadComponents(Array.from(batch), hadClone);
+        this.pendingDiffCIDs = null;
+        if (succeeded) {
+          if (this.unmountedAlive.size > 0) {
+            for (const cid of this.unmountedAlive) batch.add(cid);
+          }
+          if (batch.size > 0) {
+            this.pushDeadComponents(Array.from(batch), hadClone, fromDiff);
+          }
         }
       }
     }
@@ -3219,27 +3234,70 @@ export default class View {
     return reached;
   }
 
-  // Most ignored elements only contain client-side content. Remember if
-  // this view ever skipped a component or a portal inside one of them.
-  noteIgnoredContent(toEl: Element) {
-    if (!this.skippedComponents && toEl.firstElementChild) {
-      this.skippedComponents = !!toEl.querySelector(
-        `[${PHX_COMPONENT}],template[${PHX_PORTAL}]`,
-      );
+  // Track CIDs skipped by `phx-update="ignore"` directly on the ignored DOM
+  // element so retained stream rows (whose `Rendered` entries are cleared
+  // after render), rejoins into ignore, and in-flight returns into ignore keep
+  // their hidden references alive until the ignored element updates or leaves.
+  noteIgnoredContent(fromEl: Element, toEl: Element) {
+    const cids = toEl.firstElementChild
+      ? this.componentIDsIn([toEl], true)
+      : [];
+    if (cids.length > 0) {
+      this.skippedComponents = true;
+      DOM.putPrivate(fromEl, "ignoredCIDs", cids);
+      const components = this.rendered?.get()[COMPONENTS];
+      if (components) {
+        for (const cid of cids) {
+          if (components[cid] && !this.hasComponent(cid)) {
+            this.rendered!.resetRender(cid);
+            this.unmountedAlive.add(cid);
+          }
+        }
+      }
+    } else {
+      DOM.deletePrivate(fromEl, "ignoredCIDs");
     }
+  }
+
+  private collectIgnoredCIDs(): Set<number> {
+    const cids = new Set<number>();
+    if (!this.skippedComponents) return cids;
+    const selector = `[${this.binding(PHX_UPDATE)}="ignore"],[data-phx-update="ignore"]`;
+    const addFrom = (el: Element) => {
+      if (el.isConnected && !this.ownsElement(el)) return;
+      const stored: number[] | undefined = DOM.private(el, "ignoredCIDs");
+      if (stored) {
+        for (const cid of stored) cids.add(cid);
+      }
+    };
+    const scanRoot = (root: Element | DocumentFragment) => {
+      if (root instanceof Element && root.matches(selector)) addFrom(root);
+      if (root.firstElementChild) DOM.all(root, selector, addFrom);
+    };
+    scanRoot(this.el);
+    this.portalElementIds.forEach((id) => {
+      const portalEl = document.getElementById(id);
+      if (portalEl) scanRoot(portalEl);
+    });
+    if (this.clone) {
+      for (const root of this.clone.roots()) scanRoot(root);
+    }
+    for (const el of this.parkedElements(selector)) addFrom(el);
+    return cids;
   }
 
   // Single liveness invariant for LiveComponents:
   // A CID in `Rendered` is alive iff it has a DOM placement (on the live page,
-  // in the copy, parked, or in a copy portal template) OR is transitively
-  // referenced in `Rendered` from the view root or a DOM-placed component.
-  // Unmounted-but-alive CIDs (e.g. inside `phx-update="ignore"` or under a
-  // locked/fading parent) keep `resetRender` active so they render in full if
-  // later placed on the page. Everything else in `candidates` is dead.
+  // in the copy, parked, or in a copy portal template), is anchored on a live
+  // `phx-update="ignore"` element, OR is transitively referenced in `Rendered`
+  // from the view root or any placed/ignored CID. Unmounted-but-alive CIDs
+  // keep `resetRender` active so they render in full if later placed on the
+  // page. Everything else in `candidates` is dead.
   private findDeadCIDs(
     candidates: number[],
     hadClone: boolean,
     expandDead: boolean,
+    fromDiff: Set<number> | null = null,
   ): number[] {
     const components = this.rendered?.get()[COMPONENTS];
     if (!components || candidates.length === 0) return [];
@@ -3263,23 +3321,30 @@ export default class View {
     }
     if (unmounted.length === 0) return [];
 
-    // Fast path: without a copy, any skipped ignored component, or previously
-    // tracked unmounted-alive CIDs, no unmounted CID can still be kept alive
-    // solely by a `Rendered` reference.
+    // Fast path: only candidates from removed elements (never diff-only CIDs,
+    // which may live inside a plain `<template>` or a root dropped by the HTML
+    // parser) may skip checking `Rendered` when no copy, ignored component, or
+    // tracked unmounted-alive CID is active.
     if (
       !hadClone &&
       !this.clone &&
       !this.skippedComponents &&
-      !this.unmountedAlive.size
+      !this.unmountedAlive.size &&
+      !(fromDiff && unmounted.some((cid) => fromDiff.has(cid)))
     ) {
       return unmounted;
     }
 
     // Stream entries are cleared from `Rendered` after rendering, so start from
-    // both the view root and every DOM-placed component (never `Rendered[c]`
-    // directly, which still holds dead entries until `cids_destroyed` prunes).
+    // the view root, every DOM-placed component, and CIDs anchored on ignored
+    // elements (never `Rendered[c]` directly, which holds dead entries until
+    // `cids_destroyed` prunes them).
     present ??= this.collectPresentCIDs();
-    const reachable = this.walkRenderedCIDs(present, true);
+    const ignored = this.collectIgnoredCIDs();
+    const reachable = this.walkRenderedCIDs(
+      ignored.size ? [...present, ...ignored] : present,
+      true,
+    );
 
     const dead: number[] = [];
     for (const cid of unmounted) {
@@ -3314,11 +3379,20 @@ export default class View {
       for (const cid of destroyedCIDs) this.pendingRemovalCIDs.add(cid);
       return;
     }
-    this.pushDeadComponents(destroyedCIDs, !!this.clone);
+    this.pushDeadComponents(destroyedCIDs, !!this.clone, null);
   }
 
-  private pushDeadComponents(candidates: number[], hadClone: boolean) {
-    const willDestroyCIDs = this.findDeadCIDs(candidates, hadClone, true);
+  private pushDeadComponents(
+    candidates: number[],
+    hadClone: boolean,
+    fromDiff: Set<number> | null,
+  ) {
+    const willDestroyCIDs = this.findDeadCIDs(
+      candidates,
+      hadClone,
+      true,
+      fromDiff,
+    );
     if (willDestroyCIDs.length === 0) return;
 
     const onError = (result, cids) => {
@@ -3336,6 +3410,7 @@ export default class View {
     // could be added back from the server so we don't skip them
     willDestroyCIDs.forEach((cid) => this.rendered!.resetRender(cid));
 
+    const rendered = this.rendered;
     const report = Symbol();
     willDestroyCIDs.forEach((cid) => this.destroyReports.set(cid, report));
 
@@ -3371,9 +3446,9 @@ export default class View {
                   this.destroyReports.delete(cid);
                 }
               });
-              if (result.type === "ok") {
-                this.rendered!.pruneCIDs(result.resp.cids);
-              } else {
+              if (result.type === "ok" && this.rendered === rendered) {
+                rendered!.pruneCIDs(result.resp.cids);
+              } else if (result.type !== "ok") {
                 onError(result, completelyDestroyCIDs);
               }
             });

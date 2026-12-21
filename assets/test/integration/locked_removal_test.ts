@@ -815,4 +815,194 @@ describe("leaving an ignored region", () => {
       expect(by("free")?.children.length).toBe(N);
     },
   );
+
+  // Imagine a LiveComponent rendered inside a plain `<template>` (e.g. Alpine
+  // `x-if`) or with a `<form>` root inside an outer `<form>` (where the HTML
+  // parser drops the nested `<form>` tag). Even though `document.querySelector`
+  // finds no element for it, `Rendered` still references it — diff-only
+  // candidates must NOT hit the fast path and destroy it on the server.
+  test.each(["plain-template", "nested-form"] as const)(
+    "diff-only component without a queryable DOM element is not destroyed (%s)",
+    async (kind) => {
+      if (kind === "plain-template") {
+        update({
+          0: 1,
+          1: "t0",
+          s: [
+            '<div id="w"><template id="tpl">',
+            '</template><span id="txt">',
+            "</span></div>",
+          ],
+          c: { 1: { 0: "v1", r: 1, s: ['<p id="card">', "</p>"] } },
+        });
+      } else {
+        update({
+          0: 1,
+          1: "t0",
+          s: [
+            '<form id="outer"><input name="a">',
+            '</form><span id="txt">',
+            "</span>",
+          ],
+          c: {
+            1: {
+              0: "v1",
+              r: 1,
+              s: ['<form id="inner"><input name="b" value="', '"></form>'],
+            },
+          },
+        });
+      }
+      expect(await flush()).toEqual([]);
+      expect(calls).toEqual([]);
+      // A subsequent full render must succeed without missing component errors.
+      update({ 1: "t1" });
+      expect(by("txt")?.textContent).toBe("t1");
+      expect(calls).toEqual([]);
+      expect(view.rendered.get().c[1]).toBeDefined();
+    },
+  );
+
+  // Imagine a patch that throws partway through (e.g. a portal whose target
+  // selector is absent) while also introducing a new LiveComponent.
+  // `withRemovalBatch` must not flush destruction reports against the broken
+  // partial DOM after an exception.
+  test("a throwing patch does not report new diff components as destroyed", () => {
+    expect(() =>
+      update({
+        0: 1,
+        s: [
+          '<template id="tp" data-phx-portal="#missing"><div id="wrap">',
+          "</div></template>",
+        ],
+        c: { 1: { 0: "v1", r: 1, s: ['<p id="card">', "</p>"] } },
+      }),
+    ).toThrow(/portal target/);
+    expect(calls).toEqual([]);
+  });
+
+  // Imagine a retained stream row `<article id="rows-1"><div id="ig" phx-update="ignore"></div></article>`.
+  // Even though `Rendered` frees stream entries after rendering, anchoring the
+  // skipped CID on `#ig` keeps component 1 alive while `#rows-1` stays in the
+  // stream (unlocked or locked), renders it in full on a continuous move to
+  // `#to`, and destroys it cleanly once `#rows-1` is deleted.
+  test.each([
+    ["move-out", false],
+    ["move-out", true],
+    ["delete-row", false],
+  ] as const)(
+    "component inside phx-update=ignore of a retained stream row survives until moved or row deleted (%s, locked=%s)",
+    async (outcome, locked) => {
+      const streamRow = (inner: any) => ({
+        k: { 0: { 0: "rows-1", 1: inner }, kc: 1 },
+        stream: ["0", [["rows-1", -1, null, false]], []],
+      });
+      update({
+        0: {
+          ...streamRow(""),
+          s: [
+            '<article id="',
+            '"><div id="ig" phx-update="ignore">',
+            "</div></article>",
+          ],
+        },
+        1: "",
+        s: [
+          '<section id="l" phx-update="stream">',
+          '</section><section id="to">',
+          "</section>",
+        ],
+      });
+
+      const ref = locked
+        ? view.putRef(
+            [{ el: by("l"), lock: true, loading: true }],
+            "event",
+            "click",
+          )[0]
+        : null;
+
+      update({
+        0: streamRow(1),
+        c: { 1: { 0: "one", r: 1, s: ['<p id="card">', "</p>"] } },
+      });
+      expect(await flush()).toEqual([]);
+      expect(calls).toEqual([]);
+
+      if (ref !== null) view.undoRefs(ref, "event");
+      expect(await flush()).toEqual([]);
+
+      if (outcome === "move-out") {
+        update({ 0: streamRow(""), 1: 1 });
+        expect(by("to")?.contains(by("card"))).toBe(true);
+        expect(by("card")?.textContent).toBe("one");
+        expect(by("card")?.hasAttribute("data-phx-skip")).toBe(false);
+        expect(calls).toEqual([]);
+      } else {
+        update({ 0: { k: { kc: 0 }, stream: ["0", [], ["rows-1"]] } });
+        expect(await flush()).toEqual([1]);
+        expect(view.rendered.get().c[1]).toBeUndefined();
+      }
+    },
+  );
+
+  // Imagine a LiveComponent first present inside an existing `phx-update="ignore"`
+  // element right on rejoin, or returned into `phx-update="ignore"` while an
+  // earlier `cids_will_destroy` is still in flight. Anchoring the skipped CID
+  // on the ignored element keeps `resetRender` active so moving it to `#to`
+  // renders in full instead of an empty `data-phx-skip` shell.
+  test("returning a component into ignore before cids_will_destroy resolves renders in full when moved out", async () => {
+    showCounter();
+    // Remove component 1 (hold `cids_will_destroy [1]` in flight).
+    update({ 0: "" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].event).toBe("cids_will_destroy");
+    // Return unchanged component 1 into `#ig`, then move it to `#to` before
+    // the earlier `cids_will_destroy` reply arrives.
+    update({ 1: 1 });
+    expect(by("counter")).toBeNull();
+    update({ 1: "", 0: 1 });
+    expect(by("counter")?.textContent).toBe("42");
+    expect(by("counter")?.hasAttribute("data-phx-skip")).toBe(false);
+    // Delivering the stale `cids_will_destroy` reply must not destroy 1.
+    expect(await flush()).toEqual([]);
+    expect(view.rendered.get().c[1]).toBeDefined();
+  });
+
+  test("rejoin into an existing phx-update=ignore tracks the hidden CID for return or removal", async () => {
+    update({
+      0: "",
+      1: "",
+      2: "0",
+      s: [
+        '<div id="ig" phx-update="ignore">',
+        '</div><section id="to">',
+        '</section><span id="tick">',
+        "</span>",
+      ],
+    });
+    // Simulate a rejoin whose rendered tree places CID 1 directly inside `#ig`.
+    view.onJoin({
+      rendered: {
+        0: 1,
+        1: "",
+        2: "0",
+        s: [
+          '<div id="ig" phx-update="ignore">',
+          '</div><section id="to">',
+          '</section><span id="tick">',
+          "</span>",
+        ],
+        c: { 1: { 0: "rejoined", r: 1, s: ['<p id="card">', "</p>"] } },
+      },
+      liveview_version: socket.version(),
+    });
+    expect(by("card")).toBeNull();
+    update({ 2: "1" });
+    expect(calls).toEqual([]);
+    update({ 0: "", 1: 1 });
+    expect(by("card")?.textContent).toBe("rejoined");
+    expect(by("card")?.hasAttribute("data-phx-skip")).toBe(false);
+    expect(calls).toEqual([]);
+  });
 });

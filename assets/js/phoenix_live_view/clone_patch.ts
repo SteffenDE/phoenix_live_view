@@ -108,6 +108,9 @@ export default class ClonePatch {
         this.callbacks.onElUpdated(el);
         this.patchChildren(node, el, target);
       } else if (DOM.isIgnored(el, this.view.binding("update"))) {
+        const ignoredCIDs = DOM.private(node, "ignoredCIDs");
+        if (ignoredCIDs) DOM.putPrivate(el, "ignoredCIDs", ignoredCIDs);
+        else DOM.deletePrivate(el, "ignoredCIDs");
         this.patchInside(node);
       }
     }
