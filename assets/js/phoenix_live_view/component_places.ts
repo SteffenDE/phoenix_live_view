@@ -3,11 +3,11 @@ import DOM from "./dom";
 import type View from "./view";
 import type ViewClone from "./view_clone";
 
-/** Reuse components across all DOM patches for one diff. */
+/** Reuse components across all DOM patches within one diff. */
 export default class ComponentPlaces {
   private detached = new Map<number, Element>();
   private index: Map<number, Element> | null = null;
-  /** Never-mounted incoming subtrees (e.g. evicted stream rows) to report without parking. */
+  /** Never-mounted incoming subtrees (e.g. evicted stream rows) to report without mounting. */
   readonly unmounted: Element[] = [];
 
   constructor(
@@ -18,10 +18,6 @@ export default class ComponentPlaces {
 
   private isAlreadyFading(el: Element): boolean {
     return DOM.private(el, "fading") === this.view.id;
-  }
-
-  private get pending() {
-    return (this.clone || this.view).pendingRemoval;
   }
 
   private existing(cid: number) {
@@ -36,8 +32,7 @@ export default class ComponentPlaces {
         if (!this.index.has(id)) this.index.set(id, el);
       }
     }
-    const candidate =
-      this.detached.get(cid) || this.index.get(cid) || this.pending.get(cid);
+    const candidate = this.detached.get(cid) || this.index.get(cid);
     return candidate && !this.isAlreadyFading(candidate)
       ? candidate
       : undefined;
@@ -46,7 +41,7 @@ export default class ComponentPlaces {
   prepare(source: Element) {
     DOM.portalRoots(source).forEach((root) =>
       DOM.all(root, this.selector, (el) => {
-        if (!this.hasChanged(el) && this.isComplete(el))
+        if (!this.hasChanged(el) && this.existing(this.cidOf(el)!))
           el.setAttribute(PHX_SKIP, "");
       }),
     );
@@ -64,23 +59,24 @@ export default class ComponentPlaces {
     )
       return null;
     this.detached.delete(cid);
-    if (this.pending.has(cid)) {
-      this.view.reclaimComponent(this.pending, cid);
-      for (const child of DOM.all(existing, this.selector)) {
-        this.view.reclaimComponent(this.pending, this.cidOf(child)!);
-      }
-    }
     return existing;
   }
 
   /**
    * Must be called before an element is removed. Keeps the components in it until the
-   * update ends. Returns whether the element itself is a component.
+   * update ends so a later patch in the same diff can reuse them. Returns whether the
+   * element itself is a component.
    */
   detach(el: Element): boolean {
-    if (this.cidOf(el) !== null) {
-      // A later patch can take a child without taking its old parent.
-      this.view.indexComponents([el], this.detached);
+    const cid = this.cidOf(el);
+    if (cid !== null) {
+      // A later patch in the same diff can take a child without taking its old parent.
+      this.detached.set(cid, el);
+      if (el.firstElementChild) {
+        for (const child of DOM.all(el, this.selector)) {
+          this.detached.set(this.cidOf(child)!, child);
+        }
+      }
       el.remove();
       return true;
     }
@@ -109,20 +105,6 @@ export default class ComponentPlaces {
     return el.getAttribute(PHX_VIEW_REF) === this.view.id
       ? this.view.componentID(el)
       : null;
-  }
-
-  // A component can be taken out of a removed one. If the removed one returns without
-  // changes, the server still expects it to contain the component.
-  private isComplete(el: Element): boolean {
-    const cid = this.cidOf(el)!;
-    const existing = this.existing(cid);
-    if (!existing || !this.pending.has(cid)) return !!existing;
-    const cids = new Set(
-      DOM.all(existing, this.selector).map((el) => this.cidOf(el)),
-    );
-    return DOM.all(el, this.selector).every((child) =>
-      cids.has(this.cidOf(child)),
-    );
   }
 
   private hasChanged(el: Element): boolean {

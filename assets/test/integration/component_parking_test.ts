@@ -2,7 +2,7 @@ import { Socket } from "phoenix";
 import LiveSocket from "phoenix_live_view/live_socket";
 import { rootContainer, simulateJoinedView } from "../test_helpers";
 
-describe("parking a component while cids_will_destroy is pending", () => {
+describe("component removal, locks, and cids_will_destroy lifecycle", () => {
   let socket: LiveSocket,
     view: any,
     root: HTMLElement,
@@ -25,6 +25,7 @@ describe("parking a component while cids_will_destroy is pending", () => {
   };
   const sent = () => pushes.map((x) => x.event);
   const lifecycle = () => events.filter((x) => !x.startsWith("update"));
+
   beforeEach(() => {
     socket = new LiveSocket("/live", Socket);
     root = rootContainer("");
@@ -71,10 +72,19 @@ describe("parking a component while cids_will_destroy is pending", () => {
       [],
     );
   });
+
   afterEach(() => {
     socket.destroyAllViews();
     document.body.innerHTML = "";
   });
+
+  // Imagine the following DOM and sequence of events:
+  //   1. `#left` is locked, so when `#card` is removed from `#left` it remains
+  //      visible on the page inside `#left`.
+  //   2. `#card` itself is locked, receives an edit ("edited"), and is inserted
+  //      into `#right`.
+  //   3. `ViewClone.adopt` reuses the still-visible `#card` element (keeping
+  //      its own lock intact) while `#left` unlocks independently.
   test("a card still visible in a locked column keeps its own lock when it moves", () => {
     const card = byId("card");
     const outer = lock("left");
@@ -101,87 +111,29 @@ describe("parking a component while cids_will_destroy is pending", () => {
     expect(view.clone).toBeNull();
   });
 
-  test.each(["none", "left", "right", "card", "other"])(
-    "remove first with %s locked",
-    async (id) => {
-      const original = byId("card");
-      const ref = id === "none" ? null : lock(id);
-      (byId("draft") as HTMLInputElement).value = "typed";
-      remove();
-      insert();
-      if (pushes.length) await reply();
-      if (ref !== null) unlock(ref);
-      expect(byId("card")).toBe(original);
-      expect(byId("right").contains(original)).toBe(true);
-      expect((byId("draft") as HTMLInputElement).value).toBe("typed");
-      expect(lifecycle()).toEqual(["mount card"]);
-      expect(sent()).not.toContain("cids_destroyed");
-      expect(view.pendingRemoval.size).toBe(0);
-      expect(root.querySelector("[data-phx-ref-lock]")).toBeNull();
-      expect(view.clone).toBeNull();
-    },
-  );
-  test.each(["none", "other"])(
-    "an edit in the gap is applied once the card returns with %s locked",
-    async (id) => {
-      const card = byId("card");
-      const ref = id === "none" ? null : lock(id);
-      remove();
-      change({ 3: { 0: "edited" } });
-      if (ref !== null) unlock(ref);
-      expect(events).toEqual(["mount card"]);
-      insert();
-      await reply();
-      expect(byId("card")).toBe(card);
-      expect(card.textContent).toBe("edited");
-      expect(events).toEqual(["mount card", "update card"]);
-      expect(view.clone).toBeNull();
-    },
-  );
-  test.each(["none", "other"])(
-    "an edit in the gap to a component in the card is applied with %s locked",
-    async (id) => {
-      const badge = { 0: "0", s: ["<i id='badge'>", "</i>"], r: 1 };
-      change({ 3: { 1: 4 }, 4: badge });
-      const [card, child] = [byId("card"), byId("badge")];
-      const ref = id === "none" ? null : lock(id);
-      remove();
-      change({ 4: { 0: "1" } });
-      insert();
-      if (ref !== null) unlock(ref);
-      expect(byId("card")).toBe(card);
-      expect(byId("badge")).toBe(child);
-      expect(child.textContent).toBe("1");
-    },
-  );
-  test.each(["none", "other"])(
-    "a removed card returns with a component that was elsewhere with %s locked",
-    (id) => {
-      const badge = { 0: "0", s: ["<i id='badge'>", "</i>"], r: 1 };
-      change({ 3: { 1: 4 }, 4: badge });
-      const child = byId("badge");
-      const ref = id === "none" ? null : lock(id);
-      remove();
-      change({ 2: { 0: 4 } });
-      expect(byId("right").contains(child)).toBe(true);
-      change({ 2: { 0: "" } });
-      // The card itself never changed, so the server only sends its new place.
-      insert();
-      if (ref !== null) unlock(ref);
-      expect(byId("badge")).toBe(child);
-      expect(byId("card").contains(child)).toBe(true);
-    },
-  );
-  test("a detached edit is discarded if the card never returns", async () => {
+  // A genuine removal destroys the hook immediately, resets change-tracking
+  // for the CID, and sends `cids_will_destroy` -> `cids_destroyed`.
+  test("a genuine removal destroys the hook immediately and exactly once", async () => {
     remove();
-    // Rendering a parked component on the server clears its deletion mark
-    // (C6 / diff.ex), so the client must re-report `cids_will_destroy` to
-    // prevent leaking the component if it never returns.
+    expect(lifecycle()).toEqual(["mount card", "destroy card"]);
+    expect(sent()).toEqual(["cids_will_destroy"]);
+    await reply();
+    expect(sent()).toEqual(["cids_will_destroy", "cids_destroyed"]);
+    await reply(1, "ok", { cids: [3] });
+    expect(lifecycle()).toEqual(["mount card", "destroy card"]);
+    expect(view.rendered.get().c[3]).toBeUndefined();
+  });
+
+  // Rendering an absent component on the server clears its deletion mark
+  // (C6 / diff.ex), so the client re-reports `cids_will_destroy` to prevent
+  // leaking the component if it never returns.
+  test("an edit to an absent component re-reports destruction if it never returns", async () => {
+    remove();
+    expect(events).toEqual(["mount card", "destroy card"]);
     change({ 3: { 0: "edited" } });
-    expect(events).toEqual(["mount card"]);
     await reply(0);
     // The earlier report was superseded by the re-report after the edit.
-    expect(events).toEqual(["mount card"]);
+    expect(sent()).toEqual(["cids_will_destroy", "cids_will_destroy"]);
     await reply(1);
     expect(events).toEqual(["mount card", "destroy card"]);
     expect(sent()).toEqual([
@@ -191,58 +143,29 @@ describe("parking a component while cids_will_destroy is pending", () => {
     ]);
     expect(view.clone).toBeNull();
   });
-  test("a lock can begin in the gap", async () => {
-    const card = byId("card");
-    remove();
-    const ref = lock("right");
-    insert();
-    await reply();
-    expect(sent()).toEqual(["cids_will_destroy"]);
-    unlock(ref);
-    expect(byId("card")).toBe(card);
-    expect(view.pendingRemoval.size).toBe(0);
-  });
-  test("a locked card can unlock in the gap", async () => {
-    const card = byId("card");
-    const ref = lock("card");
-    remove();
-    unlock(ref);
-    insert();
-    await reply();
-    expect(byId("card")).toBe(card);
-    expect(card.hasAttribute("data-phx-ref-lock")).toBe(false);
-    expect(view.clone).toBeNull();
-  });
+
+  // Returning before `cids_will_destroy` resolves mounts a fresh element with
+  // full server content (including edits made while absent) and suppresses
+  // `cids_destroyed` so the server keeps the CID alive.
   test.each(["none", "other"])(
-    "a stale acknowledgement cannot destroy a second removal with %s locked",
+    "an edit while absent is rendered in full when the card returns (%s locked)",
     async (id) => {
-      const ref = id === "none" ? null : lock(id);
       const card = byId("card");
+      const ref = id === "none" ? null : lock(id);
       remove();
-      insert();
-      change({ 2: { 0: "" } });
-      expect(sent()).toEqual(["cids_will_destroy", "cids_will_destroy"]);
-      await reply(0);
-      expect(lifecycle()).toEqual(["mount card"]);
-      insert();
-      await reply(1);
+      change({ 3: { 0: "edited" } });
       if (ref !== null) unlock(ref);
+      insert();
+      for (let i = 0; i < pushes.length; i++) await reply(i);
+      expect(byId("card")).not.toBe(card);
+      expect(byId("right").contains(byId("card"))).toBe(true);
+      expect(byId("card").textContent).toBe("edited");
+      expect(lifecycle()).toEqual(["mount card", "destroy card", "mount card"]);
       expect(sent()).not.toContain("cids_destroyed");
-      expect(byId("card")).toBe(card);
-      expect(view.pendingRemoval.size).toBe(0);
+      expect(view.clone).toBeNull();
     },
   );
-  test("a genuine removal destroys the hook exactly once", async () => {
-    remove();
-    expect(lifecycle()).toEqual(["mount card"]);
-    expect(sent()).toEqual(["cids_will_destroy"]);
-    await reply();
-    expect(sent()).toEqual(["cids_will_destroy", "cids_destroyed"]);
-    await reply(1, "ok", { cids: [3] });
-    expect(view.pendingRemoval.size).toBe(0);
-    expect(lifecycle()).toEqual(["mount card", "destroy card"]);
-    expect(view.rendered.get().c[3]).toBeUndefined();
-  });
+
   test("a return after confirmation mounts a new card", async () => {
     const card = byId("card");
     remove();
@@ -252,8 +175,9 @@ describe("parking a component while cids_will_destroy is pending", () => {
     expect(byId("card")).not.toBe(card);
     expect(lifecycle()).toEqual(["mount card", "destroy card", "mount card"]);
   });
+
   test.each(["disconnect", "destroy", "rejoin", "error"])(
-    "cleans up on %s",
+    "cleans up destroy reports on %s",
     async (action) => {
       remove();
       if (action === "disconnect") view.onClose("closed");
@@ -264,89 +188,7 @@ describe("parking a component while cids_will_destroy is pending", () => {
       await reply(0, action === "error" ? "error" : "ok");
       expect(sent()).toEqual(["cids_will_destroy"]);
       expect(lifecycle()).toEqual(["mount card", "destroy card"]);
-      expect(view.pendingRemoval.size).toBe(0);
       expect(view.destroyReports.size).toBe(0);
-    },
-  );
-  const addChild = () =>
-    change({
-      3: { 1: 4 },
-      4: { 0: "nested", s: ["<i id='child' phx-hook='Card'>", "</i>"], r: 1 },
-    });
-  test.each(["none", "other"])(
-    "a returning parent keeps a nested component with %s locked",
-    async (id) => {
-      addChild();
-      const card = byId("card"),
-        child = byId("child");
-      const ref = id === "none" ? null : lock(id);
-      remove();
-      insert();
-      await reply();
-      if (ref !== null) unlock(ref);
-      expect(byId("card")).toBe(card);
-      expect(byId("child")).toBe(child);
-      expect(lifecycle()).toEqual(["mount card", "mount child"]);
-      expect(view.pendingRemoval.size).toBe(0);
-      expect(sent()).not.toContain("cids_destroyed");
-    },
-  );
-  test.each(["none", "other"])(
-    "a nested component can move independently with %s locked",
-    async (id) => {
-      addChild();
-      const child = byId("child");
-      const ref = id === "none" ? null : lock(id);
-      remove();
-      change({ 2: { 0: 4 } });
-      await reply();
-      if (ref !== null) unlock(ref);
-      expect(byId("child")).toBe(child);
-      expect(lifecycle()).toEqual([
-        "mount card",
-        "mount child",
-        "destroy card",
-      ]);
-      expect(pushes[1].cids).toEqual([3]);
-      expect(view.pendingRemoval.size).toBe(0);
-    },
-  );
-  test("an old lock still gets its ack and a new one still blocks", async () => {
-    const card = byId("card");
-    const ref = lock("card");
-    const released = jest.fn();
-    card.addEventListener(`phx:undo-lock:${ref}`, released);
-    remove();
-    change({ 3: { 0: "edited" } });
-    insert();
-    await reply();
-    expect(byId("card")).toBe(card);
-    expect(card.textContent).toBe("edited");
-    expect(released).not.toHaveBeenCalled();
-    unlock(ref);
-    expect(released).toHaveBeenCalledTimes(1);
-
-    const next = lock("card");
-    change({ 3: { 0: "another edit" } });
-    expect(card.textContent).toBe("edited");
-    unlock(next);
-    expect(card.textContent).toBe("another edit");
-    expect(view.clone).toBeNull();
-  });
-  test.each(["left", "card"])(
-    "an edit blocked by %s before removal survives unlock in the gap",
-    async (id) => {
-      const card = byId("card");
-      const ref = lock(id);
-      change({ 3: { 0: "before removal" } });
-      expect(card.textContent).toBe("initial");
-      remove();
-      unlock(ref);
-      insert();
-      await reply();
-      expect(byId("card")).toBe(card);
-      expect(card.textContent).toBe("before removal");
-      expect(view.clone).toBeNull();
     },
   );
 });

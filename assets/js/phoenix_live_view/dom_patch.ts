@@ -162,25 +162,9 @@ export default class DOMPatch {
       this;
     const reportError = (code, message, metadata, context?) =>
       view.logError(code, message, metadata, context);
-    let { targetContainer } = this;
-    // Detached components have their own stream rows outside all view roots.
-    const detached =
-      clone &&
-      !targetContainer.isConnected &&
-      clone.pendingRemoval.get(view.componentID(targetContainer)!) ===
-        targetContainer;
+    const { targetContainer } = this;
 
     const findScopedById = (id: string): Element | null => {
-      if (detached) {
-        if (targetContainer.id === id) return targetContainer;
-        // Include portal template contents inside a detached waiting component
-        // so streams rendered inside a portal still receive their rows.
-        for (const root of DOM.portalRoots(targetContainer)) {
-          const el = root.querySelector(`#${CSS.escape(id)}`);
-          if (el) return el;
-        }
-        return null;
-      }
       if (clone) return clone.byId(id);
       const byId = document.getElementById(id);
       return byId && view.ownsElement(byId) ? byId : null;
@@ -299,11 +283,9 @@ export default class DOMPatch {
       // When `this.places` is active, `places.take` above already checked its
       // O(1) CID index; only fall back to `findComponent` when `places` is absent.
       if (!this.places && cid && el.getAttribute(PHX_VIEW_REF) === view.id) {
-        const existing = detached
-          ? DOM.findComponent(view.id, parseInt(cid, 10), targetContainer)
-          : clone
-            ? clone.findComponent(parseInt(cid, 10))
-            : DOM.findComponent(view.id, parseInt(cid, 10));
+        const existing = clone
+          ? clone.findComponent(parseInt(cid, 10))
+          : DOM.findComponent(view.id, parseInt(cid, 10));
         if (
           existing &&
           !containerEl.contains(existing) &&
@@ -773,8 +755,7 @@ export default class DOMPatch {
         }
       }
       // Report any incoming stream items evicted before reaching the DOM (N5)
-      // without parking them in `pendingRemoval` (they were never mounted, so
-      // if the same CID returns later its hooks must mount fresh - H4).
+      // without mounting or keeping them around (H4).
       for (const [id, itemEl] of items) {
         if (!finalSet.has(id)) {
           discardUnmountedItem(itemEl);
@@ -990,22 +971,6 @@ export default class DOMPatch {
       if (parent && targetContainer.parentNode !== parent)
         clone?.markVisited(parent);
 
-      // A detached waiting component has no parent to retain a replacement
-      // root when its tag changes (e.g. <article> -> <main>). Update its
-      // pendingRemoval entry and re-scope subsequent stream ops to the new root.
-      if (
-        detached &&
-        morphedRoot instanceof Element &&
-        morphedRoot !== targetContainer
-      ) {
-        clone!.pendingRemoval.set(
-          view.componentID(targetContainer)!,
-          morphedRoot,
-        );
-        targetContainer = morphedRoot;
-        this.targetContainer = morphedRoot;
-      }
-
       // Drain portals, incoming stream ops, and deferred post-restore morphs
       // in a small fixed-point loop so portals and nested streams settle together.
       let pass = 0;
@@ -1195,10 +1160,10 @@ export default class DOMPatch {
     onDone: (els: Element[]) => void,
   ) {
     if (pendingRemoves.length === 0) return;
-    // Mark rows as actively fading and reset change-tracking (and drop any
-    // pendingRemoval copies) for components inside them: because already-fading
-    // elements are not reused, a re-insert before the fade ends must render
-    // full HTML rather than a `data-phx-skip` shell (R2-2 / R3-1).
+    // Mark rows as actively fading and reset change-tracking for components
+    // inside them: because already-fading elements are not reused, a re-insert
+    // before the fade ends must render full HTML rather than a `data-phx-skip`
+    // shell (R2-2 / R3-1).
     pendingRemoves.forEach((el) => DOM.putPrivate(el, "fading", view.id));
     view.resetComponentRenders(pendingRemoves);
     const { liveSocket } = view;

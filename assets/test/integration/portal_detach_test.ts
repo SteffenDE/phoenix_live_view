@@ -133,16 +133,15 @@ describe("portal and stream lifetimes while detached", () => {
 
   // Imagine the following DOM and sequence of events (no lock involved):
   //   1. LiveComponent 1 (`<article id="host">`) is removed from `#from` and
-  //      waits in `pendingRemoval` while `cids_will_destroy` is in flight.
+  //      `cids_will_destroy` is in flight.
   //   2. Before destruction is confirmed, a component-only diff updates
   //      component 1 to render a brand-new child component 2 containing a
   //      stream `#comments` (`["a", "b"]`) — either replacing component 1's
   //      root tag (`<article>` -> `<main>`) or placing component 2 inside a
   //      portal `<template>`.
   //   3. A later diff returns component 1 inside `#to`.
-  //   4. `patchWaiting` must re-scope detached stream lookups to the morphed
-  //      replacement root and search `DOM.portalRoots(targetContainer)` so
-  //      `#comments` receives `["a", "b"]` when component 1 returns.
+  //   4. Because `Rendered` retains component 2's stream op until component 1
+  //      is rendered in full on return, `#comments` receives `["a", "b"]`.
   test.each(["new root", "portal", "same root"])(
     "deliver new stream rows sent while the parent is waiting for its destruction reply (%s)",
     (kind) => {

@@ -198,6 +198,9 @@ class Server {
           return [label + " in one render", withComponents(diff, c)];
         }
         this.first = [label + " remove", this.render(from), this.listed()];
+        // Split moves remove the card in one diff and reinsert it in the next;
+        // DOM-only stream comments are only guaranteed across single-diff moves.
+        group.forEach((cid) => this.comments.delete(cid));
         place.cards.push(...group);
         return [label + " insert", this.render(place)];
       }
@@ -274,6 +277,7 @@ class Server {
           this.renderBoard(other!),
           this.listed(),
         ];
+        moved.cards.forEach((cid) => this.comments.delete(cid));
         board.columns.push(moved);
         return [
           `add ${name(moved)} to board-${board.cid}`,
@@ -573,7 +577,6 @@ const run = async (seed: number) => {
   while (queue.length) await deliver();
 
   if (
-    view.pendingRemoval.size ||
     view.destroyReports.size ||
     view.clone ||
     root.querySelector("[data-phx-ref-lock]")

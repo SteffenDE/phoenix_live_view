@@ -17,8 +17,9 @@ import DOM from "./dom";
 import type View from "./view";
 
 /**
- * A copy of the DOM of a view without any locks. It exists while a lock or a detached
- * component has updates waiting. Diffs are applied to the copy first, then the page is patched from it.
+ * A copy of the DOM of a view without any locks. It exists while a lock or a parked
+ * child LiveView has updates waiting. Diffs are applied to the copy first, then the
+ * page is patched from it.
  */
 export default class ViewClone {
   readonly el: Element;
@@ -36,29 +37,12 @@ export default class ViewClone {
   private origins = new WeakMap<Node, Node>();
   private keys: Set<string> | null = null;
   private portalRootsCache: DocumentFragment[] | null = null;
-  // Inert counterparts of components waiting for a destruction reply.
-  readonly pendingRemoval = new Map<number, Element>();
 
   constructor(private view: View) {
     // Nothing runs or loads in this document.
     const doc = document.implementation.createHTMLDocument("");
     this.el = doc.importNode(view.el, true);
     this.linkAll(this.el, view.el);
-    // A removed component can contain other ones. Copy them together.
-    const waiting = new Set(view.pendingRemoval.values());
-    waiting.forEach((el) => {
-      for (let up = el.parentElement; up; up = up.parentElement) {
-        if (waiting.has(up)) return;
-      }
-      const copy = doc.importNode(el, true);
-      this.linkAll(copy, el);
-      // clean() only looks at descendants
-      const tree = doc.createDocumentFragment();
-      tree.append(copy);
-      this.clean(tree);
-      copy.remove();
-      view.indexComponents([copy], this.pendingRemoval);
-    });
     doc.body.appendChild(this.el);
 
     // Nested LiveViews update themselves.
@@ -175,32 +159,25 @@ export default class ViewClone {
     return key !== null && this.keys.has(key);
   }
 
-  // Reuse a live element if its copy is awaiting a possible reinsertion.
-  holdRemoved(el: Element) {
-    const cid = this.view.componentID(el);
-    if (
-      cid === null ||
-      el.getAttribute(PHX_VIEW_REF) !== this.view.id ||
-      !this.pendingRemoval.has(cid)
-    )
-      return false;
-    // A ref from the removed placement must still receive its acknowledgement,
-    // but it must not block patches if the element returns.
-    const expire = (node: Element) =>
-      DOM.putPrivate(node, "expiredLock", node.getAttribute(PHX_REF_LOCK));
-    if (DOM.isLocked(el)) expire(el);
-    DOM.all(el, `[${PHX_REF_LOCK}]`, expire);
-    this.view.pendingRemoval.set(cid, el);
-    DOM.all(
-      el,
-      `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`,
-      (child) => {
-        const nested = this.view.componentID(child)!;
-        if (this.pendingRemoval.has(nested))
-          this.view.pendingRemoval.set(nested, child);
-      },
-    );
-    return true;
+  /**
+   * Prune visited nodes that did not survive into the copy or its portals
+   * in one O(V) pass after all moves and claims have settled.
+   */
+  pruneVisited() {
+    if (this.visited.size === 0) return;
+    let portalFragments: Set<Node> | null = null;
+    for (const v of this.visited) {
+      if (v.isConnected) continue;
+      if (!portalFragments) {
+        portalFragments = new Set<Node>();
+        for (const root of this.roots()) {
+          if (root instanceof DocumentFragment) portalFragments.add(root);
+        }
+      }
+      if (!portalFragments.has(v.getRootNode())) {
+        this.visited.delete(v);
+      }
+    }
   }
 
   /**
@@ -216,7 +193,6 @@ export default class ViewClone {
       return true;
     }
     const isFading = !isInside && el.hasAttribute(this.view.binding("remove"));
-    if (!isFading && this.holdRemoved(el)) return true;
     DOM.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
       if (
         el.contains(child) &&

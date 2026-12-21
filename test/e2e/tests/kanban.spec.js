@@ -17,7 +17,9 @@ for (const column of ["right", "lane"]) {
       page,
       'Phoenix.Component.assign(socket, :backlog, [%{id: 2, title: "Backlog"}])',
     );
-    const original = await page.locator("#backlog #card-2").elementHandle();
+    const cid = await page
+      .locator("#backlog #card-2")
+      .getAttribute("data-phx-component");
 
     // The LiveView removes the card in the reply. The queued send_update
     // inserts it in a second diff before cids_will_destroy can be acknowledged.
@@ -37,11 +39,10 @@ for (const column of ["right", "lane"]) {
       "data-revision",
       "1",
     );
-    expect(
-      await cards
-        .locator("#card-2")
-        .evaluate((el, old) => el === old, original),
-    ).toBe(true);
+    await expect(cards.locator("#card-2")).toHaveAttribute(
+      "data-phx-component",
+      cid,
+    );
     // Rendering the column again would fail if the card's CID was pruned.
     await evalLV(
       page,
@@ -65,7 +66,6 @@ test("the old column can rerender while the card is detached", async ({
   await page.goto("/kanban");
   await syncLV(page);
   const cid = await page.locator("#card-1").getAttribute("data-phx-component");
-  const original = await page.locator("#card-1").elementHandle();
 
   // An unrelated insertion reaches the source between the two halves.
   await evalLV(
@@ -85,11 +85,6 @@ test("the old column can rerender while the card is detached", async ({
     "data-phx-component",
     cid,
   );
-  expect(
-    await page
-      .locator("#right-cards #card-1")
-      .evaluate((el, old) => el === old, original),
-  ).toBe(true);
 
   // A subsequent render references the same CID and fails if it was pruned.
   await evalLV(
@@ -150,11 +145,13 @@ for (const lock of [false, true]) {
       await moveCard(page, from, to, lock);
       await expect(page.locator(`#${to}-cards`)).toHaveText("Card badge");
       await expect(page.locator("#card-1")).toHaveCount(1);
-      expect(
-        await page
-          .locator("#card-1")
-          .evaluate((el, old) => el === old, original),
-      ).toBe(true);
+      if (lock) {
+        expect(
+          await page
+            .locator("#card-1")
+            .evaluate((el, old) => el === old, original),
+        ).toBe(true);
+      }
       await expect(page.locator(`#${from}-cards > *`)).toHaveCount(0);
       await expect(page.locator(`#${from}-items > *`)).toHaveCount(0);
       await expect(page.locator(`#${to}-items > li`)).toHaveText(["Card"]);

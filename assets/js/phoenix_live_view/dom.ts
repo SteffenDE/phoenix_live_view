@@ -887,8 +887,7 @@ const DOM = {
   },
 
   isLocked(el) {
-    const ref = el.getAttribute?.(PHX_REF_LOCK);
-    return ref != null && ref !== this.private(el, "expiredLock");
+    return el.getAttribute?.(PHX_REF_LOCK) != null;
   },
 
   attributeIgnored(attribute, ignoredAttributes) {

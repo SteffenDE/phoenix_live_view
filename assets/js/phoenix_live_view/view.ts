@@ -133,8 +133,6 @@ export default class View {
   private destroyReports: Map<number, symbol>;
   // CIDs currently in the cids_will_destroy -> cids_destroyed handshake.
   private destroyingCIDs: Set<number>;
-  /** Live components removed by a diff, until cids_will_destroy replies. */
-  readonly pendingRemoval = new Map<number, Element>();
 
   constructor(
     el: Element,
@@ -274,7 +272,7 @@ export default class View {
   }
 
   destroy(callback = function () {}) {
-    this.clearPendingRemovals();
+    this.clearDestroyReports();
     JS.dropFocus(this);
     this.destroyAllChildren();
     this.destroyPortalElements();
@@ -533,7 +531,7 @@ export default class View {
   }
 
   dropPendingRefs() {
-    this.clearPendingRemovals();
+    this.clearDestroyReports();
     const parked = Array.from(this.clone?.parked.values() || []);
     this.clone = null;
     this.destroyElements(parked, false);
@@ -1005,17 +1003,10 @@ export default class View {
     const componentOnly = this.rendered!.isComponentOnlyDiff(diff);
     const diffCIDs = this.rendered!.componentCIDs(diff);
 
-    // A component may receive edits while waiting for a destination, and a
-    // child LiveView may receive diffs while parked behind a parent's lock
-    // (`!this.el.isConnected`). Patch an inert copy so hooks and child joins
-    // only run once the element is back on the page (N20/H3).
-    if (
-      !this.clone &&
-      (this.hasLocks() ||
-        !this.el.isConnected ||
-        (this.pendingRemoval.size &&
-          diffCIDs.some((cid) => this.pendingRemoval.has(cid))))
-    )
+    // While a lock is active or a child LiveView is parked behind a parent's
+    // lock (`!this.el.isConnected`), patch an inert copy first so hooks and
+    // child joins only run once the element is back on the page (N20/H3).
+    if (!this.clone && (this.hasLocks() || !this.el.isConnected))
       this.clone = new ViewClone(this);
     if (this.clone && (this.clone.needsPatch || !isEmpty(diff))) {
       if (!isEmpty(diff)) {
@@ -1092,21 +1083,14 @@ export default class View {
       });
     }
     const discarded = places.finish();
-    const delayed: Element[] = [],
-      immediate: Element[] = [];
-    const liveCIDs =
-      discarded.length >= 2 ? this.collectLiveCIDs(null) : undefined;
-    for (const el of discarded)
-      (this.canWait(el, null, liveCIDs) ? delayed : immediate).push(el);
-    this.indexComponents(delayed, this.pendingRemoval);
-    const toDestroy = new Set(this.componentIDsIn(delayed));
-    if (places.unmounted.length > 0) {
-      this.componentIDsIn(places.unmounted, true).forEach((cid) =>
-        toDestroy.add(cid),
-      );
+    this.destroyElements(discarded, false);
+    const toDestroy =
+      places.unmounted.length > 0
+        ? [...discarded, ...places.unmounted]
+        : discarded;
+    if (toDestroy.length > 0) {
+      this.maybePushComponentsDestroyed(this.componentIDsIn(toDestroy, true));
     }
-    this.maybePushComponentsDestroyed(Array.from(toDestroy));
-    this.destroyElements(immediate);
     this.removeUnusedPortals(true);
     this.resetHiddenComponents(diff);
     if (!isEmpty(diff)) {
@@ -1126,18 +1110,12 @@ export default class View {
     return (
       DOM.all(document, selector).some(
         (el) => el !== this.el && this.ownsElement(el),
-      ) || this.parkedElements(selector, true).length > 0
+      ) || this.parkedElements(selector).length > 0
     );
   }
 
-  // Ref releases also reach pending removals. CID liveness deliberately
-  // excludes them, otherwise they could keep themselves alive forever.
-  private parkedElements(
-    selector: string,
-    includePending = false,
-  ): Array<Element> {
+  private parkedElements(selector: string): Array<Element> {
     const roots = Array.from(this.clone?.parked.values() || []);
-    if (includePending) roots.push(...this.pendingRemoval.values());
     return roots.flatMap((el) =>
       (el.matches(selector) ? [el] : []).concat(DOM.all(el, selector)),
     );
@@ -1172,14 +1150,7 @@ export default class View {
       const [html, streams] = this.renderContainer(diff, "update");
       perform(html, streams, null);
     }
-    if (componentOnly) this.patchWaiting(diff, places, clone);
     const discarded = places.finish();
-    const cloneCIDs =
-      discarded.length >= 2 ? this.collectLiveCIDs(clone) : undefined;
-    this.indexComponents(
-      discarded.filter((el) => this.canWait(el, clone, cloneCIDs)),
-      clone.pendingRemoval,
-    );
     removed.push(...discarded);
     // Include portal template contents: a portal removed before its locked
     // source unlocks only ever existed inside the copy.
@@ -1190,36 +1161,16 @@ export default class View {
     // They can still be visible in a locked element, but must be rendered
     // completely if the server adds them back.
     const presentInClone =
-      cloneCIDs || (cids.length >= 2 ? this.collectLiveCIDs(clone) : undefined);
+      cids.length >= 2
+        ? this.collectCIDs(clone.all(this.componentSelector()))
+        : undefined;
     cids
       .filter((cid) =>
         presentInClone ? !presentInClone.has(cid) : !clone.findComponent(cid),
       )
       .forEach((cid) => this.rendered!.resetRender(cid));
-    this.maybePushComponentsDestroyed(
-      cids.filter((cid) => !clone.pendingRemoval.has(cid)),
-    );
-    // Prune visited nodes that did not survive into the copy, its portals, or
-    // pendingRemoval in one O(V) pass after all moves/claims have settled
-    // (fixes both Codex R3 #1 dropped deferred edits and Claude R3-3 O(D*V)).
-    if (clone.visited.size > 0) {
-      let detachedRoots: Set<Node> | null = null;
-      for (const v of clone.visited) {
-        if (v.isConnected) continue;
-        if (!detachedRoots) {
-          detachedRoots = new Set<Node>();
-          for (const root of clone.roots()) {
-            if (root instanceof DocumentFragment) detachedRoots.add(root);
-          }
-          for (const el of clone.pendingRemoval.values()) {
-            detachedRoots.add(el.getRootNode());
-          }
-        }
-        if (!detachedRoots.has(v.getRootNode())) {
-          clone.visited.delete(v);
-        }
-      }
-    }
+    this.maybePushComponentsDestroyed(cids);
+    clone.pruneVisited();
   }
 
   // Patch the page from the copy, except for locked elements.
@@ -1229,16 +1180,6 @@ export default class View {
     if (!this.el.isConnected) return false;
     const clone = this.clone!;
     clone.needsPatch = false;
-    // A component may be back in the copy before its destination unlocks.
-    if (this.pendingRemoval.size > 0) {
-      const cloneCIDs =
-        this.pendingRemoval.size >= 2 ? this.collectLiveCIDs(clone) : null;
-      this.pendingRemoval.forEach((el, cid) => {
-        if (cloneCIDs ? !cloneCIDs.has(cid) : !clone.findComponent(cid)) return;
-        this.pendingRemoval.delete(cid);
-        clone.parked.set(ViewClone.keyOf(el)!, el);
-      });
-    }
     const patch = new DOMPatch(this, this.el, clone.el, new Set(), null, {
       isFromClone: true,
     });
@@ -1253,21 +1194,10 @@ export default class View {
     );
     if (unused.length) {
       unused.forEach(([key]) => clone.parked.delete(key));
-      const els = unused.map(([, el]) => el);
-      this.destroyElements(els.filter((el) => !clone.holdRemoved(el)));
+      this.destroyElements(unused.map(([, el]) => el));
     }
-    // Only report once the live component and its copy are both gone.
-    const waiting = new Set([
-      ...clone.pendingRemoval.keys(),
-      ...this.pendingRemoval.keys(),
-    ]);
-    this.maybePushComponentsDestroyed(
-      [...waiting].filter((cid) => !this.destroyReports.has(cid)),
-    );
     this.removeUnusedPortals(true);
-    // A component may have missed an update before it was removed.
-    // Keep its latest copy until it returns or destruction is confirmed.
-    if (!isLocked && clone.pendingRemoval.size === 0) this.clone = null;
+    if (!isLocked) this.clone = null;
     // Any child LiveView that was parked while its host waited behind a lock
     // is now back in the document; flush its deferred copy top-down so hooks
     // mount on connected DOM and newly added nested LiveViews join.
@@ -1289,21 +1219,17 @@ export default class View {
     elements: Array<Element>,
     includePortals = false,
   ): Array<number> {
-    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    const selector = this.componentSelector();
     const cids = new Set<number>();
     const collectFrom = (root: Element | DocumentFragment) => {
       if (
         root instanceof Element &&
         root.getAttribute(PHX_VIEW_REF) === this.id
       ) {
-        const cid = this.componentID(root);
-        if (isCid(cid)) cids.add(cid as number);
+        this.collectCIDs([root], cids);
       }
       if (root.firstElementChild) {
-        for (const child of DOM.all(root, selector)) {
-          const cid = this.componentID(child);
-          if (isCid(cid)) cids.add(cid as number);
-        }
+        this.collectCIDs(DOM.all(root, selector), cids);
       }
     };
     for (const el of elements) {
@@ -1752,7 +1678,7 @@ export default class View {
   }
 
   onClose(reason) {
-    this.clearPendingRemovals();
+    this.clearDestroyReports();
     if (this.isDestroyed()) {
       return;
     }
@@ -1957,12 +1883,12 @@ export default class View {
     const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
     const views = this.liveSocket.views();
     const viewsWithClone = views.filter((view) => view.clone);
-    // A hook can also push from a removed component before a copy exists, or
-    // from inside a child LiveView parked behind a parent's lock.
+    // A hook can also push from inside an element parked behind a lock or a
+    // child LiveView parked behind a parent's lock.
     let els = DOM.all(document, selector).concat(
       views.flatMap((view) =>
         view
-          .parkedElements(selector, true)
+          .parkedElements(selector)
           .concat(view.el.isConnected ? [] : DOM.all(view.el, selector)),
       ),
     );
@@ -2129,9 +2055,6 @@ export default class View {
   resetComponentRenders(elements: Element[]) {
     for (const cid of this.componentIDsIn(elements)) {
       this.rendered?.resetRender(cid);
-      // A fading live component is not parked for reuse; drop any copy in
-      // clone.pendingRemoval so a re-insert before the fade ends mounts fresh.
-      this.clone?.pendingRemoval.delete(cid);
     }
   }
 
@@ -3152,90 +3075,27 @@ export default class View {
       }, Object.create(null));
   }
 
-  // Component-only updates can arrive while a component is detached. In
-  // particular, apply each stream operation before the next diff replaces it.
-  private patchWaiting(diff, places: ComponentPlaces, clone: ViewClone) {
-    const waiting = clone.pendingRemoval;
-    if (!waiting.size) return;
-    for (const cid of this.rendered!.componentCIDs(diff)) {
-      const target = waiting.get(cid);
-      if (
-        !target ||
-        target.isConnected ||
-        isEmpty(this.rendered!.getComponent(diff, cid))
-      )
-        continue;
-      const { buffer, streams } = this.rendered!.componentToString(cid);
-      const patch = new DOMPatch(this, target, buffer, streams, null, {
-        places,
-        clone,
-      });
-      patch.perform(false);
-      // Index any newly rendered child components inside the waiting parent
-      // (using waiting.get(cid) in case morphdom replaced the detached root
-      // tag) so they are tracked and destroyed together if the parent never
-      // returns (Codex R3 #2).
-      this.indexComponents([waiting.get(cid)!], waiting);
-    }
+  private componentSelector(cid?: number): string {
+    return cid !== undefined
+      ? `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}="${cid}"]`
+      : `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
   }
 
-  // Keep the existing teardown timing for replacements, nested views and
-  // portals. Their lifetimes extend beyond this single component subtree.
-  private canWait(
-    el: Element,
-    clone: ViewClone | null,
-    presentCIDs?: Set<number>,
-  ) {
-    const cid = this.componentID(el)!;
-    const isPresent = presentCIDs
-      ? presentCIDs.has(cid)
-      : !!(clone ? clone.findComponent(cid) : DOM.findComponent(this.id, cid));
-    return (
-      !isPresent &&
-      (!el.firstElementChild ||
-        !el.querySelector(`${PHX_VIEW_SELECTOR}, template[${PHX_PORTAL}]`))
-    );
-  }
-
-  indexComponents(roots: Element[], components: Map<number, Element>) {
-    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
-    for (const root of roots) {
-      components.set(this.componentID(root)!, root);
-      if (root.firstElementChild) {
-        for (const el of DOM.all(root, selector)) {
-          components.set(this.componentID(el)!, el);
-        }
-      }
-    }
-  }
-
-  // Single-pass CID collection for batch checks (avoids O(N^2) full-document
-  // queries when deleting hundreds/thousands of streamed components at once).
-  private collectLiveCIDs(clone: ViewClone | null): Set<number> {
-    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
-    const els = clone ? clone.all(selector) : DOM.all(document, selector);
-    const cids = new Set<number>();
+  private collectCIDs(els: Element[], into = new Set<number>()): Set<number> {
     for (const el of els) {
       const cid = this.componentID(el);
-      if (cid !== null) cids.add(cid);
+      if (cid !== null) into.add(cid);
     }
-    return cids;
+    return into;
   }
 
   private collectPresentCIDs(): Set<number> {
-    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
-    const cids = new Set<number>();
-    const addFrom = (els: Element[]) => {
-      for (const el of els) {
-        const cid = this.componentID(el);
-        if (cid !== null) cids.add(cid);
-      }
-    };
-    addFrom(DOM.all(document, selector));
-    if (this.clone) addFrom(this.clone.all(selector));
-    else if (!this.el.isConnected) addFrom(DOM.all(this.el, selector));
-    addFrom(this.parkedElements(selector));
-    return cids;
+    const selector = this.componentSelector();
+    const cids = this.collectCIDs(DOM.all(document, selector));
+    if (this.clone) this.collectCIDs(this.clone.all(selector), cids);
+    else if (!this.el.isConnected)
+      this.collectCIDs(DOM.all(this.el, selector), cids);
+    return this.collectCIDs(this.parkedElements(selector), cids);
   }
 
   // On the server, rendering a component clears its deletion mark (diff.ex),
@@ -3305,36 +3165,21 @@ export default class View {
     }
   }
 
-  // An old reply must not collect the same component on a subsequent removal.
-  reclaimComponent(pending: Map<number, Element>, cid: number) {
-    if (pending.delete(cid)) {
-      this.destroyReports.delete(cid);
-      this.destroyingCIDs.delete(cid);
-    }
-  }
-
-  private clearPendingRemovals() {
+  private clearDestroyReports() {
     this.destroyReports.clear();
     this.destroyingCIDs.clear();
-    this.clone?.pendingRemoval.clear();
-    const removed = Array.from(this.pendingRemoval.values()).filter(
-      (el) => !el.parentElement,
-    );
-    this.pendingRemoval.clear();
-    this.destroyElements(removed, false);
   }
 
   // A component can wait in the copy until a lock is released, or sit inside
   // a parked child LiveView before its first diff creates a copy (R2-3).
   private hasComponent(cid: number): boolean {
-    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}="${cid}"]`;
     return !!(
       DOM.findComponent(this.id, cid) ||
       this.clone?.findComponent(cid) ||
       (!this.clone &&
         !this.el.isConnected &&
         DOM.findComponent(this.id, cid, this.el)) ||
-      this.parkedElements(selector).length
+      this.parkedElements(this.componentSelector(cid)).length
     );
   }
 
@@ -3372,18 +3217,6 @@ export default class View {
         willDestroyCIDs.filter((cid) => {
           if (this.destroyReports.get(cid) !== report) return false;
           this.destroyReports.delete(cid);
-          if (
-            this.clone?.pendingRemoval.delete(cid) &&
-            this.clone.pendingRemoval.size === 0 &&
-            !this.hasLocks() &&
-            this.el.isConnected
-          )
-            this.clone = null;
-          const el = this.pendingRemoval.get(cid);
-          if (el) {
-            this.pendingRemoval.delete(cid);
-            if (!el.isConnected) this.destroyElements([el], false);
-          }
           return true;
         });
 
