@@ -231,11 +231,12 @@ export default class DOMPatch {
       walkPortals(root);
     };
 
-    // Only cancel pending removals that were queued during THIS patch (whose
-    // transitions have not started yet). An element already fading from an
-    // earlier diff may be running JS.hide(), so we must not reuse it.
+    // Only elements whose `phx-remove` transition has already started carry
+    // the `"fading"` marker (set in `transitionPendingRemoves`). Elements
+    // queued earlier in THIS diff have not started fading yet and can still be
+    // reclaimed and canceled.
     const isAlreadyFading = (el: Element): boolean =>
-      !!DOM.private(el, "pendingRemove") && !this.pendingRemoves.includes(el);
+      !!DOM.private(el, "fading");
 
     const cancelPendingRemove = (el: Element) => {
       const idx = this.pendingRemoves.indexOf(el);
@@ -1141,9 +1142,11 @@ export default class DOMPatch {
   private transitionPendingRemoves() {
     const { pendingRemoves, liveSocket } = this;
     if (pendingRemoves.length > 0) {
-      // Reset change-tracking for components inside fading rows: because
-      // already-fading elements are not reused, a re-insert before the fade
-      // ends must render full HTML rather than a `data-phx-skip` shell (R2-2).
+      // Mark rows as actively fading and reset change-tracking for components
+      // inside them: because already-fading elements are not reused, a
+      // re-insert before the fade ends must render full HTML rather than a
+      // `data-phx-skip` shell (R2-2).
+      pendingRemoves.forEach((el) => DOM.putPrivate(el, "fading", true));
       this.view.resetComponentRenders(pendingRemoves);
       liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
         // A row reused by a later diff while fading out has its `"pendingRemove"`
@@ -1153,6 +1156,7 @@ export default class DOMPatch {
           DOM.private(el, "pendingRemove"),
         );
         stillRemoving.forEach((el) => {
+          DOM.deletePrivate(el, "fading");
           this.destroyChildViews(el);
           el.remove();
         });
