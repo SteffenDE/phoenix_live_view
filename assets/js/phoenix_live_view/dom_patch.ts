@@ -742,8 +742,10 @@ export default class DOMPatch {
         if (!frag) return;
         const firstInserted = frag.firstElementChild;
         liveContainer.insertBefore(frag, anchor);
-        for (let j = fragAdded.length - 1; j >= 0; j--) {
-          notifyAddedTree(fragAdded[j]);
+        if (liveContainer.isConnected) {
+          for (let j = fragAdded.length - 1; j >= 0; j--) {
+            notifyAddedTree(fragAdded[j]);
+          }
         }
         if (firstInserted) anchor = firstInserted;
         frag = null;
@@ -1080,42 +1082,79 @@ export default class DOMPatch {
   }
 
   private findLiveElement(id: string, root: Element): Element | null {
-    if (!root.isConnected) {
-      if (root.id === id) return root;
-      return root.querySelector(`#${CSS.escape(id)}`);
-    }
-    const byId = document.getElementById(id);
-    if (!byId || !this.view.ownsElement(byId)) return null;
+    const selector = `#${CSS.escape(id)}`;
+    const findInRoot = (el: Element): Element | null =>
+      el.id === id ? el : el.querySelector(selector);
+    const isActiveLock = (lock: Element): boolean =>
+      !!DOM.private(lock, PHX_REF_LOCK) &&
+      (this.undoRef === null ||
+        !new ElementRef(lock).isLockUndoneBy(this.undoRef));
     // On `main`, locked elements defer updates into a private clone stored on
     // the outermost locked ancestor. Route stream ops targeting a container
     // inside a locked ancestor into that clone so they don't bypass the lock.
-    let target: Element = byId;
-    while (true) {
-      let outermostLock: Element | null = null;
-      for (
-        let lock = target.closest(`[${PHX_REF_LOCK}]`);
-        lock;
-        lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`) || null
-      ) {
-        if (target === byId && !this.view.ownsElement(lock)) break;
-        if (
-          this.undoRef !== null &&
-          new ElementRef(lock).isLockUndoneBy(this.undoRef)
+    const descendLocks = (
+      start: Element,
+      checkOwnership: boolean,
+    ): Element | null => {
+      let target: Element = start;
+      while (true) {
+        let outermostLock: Element | null = null;
+        for (
+          let lock = target.closest(`[${PHX_REF_LOCK}]`);
+          lock;
+          lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`) || null
         ) {
-          continue;
+          if (
+            checkOwnership &&
+            target === start &&
+            !this.view.ownsElement(lock)
+          )
+            break;
+          if (isActiveLock(lock)) {
+            outermostLock = lock;
+          }
         }
-        if (DOM.private(lock, PHX_REF_LOCK)) {
-          outermostLock = lock;
-        }
+        if (!outermostLock) break;
+        const clone: Element = DOM.private(outermostLock, PHX_REF_LOCK);
+        const inClone = findInRoot(clone);
+        if (!inClone) return null;
+        target = inClone;
       }
-      if (!outermostLock) break;
-      const clone: Element = DOM.private(outermostLock, PHX_REF_LOCK);
-      const inClone =
-        clone.id === id ? clone : clone.querySelector(`#${CSS.escape(id)}`);
-      if (!inClone) return null;
-      target = inClone;
+      return target;
+    };
+    const searchClones = (
+      scope: Element,
+      checkOwnership: boolean,
+    ): Element | null => {
+      const locks = (scope.hasAttribute(PHX_REF_LOCK) ? [scope] : []).concat(
+        DOM.all(scope, `[${PHX_REF_LOCK}]`),
+      );
+      for (const lock of locks) {
+        if (
+          (checkOwnership && !this.view.ownsElement(lock)) ||
+          !isActiveLock(lock)
+        )
+          continue;
+        const clone: Element = DOM.private(lock, PHX_REF_LOCK);
+        const inClone = findInRoot(clone);
+        if (inClone) return descendLocks(inClone, false);
+        const nested = searchClones(clone, false);
+        if (nested) return nested;
+      }
+      return null;
+    };
+
+    if (!root.isConnected) {
+      const inRoot = findInRoot(root);
+      return inRoot ? descendLocks(inRoot, false) : null;
     }
-    return target;
+    const byId = document.getElementById(id);
+    if (byId && this.view.ownsElement(byId)) {
+      return descendLocks(byId, true);
+    }
+    // A brand-new stream container rendered inside a locked ancestor only
+    // exists inside that ancestor's private lock clone until unlock (Codex R4 #1).
+    return searchClones(root, true);
   }
 
   // Reorder a child within its parent. When supported, use the atomic
