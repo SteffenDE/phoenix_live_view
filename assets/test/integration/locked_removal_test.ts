@@ -339,3 +339,99 @@ describe("children referenced inside ignored regions", () => {
     expect(deleted).toEqual([1]);
   });
 });
+
+describe("leaving an ignored region", () => {
+  let socket: LiveSocket;
+  let view: any;
+  let calls: { event: string; cids: number[]; resolve: (value: any) => void }[];
+  const by = (id: string) => document.getElementById(id);
+  const update = (diff: object) => view.update(diff, []);
+  const flush = async () => {
+    for (const call of calls) {
+      call.resolve({ type: "ok", resp: { cids: call.cids } });
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    return calls
+      .filter((c) => c.event === "cids_destroyed")
+      .flatMap((c) => c.cids);
+  };
+
+  beforeEach(() => {
+    socket = new LiveSocket("/live", Socket);
+    const el = rootContainer("");
+    el.setAttribute("data-phx-session", "session");
+    view = simulateJoinedView(el, socket);
+    calls = [];
+    view.pushWithReply = (_ref: any, event: string, { cids }: any) =>
+      new Promise((resolve) => calls.push({ event, cids, resolve }));
+    update({
+      0: 1,
+      1: "",
+      2: "0",
+      s: [
+        '<section id="from">',
+        '</section><div id="slot" phx-update="ignore">',
+        '</div><span id="tick">',
+        "</span>",
+      ],
+      c: { 1: { 0: "42", r: 1, s: ['<div id="counter">', "</div>"] } },
+    });
+    expect(by("counter")?.textContent).toBe("42");
+  });
+
+  afterEach(() => {
+    socket.destroyAllViews();
+    document.body.innerHTML = "";
+  });
+
+  // Imagine a LiveComponent displaying 42 that moves into a pre-existing
+  // `phx-update="ignore"` container (dropping its DOM element while staying
+  // referenced in `Rendered`), survives 0, 1, or 2 unrelated updates, and then
+  // moves back unchanged into `#from`. Renewing `resetRender(cid)` while
+  // hidden ensures it renders "42" in full rather than an empty `data-phx-skip`.
+  test.each([0, 1, 2])(
+    "returning an unchanged component after %i unrelated updates",
+    async (ticks) => {
+      update({ 0: "", 1: 1 });
+      expect(by("counter")).toBeNull();
+      for (let i = 1; i <= ticks; i++) update({ 2: String(i) });
+      expect(calls).toEqual([]);
+      update({ 0: 1, 1: "" });
+      expect(by("counter")?.textContent).toBe("42");
+      expect(by("counter")?.hasAttribute("data-phx-skip")).toBe(false);
+      expect(calls).toEqual([]);
+    },
+  );
+
+  // Removing the final server reference from `phx-update="ignore"` has no
+  // corresponding DOM discard; re-evaluating `ignoredRemovals` on subsequent
+  // updates ensures the CID is reported and pruned on the server.
+  test.each(["normal", "locked", "in-flight"])(
+    "the last reference is removed from ignore (%s)",
+    async (mode) => {
+      if (mode === "locked") {
+        const ref = view.putRef(
+          [{ el: by("from"), lock: true, loading: true }],
+          "event",
+          "click",
+        )[0];
+        update({ 0: "", 1: 1 });
+        view.undoRefs(ref, "event");
+      } else if (mode === "in-flight") {
+        update({ 0: "" });
+        expect(calls[0].event).toBe("cids_will_destroy");
+        update({ 1: 1 });
+        expect(await flush()).toEqual([]);
+        calls = [];
+      } else {
+        update({ 0: "", 1: 1 });
+      }
+      expect(by("counter")).toBeNull();
+      update({ 2: "1" });
+      expect(calls).toEqual([]);
+      update({ 1: "" });
+      expect(await flush()).toEqual([1]);
+      expect(view.rendered.get().c[1]).toBeUndefined();
+    },
+  );
+});

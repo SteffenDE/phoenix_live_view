@@ -599,7 +599,10 @@ export default class DOMPatch {
             (fromEl.form && fromEl.form.isSameNode(externalFormTriggered))
           ) {
             const isIgnored = DOM.isIgnored(fromEl, phxUpdate);
-            if (isIgnored) ignoredContainers.add(fromEl);
+            if (isIgnored) {
+              ignoredContainers.add(fromEl);
+              this.view.noteIgnoredContent(toEl);
+            }
             this.trackBeforeUpdated(fromEl, toEl);
             DOM.mergeAttrs(fromEl, toEl, {
               isIgnored,

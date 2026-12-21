@@ -134,6 +134,11 @@ export default class View {
   private destroyReports: Map<number, symbol>;
   // CIDs currently in the cids_will_destroy -> cids_destroyed handshake.
   private destroyingCIDs: Set<number>;
+  // CIDs whose DOM elements were removed, but whose references stayed alive
+  // inside `phx-update="ignore"`. Their final removal has no DOM discard.
+  private ignoredRemovals = new Set<number>();
+  // True once any ignored patch in this view skipped a component or portal.
+  private skippedComponents = false;
 
   constructor(
     el: Element,
@@ -1033,6 +1038,19 @@ export default class View {
     const prevDestroying = new Set(this.destroyingCIDs);
     const componentOnly = this.rendered!.isComponentOnlyDiff(diff);
     const diffCIDs = this.rendered!.componentCIDs(diff);
+    const prevIgnored = this.ignoredRemovals.size
+      ? [...this.ignoredRemovals]
+      : null;
+    const finishRemovals = () => {
+      if (isEmpty(diff)) return;
+      this.reReportAbsentDiffCIDs(diff, diffCIDs, prevReports, prevDestroying);
+      if (prevIgnored) {
+        const retry = prevIgnored.filter((cid) =>
+          this.ignoredRemovals.delete(cid),
+        );
+        if (retry.length) this.maybePushComponentsDestroyed(retry);
+      }
+    };
 
     // While a lock is active or a child LiveView is parked behind a parent's
     // lock (`!this.el.isConnected`), patch an inert copy first so hooks and
@@ -1045,14 +1063,7 @@ export default class View {
         this.resetHiddenComponents(diff);
       }
       if (this.patchFromClone()) this.joinNewChildren();
-      if (!isEmpty(diff)) {
-        this.reReportAbsentDiffCIDs(
-          diff,
-          diffCIDs,
-          prevReports,
-          prevDestroying,
-        );
-      }
+      finishRemovals();
       if (!deferEvents) this.liveSocket.dispatchEvents(events);
       return true;
     }
@@ -1124,9 +1135,7 @@ export default class View {
     }
     this.removeUnusedPortals(true);
     this.resetHiddenComponents(diff);
-    if (!isEmpty(diff)) {
-      this.reReportAbsentDiffCIDs(diff, diffCIDs, prevReports, prevDestroying);
-    }
+    finishRemovals();
 
     if (!deferEvents) this.liveSocket.dispatchEvents(events);
     if (phxChildrenAdded) {
@@ -3244,6 +3253,8 @@ export default class View {
   private clearDestroyReports() {
     this.destroyReports.clear();
     this.destroyingCIDs.clear();
+    this.ignoredRemovals.clear();
+    this.skippedComponents = false;
   }
 
   // A component can wait in the copy until a lock is released, or sit inside
@@ -3303,6 +3314,16 @@ export default class View {
     return all.size === cids.length ? cids : Array.from(all);
   }
 
+  // Most ignored elements only contain client-side content. Remember if
+  // this view ever skipped a component or a portal inside one of them.
+  noteIgnoredContent(toEl: Element) {
+    if (!this.skippedComponents && toEl.firstElementChild) {
+      this.skippedComponents = !!toEl.querySelector(
+        `[${PHX_COMPONENT}],template[${PHX_PORTAL}]`,
+      );
+    }
+  }
+
   // An ignored region can reference a CID in `Rendered` without ever mounting
   // its element. Recheck on confirmation in case placement moved during the
   // `cids_will_destroy` handshake.
@@ -3310,7 +3331,7 @@ export default class View {
     cids: number[],
     present: Set<number> | null,
   ): number[] {
-    if (!cids.length) return cids;
+    if (!cids.length || !this.skippedComponents) return cids;
     const selector = `[${this.binding(PHX_UPDATE)}="ignore"],[data-phx-update="ignore"]`;
     const roots = this.clone
       ? this.clone.roots()
@@ -3329,7 +3350,15 @@ export default class View {
     const referenced = new Set(
       this.withRenderedChildren([...active], undefined, true),
     );
-    return cids.filter((cid) => !referenced.has(cid));
+    return cids.filter((cid) => {
+      if (!referenced.has(cid)) return true;
+      // The next render might place this component back on the page. A skip
+      // marker has no existing element to reuse, and rendering consumes the
+      // reset, so renew it on every patch while the reference stays hidden.
+      this.rendered!.resetRender(cid);
+      this.ignoredRemovals.add(cid);
+      return false;
+    });
   }
 
   maybePushComponentsDestroyed(destroyedCIDs) {
@@ -3366,6 +3395,7 @@ export default class View {
       willDestroyCIDs.forEach((cid) => {
         this.destroyReports.set(cid, report);
         this.destroyingCIDs.add(cid);
+        this.ignoredRemovals.delete(cid);
         this.clone?.waitingForRemoval.delete(cid);
       });
       // Return the cids that no later cids_will_destroy message reported again,
