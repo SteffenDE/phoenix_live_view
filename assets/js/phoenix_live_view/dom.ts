@@ -540,6 +540,9 @@ const DOM = {
   // Returns the element and the content of all portals in it, as selectors don't match
   // the content of a template.
   portalRoots(el: Element | DocumentFragment): (Element | DocumentFragment)[] {
+    if (el instanceof Element && DOM.isPortalTemplate(el)) {
+      return [el, ...DOM.portalRoots(el.content)];
+    }
     const portals = DOM.all(el, `template[${PHX_PORTAL}]`);
     return [
       el,

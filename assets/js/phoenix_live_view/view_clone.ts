@@ -210,7 +210,7 @@ export default class ViewClone {
   park(el: Element, isInside = false): boolean {
     // An element already fading from an earlier diff must finish its transition
     // rather than being parked/cut short when its ID is reinserted elsewhere (R2-5).
-    if (DOM.private(el, "removing") === this.view.id) return false;
+    if (DOM.private(el, "fading") === this.view.id) return false;
     if (this.has(el)) {
       this.parked.set(ViewClone.keyOf(el)!, el);
       return true;
@@ -271,7 +271,7 @@ export default class ViewClone {
     if (
       !existing ||
       existing.localName !== el.localName ||
-      DOM.private(existing, "removing") === this.view.id ||
+      DOM.private(existing, "fading") === this.view.id ||
       (existing.isConnected && !this.view.ownsElement(existing))
     ) {
       return null;

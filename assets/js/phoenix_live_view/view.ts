@@ -1003,6 +1003,7 @@ export default class View {
     const prevReports = new Map(this.destroyReports);
     const prevDestroying = new Set(this.destroyingCIDs);
     const componentOnly = this.rendered!.isComponentOnlyDiff(diff);
+    const diffCIDs = this.rendered!.componentCIDs(diff);
 
     // A component may receive edits while waiting for a destination, and a
     // child LiveView may receive diffs while parked behind a parent's lock
@@ -1013,9 +1014,7 @@ export default class View {
       (this.hasLocks() ||
         !this.el.isConnected ||
         (this.pendingRemoval.size &&
-          this.rendered!.componentCIDs(diff).some((cid) =>
-            this.pendingRemoval.has(cid),
-          )))
+          diffCIDs.some((cid) => this.pendingRemoval.has(cid))))
     )
       this.clone = new ViewClone(this);
     if (this.clone && (this.clone.needsPatch || !isEmpty(diff))) {
@@ -1025,7 +1024,12 @@ export default class View {
       }
       if (this.patchFromClone()) this.joinNewChildren();
       if (!isEmpty(diff)) {
-        this.reReportAbsentDiffCIDs(diff, prevReports, prevDestroying);
+        this.reReportAbsentDiffCIDs(
+          diff,
+          diffCIDs,
+          prevReports,
+          prevDestroying,
+        );
       }
       if (!deferEvents) this.liveSocket.dispatchEvents(events);
       return true;
@@ -1034,9 +1038,9 @@ export default class View {
     // When the diff only contains component diffs, then walk components
     // and patch only the parent component containers found in the diff.
     // Otherwise, patch entire LV container.
-    const changedCIDs = new Set(this.rendered!.componentCIDs(diff));
+    const changedCIDs = new Set(diffCIDs);
     const parentCids = componentOnly
-      ? DOM.findExistingParentCIDs(this.id, this.rendered!.componentCIDs(diff))
+      ? DOM.findExistingParentCIDs(this.id, diffCIDs)
       : null;
     // Share pending `phx-remove`, staged stream restorables, and deferred
     // discards across sibling component patches so a destination component
@@ -1049,12 +1053,7 @@ export default class View {
             deferredStreamDiscards: [],
           }
         : undefined;
-    const places = new ComponentPlaces(
-      this,
-      null,
-      changedCIDs,
-      streamTransfer?.pendingRemoves,
-    );
+    const places = new ComponentPlaces(this, null, changedCIDs);
     if (componentOnly) {
       this.liveSocket.time("component patch complete", () => {
         parentCids!.forEach((parentCID: any) => {
@@ -1111,7 +1110,7 @@ export default class View {
     this.removeUnusedPortals(true);
     this.resetHiddenComponents(diff);
     if (!isEmpty(diff)) {
-      this.reReportAbsentDiffCIDs(diff, prevReports, prevDestroying);
+      this.reReportAbsentDiffCIDs(diff, diffCIDs, prevReports, prevDestroying);
     }
 
     if (!deferEvents) this.liveSocket.dispatchEvents(events);
@@ -1204,6 +1203,27 @@ export default class View {
     this.maybePushComponentsDestroyed(
       cids.filter((cid) => !clone.pendingRemoval.has(cid)),
     );
+    // Prune visited nodes that did not survive into the copy, its portals, or
+    // pendingRemoval in one O(V) pass after all moves/claims have settled
+    // (fixes both Codex R3 #1 dropped deferred edits and Claude R3-3 O(D*V)).
+    if (clone.visited.size > 0) {
+      let detachedRoots: Set<Node> | null = null;
+      for (const v of clone.visited) {
+        if (v.isConnected) continue;
+        if (!detachedRoots) {
+          detachedRoots = new Set<Node>();
+          for (const root of clone.roots()) {
+            if (root instanceof DocumentFragment) detachedRoots.add(root);
+          }
+          for (const el of clone.pendingRemoval.values()) {
+            detachedRoots.add(el.getRootNode());
+          }
+        }
+        if (!detachedRoots.has(v.getRootNode())) {
+          clone.visited.delete(v);
+        }
+      }
+    }
   }
 
   // Patch the page from the copy, except for locked elements.
@@ -2107,23 +2127,11 @@ export default class View {
   }
 
   resetComponentRenders(elements: Element[]) {
-    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
-    const reset = (cid: number | null) => {
-      if (!isCid(cid)) return;
-      this.rendered?.resetRender(cid as number);
+    for (const cid of this.componentIDsIn(elements)) {
+      this.rendered?.resetRender(cid);
       // A fading live component is not parked for reuse; drop any copy in
       // clone.pendingRemoval so a re-insert before the fade ends mounts fresh.
-      this.clone?.pendingRemoval.delete(cid as number);
-    };
-    for (const parent of elements) {
-      if (parent.getAttribute(PHX_VIEW_REF) === this.id) {
-        reset(this.componentID(parent));
-      }
-      if (parent.firstElementChild) {
-        for (const el of DOM.all(parent, selector)) {
-          reset(this.componentID(el));
-        }
-      }
+      this.clone?.pendingRemoval.delete(cid);
     }
   }
 
@@ -3163,6 +3171,9 @@ export default class View {
         clone,
       });
       patch.perform(false);
+      // Index any newly rendered child components inside the waiting parent so
+      // they are tracked and destroyed together if the parent never returns (Codex R3 #2).
+      this.indexComponents([target], waiting);
     }
   }
 
@@ -3228,21 +3239,58 @@ export default class View {
   // On the server, rendering a component clears its deletion mark (diff.ex),
   // so `cids_destroyed` from an earlier `cids_will_destroy` will ignore it.
   // If a diff rendered a component that already has a pending destruction
-  // report (in either phase) and is still absent, re-report it so it does not
-  // leak on the server (C6). Never start destruction for a never-removed CID
-  // (e.g. one still referenced inside `phx-update="ignore"` - Codex R2 #1).
+  // report (in either phase) — or a newly rendered child under such a parent
+  // (Codex R3 #2) — and it is still absent, re-report it so it does not leak
+  // on the server (C6). Never start destruction for a never-removed CID (e.g.
+  // one still referenced inside `phx-update="ignore"` - Codex R2 #1).
   private reReportAbsentDiffCIDs(
     diff,
+    cids: number[],
     prevReports: Map<number, symbol>,
     prevDestroying: Set<number>,
   ) {
-    if (prevReports.size === 0 && prevDestroying.size === 0) return;
-    const cids = this.rendered!.componentCIDs(diff);
-    if (cids.length === 0) return;
-    const present = cids.length >= 2 ? this.collectPresentCIDs() : null;
-    const toReport: number[] = [];
+    if (
+      (prevReports.size === 0 && prevDestroying.size === 0) ||
+      cids.length === 0
+    )
+      return;
+    const diffCIDSet = new Set(cids);
+    const destroying = new Set<number>();
+    const addChildCIDs = (node: any) => {
+      if (typeof node === "number") {
+        if (diffCIDSet.has(node) && !destroying.has(node)) {
+          destroying.add(node);
+          const childDiff = this.rendered!.getComponent(diff, node);
+          if (childDiff) addChildCIDs(childDiff);
+        }
+      } else if (Array.isArray(node)) {
+        for (const item of node) addChildCIDs(item);
+      } else if (node && typeof node === "object") {
+        for (const [key, val] of Object.entries(node)) {
+          if (
+            key === "s" ||
+            key === "r" ||
+            key === "p" ||
+            key === "kc" ||
+            key === "stream"
+          )
+            continue;
+          addChildCIDs(val);
+        }
+      }
+    };
     for (const cid of cids) {
-      if (!prevReports.has(cid) && !prevDestroying.has(cid)) continue;
+      if (prevReports.has(cid) || prevDestroying.has(cid)) {
+        destroying.add(cid);
+        const compDiff = this.rendered!.getComponent(diff, cid);
+        if (compDiff) addChildCIDs(compDiff);
+      }
+    }
+    if (destroying.size === 0) return;
+
+    const present = destroying.size >= 2 ? this.collectPresentCIDs() : null;
+    const toReport: number[] = [];
+    for (const cid of destroying) {
       const isPresent = present ? present.has(cid) : this.hasComponent(cid);
       if (isPresent) continue;
       // Do not duplicate a fresh report already sent during this update.
@@ -3361,6 +3409,12 @@ export default class View {
               stillPresent ? !stillPresent.has(cid) : !this.hasComponent(cid),
             );
 
+            const destroyingSet = new Set(completelyDestroyCIDs);
+            for (const cid of latest) {
+              if (!destroyingSet.has(cid) && !this.destroyReports.has(cid)) {
+                this.destroyingCIDs.delete(cid);
+              }
+            }
             if (completelyDestroyCIDs.length > 0) {
               this.pushWithReply(null, "cids_destroyed", {
                 cids: completelyDestroyCIDs,
@@ -3374,12 +3428,6 @@ export default class View {
                   this.rendered!.pruneCIDs(result.resp.cids);
                 } else {
                   onError(result, completelyDestroyCIDs);
-                }
-              });
-            } else {
-              latest.forEach((cid) => {
-                if (!this.destroyReports.has(cid)) {
-                  this.destroyingCIDs.delete(cid);
                 }
               });
             }

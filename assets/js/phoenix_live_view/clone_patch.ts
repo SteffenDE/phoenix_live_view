@@ -232,9 +232,15 @@ export default class ClonePatch {
       if (child.parentNode !== onPage || isMoved) {
         if (child.contains(onPage)) onPage.remove();
         const isItem = (child as Element).hasAttribute?.(PHX_STREAM_REF);
-        // items are before all other children
+        // items are before trailing non-stream children
         const anchor = next || (isItem ? getFirstOther() : null);
-        if (child.parentNode !== onPage || child.nextSibling !== anchor) {
+        // Skip outgoing/fading siblings (not in `isUsed`) so reset/reposition
+        // does not shift surviving rows behind rows about to fade out (R3-2).
+        let nextSibling = child.nextSibling;
+        while (nextSibling && !isUsed.has(nextSibling)) {
+          nextSibling = nextSibling.nextSibling;
+        }
+        if (child.parentNode !== onPage || nextSibling !== anchor) {
           DOM.moveOrInsertBefore(onPage, child, anchor);
         }
       }
@@ -263,7 +269,7 @@ export default class ClonePatch {
   private place(node: Node): Node {
     let existing = this.clone.onPage(node);
     // Do not reuse a live element that is already fading out from an earlier diff.
-    if (existing && DOM.private(existing, "removing") === this.view.id) {
+    if (existing && DOM.private(existing, "fading") === this.view.id) {
       existing = undefined;
     }
     existing = existing || this.clone.adopt(node) || undefined;

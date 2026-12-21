@@ -211,12 +211,12 @@ export default class DOMPatch {
       }
     };
 
-    // Only cancel pending removals that were queued during THIS diff (whose
-    // transitions have not started yet). An element already fading from an
-    // earlier diff may be running JS.hide(), so we must not reuse it (B3/H2).
+    // Only elements whose `phx-remove` transition has already started carry
+    // the `"fading"` marker (set in `runPendingRemoves`). Elements queued
+    // earlier in THIS diff have not started fading yet and can still be
+    // reclaimed and canceled (R3-1).
     const isAlreadyFading = (el: Element): boolean =>
-      DOM.private(el, "removing") === this.view.id &&
-      !this.pendingRemoves.includes(el);
+      DOM.private(el, "fading") === this.view.id;
 
     const cancelPendingRemove = (el: Element) => {
       const idx = this.pendingRemoves.indexOf(el);
@@ -537,16 +537,20 @@ export default class DOMPatch {
             return false;
           }
 
-          if (DOM.isPortalTemplate(el) && !clone) {
-            // if the portal template itself is removed, remove the teleported element as well;
-            // we also perform a check after morphdom is finished to catch parent removals
-            const teleportedEl = document.getElementById(
-              el.content.firstElementChild?.id || "",
-            );
-            if (teleportedEl) {
-              teleportedEl.remove();
-              morphCallbacks.onNodeDiscarded!(teleportedEl);
-              this.view.dropPortalElementId(teleportedEl.id);
+          if (DOM.isPortalTemplate(el)) {
+            if (clone) {
+              clone.invalidatePortals();
+            } else {
+              // if the portal template itself is removed, remove the teleported element as well;
+              // we also perform a check after morphdom is finished to catch parent removals
+              const teleportedEl = document.getElementById(
+                el.content.firstElementChild?.id || "",
+              );
+              if (teleportedEl) {
+                teleportedEl.remove();
+                morphCallbacks.onNodeDiscarded!(teleportedEl);
+                this.view.dropPortalElementId(teleportedEl.id);
+              }
             }
           }
 
@@ -752,14 +756,6 @@ export default class DOMPatch {
       for (const [id, child] of liveMap) {
         if (!finalSet.has(id)) {
           containerChanged = true;
-          if (clone && clone.visited.size > 0) {
-            clone.visited.delete(child);
-            if (child.firstElementChild) {
-              for (const v of clone.visited) {
-                if (child.contains(v)) clone.visited.delete(v);
-              }
-            }
-          }
           if (!this.maybePendingRemove(child)) {
             const detachedSelf = this.places?.detach(child) ?? false;
             if (!detachedSelf) {
@@ -1177,10 +1173,11 @@ export default class DOMPatch {
     onDone: (els: Element[]) => void,
   ) {
     if (pendingRemoves.length === 0) return;
-    // Reset change-tracking (and drop any pendingRemoval copies) for components
-    // inside fading rows: because already-fading elements are not reused, a
-    // re-insert before the fade ends must render full HTML rather than a
-    // `data-phx-skip` shell (R2-2).
+    // Mark rows as actively fading and reset change-tracking (and drop any
+    // pendingRemoval copies) for components inside them: because already-fading
+    // elements are not reused, a re-insert before the fade ends must render
+    // full HTML rather than a `data-phx-skip` shell (R2-2 / R3-1).
+    pendingRemoves.forEach((el) => DOM.putPrivate(el, "fading", view.id));
     view.resetComponentRenders(pendingRemoves);
     const { liveSocket } = view;
     liveSocket.transitionRemoves(pendingRemoves, view, () => {
@@ -1188,6 +1185,7 @@ export default class DOMPatch {
         (el) => DOM.private(el, "removing") === view.id,
       );
       stillRemoving.forEach((el) => {
+        DOM.deletePrivate(el, "fading");
         DOMPatch.destroyChildViews(el, liveSocket);
         el.remove();
       });

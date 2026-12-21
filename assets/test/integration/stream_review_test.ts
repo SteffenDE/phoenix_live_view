@@ -728,4 +728,203 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
       expect(reports).toEqual([]);
     },
   );
+
+  // Codex R3 #1:
+  // Imagine `#a` holds direct component row CID 1 `<p id="i"><span id="locked">old</span></p>`.
+  // Lock `#locked`, update CID 1 to `"new"`, then in a single full diff move
+  // unchanged CID 1 from `#a` to `#b`. Pruning `clone.visited` only at the end
+  // of `patchClone` preserves `#locked`'s deferred edit so unlocking `#locked`
+  // reveals `"new"` instead of staying stuck at `"old"`.
+  test("Codex R3 #1: deferred edit on locked descendant survives a continuous stream move", () => {
+    update({
+      0: {
+        k: { 0: { 0: 1 }, kc: 1 },
+        stream: ["0", [["i", -1, null, false]], []],
+        s: ["", ""],
+      },
+      1: { k: { kc: 0 }, stream: ["1", [], []], s: ["", ""] },
+      c: {
+        1: {
+          0: "old",
+          r: 1,
+          s: ['<p id="i"><span id="locked">', "</span></p>"],
+        },
+      },
+      s: [
+        '<div id="a" phx-update="stream">',
+        '</div><div id="b" phx-update="stream">',
+        "</div>",
+      ],
+    });
+    const ref = hold("locked");
+    update({ c: { 1: { 0: "new" } } });
+    expect(by("locked").textContent).toBe("old");
+
+    update({
+      0: { k: { kc: 0 }, stream: ["0", [], ["i"]] },
+      1: {
+        k: { 0: { 0: 1 }, kc: 1 },
+        stream: ["1", [["i", -1, null, false]], []],
+      },
+    });
+    expect(ids("b")).toEqual(["i"]);
+    expect(by("locked").textContent).toBe("old");
+
+    ack(ref);
+    expect(by("locked").textContent).toBe("new");
+  });
+
+  // Codex R3 #2:
+  // Imagine CID 1 (`<article id="parent">`) is removed (`cids_will_destroy [1]`).
+  // Before its destroy reply finishes, the server updates CID 1 to render a
+  // brand-new child CID 2. Both CID 1 AND newly introduced CID 2 must be
+  // reported for destruction so CID 2 is not leaked on the server.
+  test("Codex R3 #2: newly rendered child of a destroying parent is also reported", () => {
+    update({
+      0: 1,
+      s: ["", ""],
+      c: { 1: { 0: "", r: 1, s: ['<article id="parent">', "</article>"] } },
+    });
+    update({ 0: "" });
+    expect(reports.flat()).toEqual([1]);
+
+    update({
+      c: {
+        1: { 0: 2 },
+        2: { 0: "kid", r: 1, s: ['<b id="kid">', "</b>"] },
+      },
+    });
+    const secondRound = reports.slice(1).flat();
+    expect(secondRound).toContain(1);
+    expect(secondRound).toContain(2);
+  });
+
+  // Codex R3 #3:
+  // Imagine `<template id="i" data-phx-portal="#target">` (wrapping CID 1) is
+  // itself the direct stream row, evicted by `limit: -1` in the same diff.
+  // `DOM.portalRoots` must include the root template's `.content` so CID 1 is
+  // reported to `cids_will_destroy`.
+  test("Codex R3 #3: direct portal template stream row evicted by limit reports its CID", () => {
+    update({
+      0: { k: { kc: 0 }, stream: ["0", [], []], s: ["", ""] },
+      s: ['<div id="target"></div><div id="a" phx-update="stream">', "</div>"],
+    });
+    update({
+      0: {
+        k: {
+          0: {
+            0: '<template id="i" data-phx-portal="#target"><div id="pi">',
+            1: 1,
+            2: "</div></template>",
+          },
+          1: {
+            0: '<template id="j" data-phx-portal="#target"><div id="pj">',
+            1: "ok",
+            2: "</div></template>",
+          },
+          kc: 2,
+        },
+        stream: [
+          "0",
+          [
+            ["j", -1, -1, false],
+            ["i", -1, null, false],
+          ],
+          [],
+        ],
+        s: ["", "", "", ""],
+      },
+      c: { 1: { 0: "v1", r: 1, s: ['<p id="c1">', "</p>"] } },
+    });
+    expect(ids("a")).toEqual(["j"]);
+    expect(reports.flat()).toEqual([1]);
+  });
+
+  // Claude R3-1:
+  // Moving an unchanged LiveComponent with `phx-remove="[]"` into a portal
+  // in one full diff without a lock must move the live node with its content
+  // and hook intact (not render an empty `data-phx-skip` shell).
+  test("R3-1: moving a phx-remove LiveComponent into a portal in one diff preserves content and hook", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Card: {
+        mounted() {
+          events.push("mounted");
+        },
+        destroyed() {
+          events.push("destroyed");
+        },
+      },
+    };
+    update({
+      0: 1,
+      1: "",
+      s: [
+        '<div id="target"></div><div id="plain">',
+        '</div><template id="pt" data-phx-portal="#target"><div id="wrap">',
+        "</div></template>",
+      ],
+      c: {
+        1: {
+          0: "v1",
+          r: 1,
+          s: ['<p id="card" phx-remove="[]" phx-hook="Card">', "</p>"],
+        },
+      },
+    });
+    const card = by("card");
+    expect(events).toEqual(["mounted"]);
+
+    update({ 0: "", 1: 1 });
+    expect(by("card")).toBe(card);
+    expect(card.textContent).toBe("v1");
+    expect(card.hasAttribute("data-phx-skip")).toBe(false);
+    expect(events).toEqual(["mounted"]);
+    expect(reports).toEqual([]);
+  });
+
+  // Claude R3-2:
+  // Resetting `[a1, b1, c1, d1, e1]` with `phx-remove="[]"` to `[a1, c1, e1]`
+  // under an unrelated or list lock must keep fading rows `b1, d1` in place
+  // during the fade (same as unlocked).
+  test.each(["outside", "list"])(
+    "R3-2: locked reset with phx-remove keeps fading rows in place (%s locked)",
+    (lockId) => {
+      const finish: (() => void)[] = [];
+      jest
+        .spyOn(socket, "transitionRemoves")
+        .mockImplementation((_nodes, _view, done) => {
+          finish.push(done);
+        });
+      const rowS = ['<li id="', '" phx-remove="[]">item</li>'];
+      update({
+        0: { ...list(["a1", "b1", "c1", "d1", "e1"]), s: rowS },
+        s: [
+          '<button id="outside">x</button><ul id="list" phx-update="stream">',
+          "</ul>",
+        ],
+      });
+      const ref = hold(lockId);
+      update({
+        0: {
+          k: { 0: { 0: "a1" }, 1: { 0: "c1" }, 2: { 0: "e1" }, kc: 3 },
+          stream: [
+            "0",
+            [
+              ["e1", -1, null, false],
+              ["c1", -1, null, false],
+              ["a1", -1, null, false],
+            ],
+            [],
+            true,
+          ],
+        },
+      });
+      if (lockId === "list") ack(ref);
+      expect(ids("list")).toEqual(["a1", "b1", "c1", "d1", "e1"]);
+      finish.forEach((done) => done());
+      if (lockId === "outside") ack(ref);
+      expect(ids("list")).toEqual(["a1", "c1", "e1"]);
+    },
+  );
 });

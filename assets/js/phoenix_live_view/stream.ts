@@ -155,6 +155,9 @@ export function extractStreams(
  *   limits (N9, N10).
  * - Scopes real server resets (`op.ref !== ""`) to items belonging to `op.ref`
  *   so multiple independent streams can share a single container.
+ * - For containers shared by multiple streams, evaluates all resets and
+ *   deletes of a diff before its inserts (matching `main`'s semantics and
+ *   preserving cross-ref transfers regardless of comprehension template order).
  * - Runs in O(N) for bulk appends and bulk `at: 0` prepends via `idSet` and a
  *   reversed `front` buffer.
  */
@@ -182,13 +185,12 @@ export function simulateStream(
     }
   };
 
-  // Pass 1: apply all resets and ref-scoped deletes before any inserts.
-  // Because `extractStreams` deduplicates `(container, ref)`, each op in `ops`
-  // belongs to a distinct stream ref. Running outgoing resets/deletes first
-  // guarantees cross-ref transfers in a shared container work regardless of
-  // comprehension template order (destination-first or source-first).
+  // Pass 1: apply all resets and deletes before any inserts (matching `main`).
+  // Because `extractStreams` deduplicates `(container, ref)`, running all
+  // outgoing resets/deletes first guarantees cross-ref transfers in a shared
+  // container work regardless of comprehension template order (destination-first
+  // or source-first).
   const prevIdsByOp = new Map<StreamOp, Set<string>>();
-  const multiOp = ops.length > 1;
   for (const op of ops) {
     if (op.reset) {
       if (op.ref === "") {
@@ -218,12 +220,7 @@ export function simulateStream(
       const del = new Set(op.deleteIds);
       const kept: string[] = [];
       for (const id of ids) {
-        const ownedByOp =
-          !multiOp ||
-          op.ref === "" ||
-          !refById.has(id) ||
-          refById.get(id) === op.ref;
-        if (del.has(id) && ownedByOp) {
+        if (del.has(id)) {
           idSet.delete(id);
           touched.delete(id);
           refById.delete(id);

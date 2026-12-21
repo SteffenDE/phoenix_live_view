@@ -14,14 +14,10 @@ export default class ComponentPlaces {
     private view: View,
     private clone: ViewClone | null,
     private changedCIDs: Set<number>,
-    private pendingRemoves?: Element[],
   ) {}
 
   private isAlreadyFading(el: Element): boolean {
-    return (
-      DOM.private(el, "removing") === this.view.id &&
-      !this.pendingRemoves?.includes(el)
-    );
+    return DOM.private(el, "fading") === this.view.id;
   }
 
   private get pending() {
