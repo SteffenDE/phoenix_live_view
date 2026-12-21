@@ -160,11 +160,13 @@ export default class DOMPatch {
       toRoot instanceof Element
         ? extractStreams(toRoot, this.streams, reportError)
         : new Map<string, StreamOp[]>();
+    const deletedStreamIds = new Set<string>();
     incomingStreams.forEach((ops) => {
       ops.forEach((op) => {
         op.inserts.forEach((ins) => {
           this.streamInserts[ins.id] = ins;
         });
+        op.deleteIds.forEach((id) => deletedStreamIds.add(id));
       });
     });
 
@@ -291,7 +293,13 @@ export default class DOMPatch {
         }
       }
       if (el.id) {
-        const existing = this.findLiveElement(el.id, targetContainer);
+        const searchLockClones =
+          deletedStreamIds.has(el.id) || el.hasAttribute(PHX_SKIP);
+        const existing = this.findLiveElement(
+          el.id,
+          targetContainer,
+          searchLockClones,
+        );
         if (
           existing &&
           !containerEl.contains(existing) &&
@@ -318,9 +326,11 @@ export default class DOMPatch {
         added.push(el);
         return;
       }
+      DOM.deletePrivate(el, "unmounted");
 
-      // phx-portal handling
-      if (DOM.isPortalTemplate(el)) {
+      // phx-portal handling: only teleport once the template is connected to
+      // the live document (not while deferred inside a private lock clone).
+      if (DOM.isPortalTemplate(el) && el.isConnected) {
         portalCallbacks.push(() => this.teleport(el, morph));
       }
 
@@ -613,7 +623,9 @@ export default class DOMPatch {
 
           // phx-portal handling
           if (DOM.isPortalTemplate(toEl)) {
-            portalCallbacks.push(() => this.teleport(toEl, morph));
+            if (fromEl.isConnected) {
+              portalCallbacks.push(() => this.teleport(toEl, morph));
+            }
             // for the magicId optimization we need to ensure that the template contents
             // are properly updated as they are used when restoring a cloned tree
             // Note: we can't write fromEl.innerHTML = toEl.innerHTML because in Chrome
@@ -712,14 +724,17 @@ export default class DOMPatch {
       const finalSet = new Set(ids);
 
       // 1. Detach deleted or evicted live stream items, deferring destruction
-      //    until all streams finish so cross-stream moves (N12) can reuse them.
+      //    until all streams finish so cross-stream moves can reuse them.
+      //    Skip phx-remove commands on detached private-clone rows that never
+      //    mounted on the live page.
       for (const [id, child] of liveMap) {
         if (!finalSet.has(id)) {
-          if (!this.maybePendingRemove(child)) {
-            child.remove();
-            indexStreamRestorable(child);
-            deferredStreamDiscards.push(child);
+          if (liveContainer.isConnected && this.maybePendingRemove(child)) {
+            continue;
           }
+          child.remove();
+          indexStreamRestorable(child);
+          deferredStreamDiscards.push(child);
         }
       }
       // Report any incoming stream items evicted before reaching the DOM (N5)
@@ -746,6 +761,10 @@ export default class DOMPatch {
           for (let j = fragAdded.length - 1; j >= 0; j--) {
             notifyAddedTree(fragAdded[j]);
           }
+        } else {
+          for (let j = fragAdded.length - 1; j >= 0; j--) {
+            DOM.putPrivate(fragAdded[j], "unmounted", true);
+          }
         }
         if (firstInserted) anchor = firstInserted;
         frag = null;
@@ -758,6 +777,7 @@ export default class DOMPatch {
         const itemEl = items.get(id);
         let node: Element | undefined = existing;
         let isNewDetached = false;
+        let notifyRestoredMount = false;
 
         if (existing) {
           if (touched.has(id) && itemEl) {
@@ -780,6 +800,12 @@ export default class DOMPatch {
           if (restorable && restorable.nodeName === itemEl.nodeName) {
             cancelPendingRemove(restorable);
             if (ref) this.setStreamRef(restorable, ref);
+            if (
+              liveContainer.isConnected &&
+              DOM.private(restorable, "unmounted")
+            ) {
+              notifyRestoredMount = true;
+            }
             afterMorph.push(() => morph(restorable, itemEl, true));
             node = restorable;
           } else {
@@ -795,7 +821,10 @@ export default class DOMPatch {
             // its tag from <li> to <div>), discard the old element so we don't
             // leave duplicate IDs across the two containers.
             if (restorable && restorable.parentElement) {
-              if (!this.maybePendingRemove(restorable)) {
+              if (
+                !restorable.isConnected ||
+                !this.maybePendingRemove(restorable)
+              ) {
                 restorable.remove();
                 deferredStreamDiscards.push(restorable);
               }
@@ -819,7 +848,7 @@ export default class DOMPatch {
             if (shouldMove) {
               // Skip any fading siblings (from this diff or an earlier one)
               // when checking whether `node` is already right before `anchor`,
-              // so reset/reposition does not shift surviving rows behind them (R2-4).
+              // so reset/reposition does not shift surviving rows behind them.
               let next = node.nextElementSibling;
               while (next && DOM.private(next, "pendingRemove")) {
                 next = next.nextElementSibling;
@@ -827,6 +856,9 @@ export default class DOMPatch {
               if (node.parentElement !== liveContainer || next !== anchor) {
                 this.moveOrInsertBefore(liveContainer, node, anchor);
               }
+            }
+            if (notifyRestoredMount) {
+              notifyAddedTree(node);
             }
             anchor = node;
           }
@@ -900,6 +932,7 @@ export default class DOMPatch {
           const liveContainer = this.findLiveElement(
             containerId,
             targetContainer,
+            true,
           );
           if (!liveContainer) continue;
           incomingStreams.delete(containerId);
@@ -1081,10 +1114,29 @@ export default class DOMPatch {
     return input;
   }
 
-  private findLiveElement(id: string, root: Element): Element | null {
+  private findLiveElement(
+    id: string,
+    root: Element,
+    searchDeferredClones = false,
+  ): Element | null {
     const selector = `#${CSS.escape(id)}`;
-    const findInRoot = (el: Element): Element | null =>
-      el.id === id ? el : el.querySelector(selector);
+    const findInRoot = (
+      el: Element | DocumentFragment,
+      includePortals = false,
+    ): Element | null => {
+      if (el instanceof Element && el.id === id) return el;
+      const direct = el.querySelector(selector);
+      if (direct) return direct;
+      if (includePortals) {
+        for (const tpl of DOM.all(el, `template[${PHX_PORTAL}]`)) {
+          if (DOM.isPortalTemplate(tpl)) {
+            const inPortal = findInRoot(tpl.content, true);
+            if (inPortal) return inPortal;
+          }
+        }
+      }
+      return null;
+    };
     const isActiveLock = (lock: Element): boolean =>
       !!DOM.private(lock, PHX_REF_LOCK) &&
       (this.undoRef === null ||
@@ -1116,7 +1168,7 @@ export default class DOMPatch {
         }
         if (!outermostLock) break;
         const clone: Element = DOM.private(outermostLock, PHX_REF_LOCK);
-        const inClone = findInRoot(clone);
+        const inClone = findInRoot(clone, searchDeferredClones);
         if (!inClone) return null;
         target = inClone;
       }
@@ -1136,7 +1188,7 @@ export default class DOMPatch {
         )
           continue;
         const clone: Element = DOM.private(lock, PHX_REF_LOCK);
-        const inClone = findInRoot(clone);
+        const inClone = findInRoot(clone, true);
         if (inClone) return descendLocks(inClone, false);
         const nested = searchClones(clone, false);
         if (nested) return nested;
@@ -1145,16 +1197,16 @@ export default class DOMPatch {
     };
 
     if (!root.isConnected) {
-      const inRoot = findInRoot(root);
+      const inRoot = findInRoot(root, searchDeferredClones);
       return inRoot ? descendLocks(inRoot, false) : null;
     }
     const byId = document.getElementById(id);
     if (byId && this.view.ownsElement(byId)) {
       return descendLocks(byId, true);
     }
-    // A brand-new stream container rendered inside a locked ancestor only
-    // exists inside that ancestor's private lock clone until unlock (Codex R4 #1).
-    return searchClones(root, true);
+    // Only scan deferred private lock clones for stream containers or explicit
+    // cross-stream transfers/skips, not for every fresh row insert.
+    return searchDeferredClones ? searchClones(root, true) : null;
   }
 
   // Reorder a child within its parent. When supported, use the atomic

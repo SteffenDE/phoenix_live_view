@@ -1130,4 +1130,178 @@ describe("stream reconciliation fixes (N5-N10, N12, N14, multi-stream resets)", 
     expect(events).toEqual(["mount"]);
     expect(pushed).toEqual([]);
   });
+
+  // Imagine a brand-new `<template data-phx-portal="#target">` containing a
+  // stream with a hooked LiveComponent rendered inside a locked `<section id="to">`.
+  // The template must stay deferred until `#to` unlocks, receive its initial
+  // stream rows (and any later delete/reset while still locked), and mount its
+  // hook once on unlock without reporting the component destroyed.
+  test("new portal containing a stream behind a lock preserves rows and mounts once on unlock", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Card: {
+        mounted() {
+          events.push("mount");
+        },
+        destroyed() {
+          events.push("destroy");
+        },
+      },
+    };
+    update({
+      0: "",
+      s: ['<div id="target"></div><section id="to">', "</section>"],
+    });
+    const [ref] = view.putRef(
+      [{ el: find("#to"), lock: true, loading: true }],
+      "event",
+      "click",
+    );
+
+    update({
+      0: {
+        0: {
+          0: {
+            k: { 0: { 0: 1 }, kc: 1 },
+            stream: ["0", [["card", -1, null, false]], []],
+            s: ["", ""],
+          },
+          s: ['<div id="comments" phx-update="stream">', "</div>"],
+        },
+        r: 1,
+        s: [
+          '<template id="row" data-phx-portal="#target"><div id="wrap">',
+          "</div></template>",
+        ],
+      },
+      c: {
+        1: {
+          0: "details",
+          r: 1,
+          s: ['<p id="card" phx-hook="Card">', "</p>"],
+        },
+      },
+    });
+    expect(document.getElementById("wrap")).toBeNull();
+    expect(document.getElementById("card")).toBeNull();
+    expect(events).toEqual([]);
+    expect(pushed).toEqual([]);
+
+    view.undoRefs(ref, "event");
+    expect(childIds("#comments")).toEqual(["card"]);
+    expect(events).toEqual(["mount"]);
+    expect(pushed).toEqual([]);
+  });
+
+  // Imagine a stream row with `phx-remove` dispatching a JS event to `#sink`
+  // that is inserted and deleted entirely inside a locked ancestor before unlock.
+  // Because the row never mounted on the live page, deleting it must not
+  // execute its `phx-remove` command.
+  test("deleting a never-visible stream row behind a lock does not run phx-remove", () => {
+    const events: string[] = [];
+    update({
+      0: "",
+      s: ['<aside id="sink"></aside><section id="from">', "</section>"],
+    });
+    find("#sink").addEventListener("gone", () => events.push("gone"));
+    const [ref] = view.putRef(
+      [{ el: find("#from"), lock: true, loading: true }],
+      "event",
+      "click",
+    );
+
+    const cmd = `phx-remove='[["dispatch",{"event":"gone","to":"#sink"}]]'`;
+    update({
+      0: {
+        0: {
+          k: { 0: { 0: "card" }, kc: 1 },
+          stream: ["0", [["card", -1, null, false]], []],
+          s: [`<p id="`, `" ${cmd}>details</p>`],
+        },
+        s: ['<div id="comments" phx-update="stream">', "</div>"],
+      },
+    });
+    update({
+      0: {
+        0: {
+          k: { kc: 0 },
+          stream: ["0", [], ["card"]],
+        },
+      },
+    });
+    expect(events).toEqual([]);
+
+    view.undoRefs(ref, "event");
+    expect(events).toEqual([]);
+    expect(document.getElementById("card")).toBeNull();
+  });
+
+  // Imagine a hooked LiveComponent row first inserted into a locked stream
+  // container (never mounted on the live page), then moved in the next diff to
+  // an unlocked stream container in either template order. Moving it onto the
+  // live page must mount its hook once.
+  test.each(["source-first", "dest-first"])(
+    "moving a never-mounted component row out of a locked stream mounts its hook (%s)",
+    (order) => {
+      const events: string[] = [];
+      (socket as any).hooks = {
+        Card: {
+          mounted() {
+            events.push("mount");
+          },
+          destroyed() {
+            events.push("destroy");
+          },
+        },
+      };
+      const stream = (ids: string[], ref: string, deletes: string[] = []) => ({
+        k: { ...ids.map(() => ({ 0: 1 })), kc: ids.length },
+        stream: [ref, ids.map((id) => [id, -1, null, false]), deletes],
+      });
+      const a = order === "source-first" ? 0 : 1;
+      const b = 1 - a;
+      const list = '<div id="to" phx-update="stream">';
+      const section = '<section id="from">';
+      update({
+        [a]: "",
+        [b]: { ...stream([], "1"), s: ["", ""] },
+        s:
+          a === 0
+            ? [section, `</section>${list}`, "</div>"]
+            : [list, `</div>${section}`, "</section>"],
+      });
+
+      const [ref] = view.putRef(
+        [{ el: find("#from"), lock: true, loading: true }],
+        "event",
+        "click",
+      );
+      update({
+        [a]: {
+          0: { ...stream(["card"], "0"), s: ["", ""] },
+          s: ['<div id="comments" phx-update="stream">', "</div>"],
+        },
+        c: {
+          1: {
+            0: "details",
+            r: 1,
+            s: ['<p id="card" phx-hook="Card">', "</p>"],
+          },
+        },
+      });
+      expect(events).toEqual([]);
+
+      update({
+        [a]: { 0: stream([], "0", ["card"]) },
+        [b]: stream(["card"], "1"),
+      });
+      view.undoRefs(ref, "event");
+
+      expect(childIds("#to")).toEqual(["card"]);
+      expect(find("#card").textContent).toBe("details");
+      expect(view.getHook(find("#card"))).toBeTruthy();
+      expect(events).toEqual(["mount"]);
+      expect(pushed).toEqual([]);
+    },
+  );
 });
