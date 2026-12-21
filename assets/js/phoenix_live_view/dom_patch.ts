@@ -627,16 +627,76 @@ export default class DOMPatch {
             const content = toEl.content.cloneNode(true) as DocumentFragment;
             if (!fromEl.isConnected) {
               // A portal template waiting in a private lock clone is the only
-              // place holding its stream rows; carry them across template diffs.
-              const streams = `[${phxUpdate}="${PHX_STREAM}"][id]`;
-              DOM.all(fromEl.content, streams, (old) => {
-                const container = content.getElementById(old.id);
-                if (!container) return;
-                const rows = Array.from(old.children).filter((row) =>
-                  row.hasAttribute(PHX_STREAM_REF),
-                );
-                if (rows.length > 0) container.prepend(...rows);
-              });
+              // copy of its deferred content. Carry over stream rows, unchanged
+              // `data-phx-skip` subtrees, and nested deferred templates, and
+              // report any LiveComponents dropped from the old fragment.
+              const compSelector = `[${PHX_VIEW_REF}="${view.id}"][${PHX_COMPONENT}]`;
+              const collectContentCIDs = (
+                frag: DocumentFragment,
+                into = new Set<number>(),
+              ) => {
+                for (const el of DOM.all(frag, compSelector)) {
+                  const cid = view.componentID(el);
+                  if (cid !== null) into.add(cid);
+                }
+                for (const tpl of DOM.all(frag, `template[${PHX_PORTAL}]`)) {
+                  if (DOM.isPortalTemplate(tpl)) {
+                    collectContentCIDs(tpl.content, into);
+                  }
+                }
+                return into;
+              };
+              const mergeDeferred = (
+                oldFrag: DocumentFragment,
+                newFrag: DocumentFragment,
+              ) => {
+                const streams = `[${phxUpdate}="${PHX_STREAM}"][id]`;
+                DOM.all(oldFrag, streams, (old) => {
+                  const container = newFrag.getElementById(old.id);
+                  if (!container) return;
+                  const rows = Array.from(old.children).filter((row) =>
+                    row.hasAttribute(PHX_STREAM_REF),
+                  );
+                  if (rows.length > 0) container.prepend(...rows);
+                });
+                DOM.all(newFrag, `[${PHX_SKIP}]`, (shell) => {
+                  const cid = shell.getAttribute(PHX_COMPONENT);
+                  const magic = shell.getAttribute(PHX_MAGIC_ID);
+                  const selector = cid
+                    ? `[${PHX_VIEW_REF}="${view.id}"][${PHX_COMPONENT}="${cid}"]`
+                    : magic
+                      ? `[${PHX_MAGIC_ID}="${CSS.escape(magic)}"]`
+                      : null;
+                  const kept = selector && oldFrag.querySelector(selector);
+                  if (kept && !kept.hasAttribute(PHX_SKIP)) {
+                    shell.replaceWith(kept);
+                  }
+                });
+                DOM.all(oldFrag, `template[${PHX_PORTAL}][id]`, (oldTpl) => {
+                  const newTpl = newFrag.getElementById(oldTpl.id);
+                  if (
+                    DOM.isPortalTemplate(oldTpl) &&
+                    newTpl &&
+                    DOM.isPortalTemplate(newTpl)
+                  ) {
+                    mergeDeferred(oldTpl.content, newTpl.content);
+                  }
+                });
+              };
+              mergeDeferred(fromEl.content, content);
+              const survivingCIDs = collectContentCIDs(content);
+              const discardDropped = (frag: DocumentFragment) => {
+                for (const el of DOM.all(frag, compSelector)) {
+                  const cid = view.componentID(el);
+                  if (cid !== null && !survivingCIDs.has(cid)) {
+                    this.trackAfterDiscarded(el.cloneNode(false));
+                  }
+                }
+                for (const tpl of DOM.all(frag, `template[${PHX_PORTAL}]`)) {
+                  if (DOM.isPortalTemplate(tpl)) discardDropped(tpl.content);
+                }
+              };
+              discardDropped(fromEl.content);
             }
             fromEl.content.replaceChildren(content);
             return false;

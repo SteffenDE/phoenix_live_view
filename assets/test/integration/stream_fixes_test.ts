@@ -1590,4 +1590,148 @@ describe("stream reconciliation fixes (N5-N10, N12, N14, multi-stream resets)", 
     expect(document.getElementById("wrap")).toBeNull();
     expect(events).toEqual(["mount", "destroy"]);
   });
+
+  // Imagine a portal containing a hooked LiveComponent created behind a lock
+  // on `#from`, followed by a second diff before unlock that updates sibling
+  // text inside the same portal template (sending the unchanged component as a
+  // `data-phx-skip` placeholder). Unlocking must show the full component with
+  // its hook mounted once, not an empty skip shell.
+  test("second diff on a deferred portal preserves unchanged data-phx-skip components", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Card: {
+        mounted() {
+          events.push("mount");
+        },
+        destroyed() {
+          events.push("destroy");
+        },
+      },
+    };
+    update({
+      0: "",
+      s: ['<div id="target"></div><section id="from">', "</section>"],
+    });
+    const [ref] = view.putRef(
+      [{ el: find("#from"), lock: true, loading: true }],
+      "event",
+      "click",
+    );
+
+    update({
+      0: {
+        0: 1,
+        1: "t0",
+        s: [
+          '<template id="tp" data-phx-portal="#target"><div id="wrap">',
+          '<span id="txt">',
+          "</span></div></template>",
+        ],
+      },
+      c: {
+        1: { 0: "details", r: 1, s: ['<p id="card" phx-hook="Card">', "</p>"] },
+      },
+    });
+    update({ 0: { 1: "t1" } });
+    expect(events).toEqual([]);
+    expect(pushed).toEqual([]);
+
+    view.undoRefs(ref, "event");
+    expect(find("#card").textContent).toBe("details");
+    expect(find("#card").hasAttribute("data-phx-skip")).toBe(false);
+    expect(find("#txt").textContent).toBe("t1");
+    expect(events).toEqual(["mount"]);
+    expect(pushed).toEqual([]);
+  });
+
+  // Imagine a portal containing a hooked LiveComponent created behind a lock
+  // on `#from`, followed by a second diff that empties the wrapper while
+  // keeping the `<template>` itself in place. No hook callbacks may fire, and
+  // CID 1 must still be reported via `cids_will_destroy`.
+  test("removing a LiveComponent inside a surviving deferred portal reports its CID", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Card: {
+        mounted() {
+          events.push("mount");
+        },
+        destroyed() {
+          events.push("destroy");
+        },
+      },
+    };
+    update({
+      0: "",
+      s: ['<div id="target"></div><section id="from">', "</section>"],
+    });
+    const [ref] = view.putRef(
+      [{ el: find("#from"), lock: true, loading: true }],
+      "event",
+      "click",
+    );
+
+    update({
+      0: {
+        0: 1,
+        s: [
+          '<template id="tp" data-phx-portal="#target"><div id="wrap">',
+          "</div></template>",
+        ],
+      },
+      c: {
+        1: { 0: "details", r: 1, s: ['<p id="card" phx-hook="Card">', "</p>"] },
+      },
+    });
+    update({ 0: { 0: "" } });
+    view.undoRefs(ref, "event");
+
+    expect(events).toEqual([]);
+    expect(pushed.flat()).toContain(1);
+    expect(document.getElementById("card")).toBeNull();
+  });
+
+  // Imagine a nested deferred portal (outer `<template>` containing an inner
+  // `<template>` with a stream) created behind a lock on `#from`, receiving an
+  // append in a second diff before unlock. Both rows must appear on unlock.
+  test("nested deferred portal preserves stream rows across multiple diffs before unlock", () => {
+    const streamOp = (ids: string[]) => ({
+      k: {
+        ...Object.fromEntries(ids.map((id, i) => [i, { 0: id }])),
+        kc: ids.length,
+      },
+      stream: ["0", ids.map((id) => [id, -1, null, false]), []],
+    });
+    update({
+      0: "",
+      s: [
+        '<div id="t1"></div><div id="t2"></div><section id="from">',
+        "</section>",
+      ],
+    });
+    const [ref] = view.putRef(
+      [{ el: find("#from"), lock: true, loading: true }],
+      "event",
+      "click",
+    );
+
+    update({
+      0: {
+        0: {
+          0: { ...streamOp(["a"]), s: ['<li id="', '">item</li>'] },
+          s: [
+            '<template id="inner" data-phx-portal="#t2"><div id="w2"><ul id="s" phx-update="stream">',
+            "</ul></div></template>",
+          ],
+        },
+        s: [
+          '<template id="outer" data-phx-portal="#t1"><div id="w1">',
+          "</div></template>",
+        ],
+      },
+    });
+    update({ 0: { 0: { 0: streamOp(["b"]) } } });
+    view.undoRefs(ref, "event");
+
+    expect(childIds("#s")).toEqual(["a", "b"]);
+  });
 });
