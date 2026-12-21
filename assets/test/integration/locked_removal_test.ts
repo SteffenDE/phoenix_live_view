@@ -132,13 +132,31 @@ describe("removal while a placement waits behind a lock", () => {
       }
       if (mode === "restore") update({ c: { 1: { 0: 2 } } });
       const returns = mode === "return" || mode === "restore";
-      expect(calls).toEqual([]);
+      // Any unreferenced intermediate child may already be marked via
+      // `cids_will_destroy`, while a child restored before confirmation arrives
+      // must NOT be destroyed because the parent references it again.
+      if (mode === "restore") {
+        // Resolve the earlier `cids_will_destroy [2]` while `#from` is still locked:
+        // parent 1 now references 2 again, so 2 must survive!
+        const firstCall = calls.find(
+          (c) => c.event === "cids_will_destroy" && c.cids.includes(2),
+        );
+        if (firstCall) {
+          firstCall.resolve({ type: "ok", resp: { cids: firstCall.cids } });
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
       if (returns) update({ 1: 1 });
       ack(ref);
 
-      for (const call of calls) {
-        call.resolve({ type: "ok", resp: { cids: call.cids } });
-        await new Promise((r) => setTimeout(r, 0));
+      const resolved = new Set<object>();
+      while (calls.some((c) => !resolved.has(c))) {
+        for (const call of [...calls]) {
+          if (resolved.has(call)) continue;
+          resolved.add(call);
+          call.resolve({ type: "ok", resp: { cids: call.cids } });
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
 
       const deleted = calls
@@ -497,6 +515,304 @@ describe("leaving an ignored region", () => {
         expect(by("counter")?.textContent).toBe("visible");
         expect(calls).toEqual([]);
       }
+    },
+  );
+
+  // Imagine the following DOM and sequence of events:
+  //   1. `<div id="ig" phx-update="ignore"></div>` already exists on the page.
+  //   2. Diff 1 introduces component 1 (or parent 1 + hooked child 2) *first*
+  //      inside `#ig` so it never mounted in the DOM.
+  //   3. One or more unrelated counter ticks follow.
+  //   4. Either:
+  //      - (return) the unchanged component moves from `#ig` into `#to` -> it
+  //        must render in full (not an empty `data-phx-skip` shell) and mount
+  //        its hook; or
+  //      - (delete) the reference is removed from `#ig` -> its CID(s) must be
+  //        reported via `cids_will_destroy` -> `cids_destroyed` and pruned.
+  test.each([
+    ["single", "return"],
+    ["single", "delete"],
+    ["nested", "return"],
+    ["nested", "delete"],
+  ] as const)(
+    "component first introduced inside phx-update=ignore (%s, %s)",
+    async (shape, outcome) => {
+      const hookEvents: string[] = [];
+      (socket as any).hooks = {
+        Card: {
+          mounted(this: any) {
+            hookEvents.push(`mount:${this.el.id}`);
+          },
+          destroyed(this: any) {
+            hookEvents.push(`destroy:${this.el.id}`);
+          },
+        },
+      };
+      update({
+        0: "",
+        1: "",
+        2: "0",
+        s: [
+          '<div id="ig" phx-update="ignore">',
+          '</div><section id="to">',
+          '</section><span id="tick">',
+          "</span>",
+        ],
+      });
+
+      if (shape === "single") {
+        update({
+          0: 1,
+          c: {
+            1: {
+              0: "42",
+              r: 1,
+              s: ['<p id="card" phx-hook="Card">', "</p>"],
+            },
+          },
+        });
+      } else {
+        update({
+          0: 1,
+          c: {
+            1: { 0: 2, r: 1, s: ['<article id="wrap">', "</article>"] },
+            2: {
+              0: "42",
+              r: 1,
+              s: ['<p id="card" phx-hook="Card">', "</p>"],
+            },
+          },
+        });
+      }
+      expect(by("card")).toBeNull();
+      expect(calls).toEqual([]);
+
+      update({ 2: "1" });
+      update({ 2: "2" });
+      expect(calls).toEqual([]);
+
+      if (outcome === "return") {
+        update({ 0: "", 1: 1 });
+        expect(by("card")?.textContent).toBe("42");
+        expect(by("card")?.hasAttribute("data-phx-skip")).toBe(false);
+        expect(hookEvents).toEqual(["mount:card"]);
+        expect(calls).toEqual([]);
+      } else {
+        update({ 0: "" });
+        expect((await flush()).sort()).toEqual(
+          shape === "single" ? [1] : [1, 2],
+        );
+        expect(Object.keys(view.rendered.get().c)).toEqual([]);
+      }
+    },
+  );
+
+  // Imagine the following DOM and sequence of events:
+  //   1. `#from` holds card CID 1 and is locked.
+  //   2. Diff 1 adds child CID 2 inside card 1 (only the copy receives child 2;
+  //      the live page still shows card 1 without child 2).
+  //   3. Diff 2 removes card 1 from `#from` while `#from` stays locked.
+  //   4. Child 2 must NOT be reported destroyed while card 1 is still visible on
+  //      the page: if card 1 returns unchanged in `#to`, child 2 renders intact;
+  //      if `#from` unlocks without returning, `[1, 2]` are destroyed together.
+  test.each(["return", "delete"] as const)(
+    "a copy-only child is not reported ahead of its visible locked parent (%s)",
+    async (mode) => {
+      update({
+        0: 1,
+        1: "",
+        s: ['<section id="from">', '</section><section id="to">', "</section>"],
+        c: { 1: { 0: "", r: 1, s: ['<article id="card">', "</article>"] } },
+      });
+      const ref = view.putRef(
+        [{ el: by("from"), lock: true, loading: true }],
+        "event",
+        "click",
+      )[0];
+
+      update({
+        c: {
+          1: { 0: 2 },
+          2: { 0: "nested", r: 1, s: ['<span id="child">', "</span>"] },
+        },
+      });
+      expect(by("child")).toBeNull();
+      expect(calls).toEqual([]);
+
+      update({ 0: "" });
+      expect(by("from")?.contains(by("card"))).toBe(true);
+      const early = await flush();
+      expect(early).toEqual([]);
+
+      if (mode === "return") {
+        update({ 1: 1 });
+        view.undoRefs(ref, "event");
+        expect(by("to")?.contains(by("card"))).toBe(true);
+        expect(by("child")?.textContent).toBe("nested");
+        expect(calls).toEqual([]);
+      } else {
+        view.undoRefs(ref, "event");
+        expect((await flush()).sort()).toEqual([1, 2]);
+        expect(Object.keys(view.rendered.get().c)).toEqual([]);
+      }
+    },
+  );
+
+  // Imagine the following DOM and sequence of events:
+  //   1. `#from` holds CID 1 (`<p id="card" phx-hook="Card">`) and an unrelated
+  //      sibling button `#btn` is locked.
+  //   2. Diff 1 replaces the slot with CID 2 (`<article id="card" phx-hook="Card">`).
+  //   3. Diff 2 replaces the slot with CID 3 (`<div id="card" phx-hook="Card">`,
+  //      or reverses back to `<p id="card">`).
+  //   4. Because `<p>` is tag-incompatible with `<article>`, it must NOT be
+  //      parked under key `"card"` (where a second replacement would overwrite
+  //      it and permanently leak its hook and CID). All three mounts, both
+  //      destroys, and both CID cleanups must complete cleanly.
+  test.each([
+    ["slot", "three-tags"],
+    ["slot", "reversal"],
+    ["stream", "three-tags"],
+    ["stream", "reversal"],
+  ] as const)(
+    "successive same-ID tag replacements under an unrelated lock clean up hooks and CIDs (%s, %s)",
+    async (container, pattern) => {
+      const hookEvents: string[] = [];
+      (socket as any).hooks = {
+        Card: {
+          mounted(this: any) {
+            hookEvents.push(`mount:${this.el.tagName.toLowerCase()}`);
+          },
+          destroyed(this: any) {
+            hookEvents.push(`destroy:${this.el.tagName.toLowerCase()}`);
+          },
+        },
+      };
+      const makeComp = (tag: string, label: string) => ({
+        0: label,
+        r: 1,
+        s: [`<${tag} id="card" phx-hook="Card">`, `</${tag}>`],
+      });
+      const thirdTag = pattern === "three-tags" ? "div" : "p";
+
+      if (container === "slot") {
+        update({
+          0: 1,
+          s: ['<div id="from">', '</div><button id="btn">lock</button>'],
+          c: { 1: makeComp("p", "one") },
+        });
+      } else {
+        update({
+          0: {
+            k: { 0: { 0: 1 }, kc: 1 },
+            stream: ["0", [["card", -1, null, false]], []],
+            s: ["", ""],
+          },
+          s: [
+            '<div id="from" phx-update="stream">',
+            '</div><button id="btn">lock</button>',
+          ],
+          c: { 1: makeComp("p", "one") },
+        });
+      }
+      const originalP = by("card");
+      const ref = view.putRef(
+        [{ el: by("btn"), lock: true, loading: true }],
+        "event",
+        "click",
+      )[0];
+
+      const replaceWith = (cid: number, tag: string, label: string) => {
+        if (container === "slot") {
+          update({ 0: cid, c: { [cid]: makeComp(tag, label) } });
+        } else {
+          update({
+            0: {
+              k: { 0: { 0: cid }, kc: 1 },
+              stream: ["0", [["card", -1, null, false]], []],
+            },
+            c: { [cid]: makeComp(tag, label) },
+          });
+        }
+      };
+
+      replaceWith(2, "article", "two");
+      replaceWith(3, thirdTag, "three");
+      view.undoRefs(ref, "event");
+
+      const deleted = (await flush()).sort();
+      expect(deleted).toEqual([1, 2]);
+      expect(Object.keys(view.rendered.get().c)).toEqual(["3"]);
+      expect(view.getHook(originalP)).toBeUndefined();
+      expect(by("card")?.tagName.toLowerCase()).toBe(thirdTag);
+      expect(by("card")?.textContent).toBe("three");
+      expect(hookEvents.filter((e) => e.startsWith("mount:"))).toHaveLength(3);
+      expect(hookEvents.filter((e) => e.startsWith("destroy:"))).toHaveLength(
+        2,
+      );
+    },
+  );
+
+  // Imagine 200 keyed siblings (both leaf and nested) parked behind a locked
+  // `#to`, followed by 200 brand-new keyed siblings added to an unlocked `#free`.
+  // Looking up each new key must not scan every parked root quadratically via
+  // `querySelector` (0 queries for leaves, at most O(N) index build for nested).
+  test.each(["leaf", "nested"] as const)(
+    "parking many keyed siblings does not trigger quadratic querySelector scans (%s)",
+    (shape) => {
+      const N = 200;
+      const makeItems = (prefix: string) =>
+        Array.from({ length: N }, (_, i) =>
+          shape === "leaf"
+            ? `<div id="${prefix}${i}"></div>`
+            : `<div id="${prefix}${i}"><span id="${prefix}c${i}"></span></div>`,
+        ).join("");
+      update({
+        0: makeItems("p"),
+        1: "",
+        2: "",
+        s: [
+          '<section id="from">',
+          '</section><section id="to">',
+          '</section><section id="free">',
+          "</section>",
+        ],
+      });
+      const ref = view.putRef(
+        [{ el: by("to"), lock: true, loading: true }],
+        "event",
+        "click",
+      )[0];
+      // Park all N siblings inside locked `#to`.
+      update({ 0: "", 1: makeItems("p") });
+
+      let parkedQS = 0;
+      let parkedQSA = 0;
+      const origQS = Element.prototype.querySelector;
+      const origQSA = Element.prototype.querySelectorAll;
+      const parkedSet = new Set(view.clone.parked.values());
+      Element.prototype.querySelector = function (this: Element, sel: string) {
+        if (parkedSet.has(this)) parkedQS++;
+        return origQS.call(this, sel);
+      };
+      Element.prototype.querySelectorAll = function (
+        this: Element,
+        sel: string,
+      ) {
+        if (parkedSet.has(this)) parkedQSA++;
+        return origQSA.call(this, sel);
+      };
+      try {
+        update({ 2: makeItems("n") });
+      } finally {
+        Element.prototype.querySelector = origQS;
+        Element.prototype.querySelectorAll = origQSA;
+      }
+
+      expect(parkedQS).toBe(0);
+      expect(parkedQSA).toBeLessThanOrEqual(shape === "leaf" ? 0 : N * 2);
+      view.undoRefs(ref, "event");
+      expect(by("to")?.children.length).toBe(N);
+      expect(by("free")?.children.length).toBe(N);
     },
   );
 });

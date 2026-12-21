@@ -27,10 +27,6 @@ export default class ViewClone {
   needsPatch = false;
   /** Elements that moved into a locked element. They are not on the page for now. */
   readonly parked = new Map<string, Element>();
-  /** CIDs removed from the copy while a lock/fade still keeps them on the page. */
-  readonly waitingForRemoval = new Set<number>();
-  /** Intermediate child CIDs rendered under `waitingForRemoval` before unlock. */
-  readonly unseenChildren = new Set<number>();
   // Elements that a patch visited and that the page did not receive yet. The server sent
   // nothing for the other ones, so the page keeps its own version of them.
   readonly visited = new Set<Node>();
@@ -41,6 +37,8 @@ export default class ViewClone {
   private origins = new WeakMap<Node, Node>();
   private keys: Set<string> | null = null;
   private portalRootsCache: DocumentFragment[] | null = null;
+  private parkedIndex: Map<string, Element> | null = null;
+  private displacedParked: Element[] = [];
 
   constructor(private view: View) {
     // Nothing runs or loads in this document.
@@ -127,6 +125,7 @@ export default class ViewClone {
     this.needsPatch = true;
     this.keys = null;
     this.portalRootsCache = null;
+    this.parkedIndex = null;
   }
 
   invalidatePortals() {
@@ -177,12 +176,40 @@ export default class ViewClone {
     return el.id || el.getAttribute(PHX_MAGIC_ID);
   }
 
+  private static typedKey(el: Element): string | null {
+    const key = ViewClone.keyOf(el);
+    return key === null ? null : `${el.localName}\0${key}`;
+  }
+
+  // Only treat an element as still wanted by the copy when a compatible element
+  // (same tag name and key) exists there; an incompatible tag replacement must
+  // destroy the old root immediately instead of parking it under the same key.
   has(el: Element): boolean {
     this.keys ??= new Set(
-      this.all(`[id], [${PHX_MAGIC_ID}]`).map((el) => ViewClone.keyOf(el)!),
+      this.all(`[id], [${PHX_MAGIC_ID}]`).map((el) => ViewClone.typedKey(el)!),
     );
-    const key = ViewClone.keyOf(el);
+    const key = ViewClone.typedKey(el);
     return key !== null && this.keys.has(key);
+  }
+
+  private setParked(el: Element) {
+    const key = ViewClone.keyOf(el)!;
+    const prev = this.parked.get(key);
+    if (prev && prev !== el) {
+      this.displacedParked.push(prev);
+    }
+    this.parked.set(key, el);
+    this.parkedIndex = null;
+  }
+
+  deleteParked(key: string) {
+    if (this.parked.delete(key)) {
+      this.parkedIndex = null;
+    }
+  }
+
+  takeDisplacedParked(): Element[] {
+    return this.displacedParked.splice(0);
   }
 
   /**
@@ -212,7 +239,7 @@ export default class ViewClone {
     // rather than being parked/cut short when its ID is reinserted elsewhere.
     if (DOM.private(el, "fading") === this.view.id) return false;
     if (this.has(el)) {
-      this.parked.set(ViewClone.keyOf(el)!, el);
+      this.setParked(el);
       return true;
     }
     this.parkDescendants(el);
@@ -236,7 +263,7 @@ export default class ViewClone {
         DOM.private(child, "fading") !== this.view.id &&
         this.has(child)
       ) {
-        this.parked.set(ViewClone.keyOf(child)!, child);
+        this.setParked(child);
         child.remove();
       }
     });
@@ -247,7 +274,7 @@ export default class ViewClone {
   separateParkedComponents() {
     const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
     for (const el of [...this.parked.values()]) {
-      if (el.parentElement) continue;
+      if (el.parentElement || !el.firstElementChild) continue;
       for (const child of DOM.all(el, selector)) {
         const root = child.getRootNode();
         if (!(root instanceof Element) || this.has(root) === this.has(child))
@@ -256,10 +283,27 @@ export default class ViewClone {
         const lock = child.parentElement!.closest(`[${PHX_REF_LOCK}]`);
         if (this.has(child) || !lock || !DOM.isLocked(lock)) {
           child.remove();
-          this.parked.set(ViewClone.keyOf(child)!, child);
+          this.setParked(child);
         }
       }
     }
+  }
+
+  private findParkedDescendant(key: string): Element | null {
+    if (!this.parkedIndex) {
+      this.parkedIndex = new Map();
+      for (const root of this.parked.values()) {
+        if (!root.firstElementChild) continue;
+        for (const child of DOM.all(root, `[id], [${PHX_MAGIC_ID}]`)) {
+          const k = ViewClone.keyOf(child);
+          if (k && !this.parkedIndex.has(k)) this.parkedIndex.set(k, child);
+        }
+      }
+    }
+    const found = this.parkedIndex.get(key) || null;
+    if (found && !found.isConnected) return found;
+    if (found) this.parkedIndex.delete(key);
+    return null;
   }
 
   /** Returns the existing element that belongs to an added element. */
@@ -267,14 +311,12 @@ export default class ViewClone {
     const key = ViewClone.keyOf(el);
     if (key === null) return null;
     // It can still be parked or in another part of the page (e.g. a locked element).
-    let existing: Element | null = this.parked.get(key) || null;
+    const directParked = this.parked.get(key) || null;
+    let existing: Element | null = directParked;
+    let fromIndex = false;
     if (!existing && this.parked.size > 0) {
-      const attr = el.id ? "id" : PHX_MAGIC_ID;
-      const selector = `[${attr}="${CSS.escape(key)}"]`;
-      for (const root of this.parked.values()) {
-        existing = root.querySelector(selector);
-        if (existing) break;
-      }
+      existing = this.findParkedDescendant(key);
+      fromIndex = !!existing;
     }
     if (!existing) {
       existing = el.id
@@ -289,7 +331,11 @@ export default class ViewClone {
     ) {
       return null;
     }
-    this.parked.delete(key);
+    if (directParked === existing) {
+      this.deleteParked(key);
+    } else if (fromIndex) {
+      this.parkedIndex?.delete(key);
+    }
     return existing;
   }
 

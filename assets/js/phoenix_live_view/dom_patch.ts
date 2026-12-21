@@ -525,28 +525,8 @@ export default class DOMPatch {
             return false;
           }
 
-          if (DOM.isPortalTemplate(el)) {
-            if (clone) {
-              clone.invalidatePortals();
-            } else {
-              // if the portal template itself is removed, remove the teleported element as well;
-              // we also perform a check after morphdom is finished to catch parent removals
-              const teleportedEl = document.getElementById(
-                el.content.firstElementChild?.id || "",
-              );
-              if (teleportedEl) {
-                // Park wanted descendants (or the teleported root itself) before
-                // sweeping the removed portal wrapper so hooks and child views
-                // moving into a locked destination stay alive.
-                const parked =
-                  isFromClone && this.view.clone!.park(teleportedEl);
-                teleportedEl.remove();
-                if (!parked) {
-                  morphCallbacks.onNodeDiscarded!(teleportedEl);
-                }
-                this.view.dropPortalElementId(teleportedEl.id);
-              }
-            }
+          if (DOM.isPortalTemplate(el) && clone) {
+            clone.invalidatePortals();
           }
 
           return true;
@@ -982,7 +962,9 @@ export default class DOMPatch {
         clone?.markVisited(parent);
 
       // Drain portals, incoming stream ops, and deferred post-restore morphs
-      // in a small fixed-point loop so portals and nested streams settle together.
+      // in a fixed-point loop so nested streams and portals inside stream items
+      // settle together. Normal trees settle in 1-3 passes; 8 bounds pathological
+      // portal/stream nesting cycles.
       let pass = 0;
       let progressed = true;
       while (progressed && pass < 8) {
@@ -1024,6 +1006,12 @@ export default class DOMPatch {
             this.trackAfterDiscarded(el);
           }
         }
+      }
+      // Standalone DOMPatch callers (such as unit tests without `places` or
+      // `isFromClone`) sweep unused portals immediately; `view.update()` and
+      // `patchFromClone()` sweep after all sibling patches and claims finish.
+      if (!this.clone && !this.places && !this.isFromClone) {
+        this.view.removeUnusedPortals(false);
       }
     });
 
