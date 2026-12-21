@@ -1,6 +1,10 @@
 import { Socket } from "phoenix";
 import LiveSocket from "phoenix_live_view/live_socket";
-import { rootContainer, simulateJoinedView } from "../test_helpers";
+import {
+  rootContainer,
+  simulateJoinedView,
+  stubChannel,
+} from "../test_helpers";
 
 describe("stream reconciliation fixes (N5-N10, N12, N14, multi-stream resets)", () => {
   let socket: LiveSocket;
@@ -1304,4 +1308,286 @@ describe("stream reconciliation fixes (N5-N10, N12, N14, multi-stream resets)", 
       expect(pushed).toEqual([]);
     },
   );
+
+  // Imagine the following DOM and sequence of events:
+  //   1. `<div id="box">` holds `<span id="txt">t0</span>` and an existing
+  //      `<template id="tp" data-phx-portal="#target">` whose teleported stream
+  //      `<ul id="s" phx-update="stream">` contains `[a, b]`.
+  //   2. `#box` is locked, then any diff reaches `#box` (a text update, stream
+  //      insert, delete, or item update).
+  //   3. `#box` unlocks. Teleported content keeps its rows on the live page,
+  //      so unlock replay must not treat the template's empty stream container
+  //      as the complete list and wipe the teleported rows.
+  test.each(["text", "insert", "delete", "update"] as const)(
+    "unlocking a locked element preserves stream rows of an existing portal inside it (%s)",
+    (kind) => {
+      const streamOp = (rows: [string, string][], deletes: string[] = []) => ({
+        k: {
+          ...Object.fromEntries(
+            rows.map(([id, text], i) => [i, { 0: id, 1: text }]),
+          ),
+          kc: rows.length,
+        },
+        stream: ["0", rows.map(([id]) => [id, -1, null, false]), deletes],
+      });
+      update({
+        0: "t0",
+        1: {
+          ...streamOp([
+            ["a", "a0"],
+            ["b", "b0"],
+          ]),
+          s: ['<li id="', '">', "</li>"],
+        },
+        s: [
+          '<div id="target"></div><div id="box"><span id="txt">',
+          '</span><template id="tp" data-phx-portal="#target"><div id="wrap"><ul id="s" phx-update="stream">',
+          "</ul></div></template></div>",
+        ],
+      });
+      expect(childIds("#s")).toEqual(["a", "b"]);
+
+      const [ref] = view.putRef(
+        [{ el: find("#box"), lock: true, loading: true }],
+        "event",
+        "click",
+      );
+      if (kind === "text") update({ 0: "t1" });
+      if (kind === "insert") update({ 1: streamOp([["c", "c0"]]) });
+      if (kind === "delete") update({ 1: streamOp([], ["a"]) });
+      if (kind === "update") update({ 1: streamOp([["a", "a1"]]) });
+
+      view.undoRefs(ref, "event");
+      expect(childIds("#s")).toEqual(
+        kind === "insert"
+          ? ["a", "b", "c"]
+          : kind === "delete"
+            ? ["b"]
+            : ["a", "b"],
+      );
+      if (kind === "update") expect(find("#a").textContent).toBe("a1");
+    },
+  );
+
+  // Imagine a portal containing a stream created inside a locked `<section id="to">`
+  // receiving multiple stream diffs (insert `c`, then delete `a`) before unlock.
+  // Updating the disconnected `<template>` must preserve rows already applied to
+  // its deferred stream container so `[b, c]` appear on unlock.
+  test("new portal behind a lock preserves stream rows across multiple diffs before unlock", () => {
+    const streamOp = (ids: string[], deletes: string[] = []) => ({
+      k: {
+        ...Object.fromEntries(ids.map((id, i) => [i, { 0: id }])),
+        kc: ids.length,
+      },
+      stream: ["0", ids.map((id) => [id, -1, null, false]), deletes],
+    });
+    update({
+      0: "",
+      s: ['<div id="target"></div><section id="to">', "</section>"],
+    });
+    const [ref] = view.putRef(
+      [{ el: find("#to"), lock: true, loading: true }],
+      "event",
+      "click",
+    );
+
+    update({
+      0: {
+        0: { ...streamOp(["a", "b"]), s: ['<li id="', '">item</li>'] },
+        s: [
+          '<template id="tp" data-phx-portal="#target"><div id="wrap"><ul id="s" phx-update="stream">',
+          "</ul></div></template>",
+        ],
+      },
+    });
+    update({ 0: { 0: streamOp(["c"]) } });
+    update({ 0: { 0: streamOp([], ["a"]) } });
+    expect(document.getElementById("wrap")).toBeNull();
+
+    view.undoRefs(ref, "event");
+    expect(childIds("#s")).toEqual(["b", "c"]);
+  });
+
+  // Imagine a portal containing a streamed LiveComponent created inside a locked
+  // `<section id="from">`, then cleared entirely before `#from` unlocks.
+  // No hook callbacks may fire (it never mounted), and CID 1 must be reported
+  // to `cids_will_destroy` so the server can free it.
+  test("removing a newly deferred portal behind a lock reports its streamed LiveComponent", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Card: {
+        mounted() {
+          events.push("mount");
+        },
+        destroyed() {
+          events.push("destroy");
+        },
+      },
+    };
+    update({
+      0: "",
+      s: ['<div id="target"></div><section id="from">', "</section>"],
+    });
+    const [ref] = view.putRef(
+      [{ el: find("#from"), lock: true, loading: true }],
+      "event",
+      "click",
+    );
+
+    update({
+      0: {
+        0: {
+          0: {
+            k: { 0: { 0: 1 }, kc: 1 },
+            stream: ["0", [["card", -1, null, false]], []],
+            s: ["", ""],
+          },
+          s: ['<div id="comments" phx-update="stream">', "</div>"],
+        },
+        s: [
+          '<template id="row" data-phx-portal="#target"><div id="wrap">',
+          "</div></template>",
+        ],
+      },
+      c: {
+        1: { 0: "details", r: 1, s: ['<p id="card" phx-hook="Card">', "</p>"] },
+      },
+    });
+    update({ 0: "" });
+    view.undoRefs(ref, "event");
+
+    expect(events).toEqual([]);
+    expect(pushed.flat()).toContain(1);
+    expect(document.getElementById("wrap")).toBeNull();
+  });
+
+  // Imagine a hooked LiveComponent nested inside a stream row (`<div id="outer">`)
+  // first inserted into a locked stream, then transferred inside a new row
+  // (`<div id="wrap">`) in an unlocked stream. Because the component never mounted
+  // while locked, transferring it to the live page must fire `mounted()` once.
+  test("moving a never-mounted nested component out of a locked stream mounts its hook", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Card: {
+        mounted() {
+          events.push("mount");
+        },
+        destroyed() {
+          events.push("destroy");
+        },
+      },
+    };
+    update({
+      0: {
+        k: { kc: 0 },
+        stream: ["0", [], []],
+        s: ['<div id="', '">', "</div>"],
+      },
+      1: {
+        k: { kc: 0 },
+        stream: ["1", [], []],
+        s: ['<div id="', '">', "</div>"],
+      },
+      s: [
+        '<div id="from" phx-update="stream">',
+        '</div><div id="to" phx-update="stream">',
+        "</div>",
+      ],
+    });
+    const [ref] = view.putRef(
+      [{ el: find("#from"), lock: true, loading: true }],
+      "event",
+      "click",
+    );
+    update({
+      0: {
+        k: { 0: { 0: "outer", 1: 1 }, kc: 1 },
+        stream: ["0", [["outer", -1, null, false]], []],
+      },
+      c: {
+        1: { 0: "details", r: 1, s: ['<p id="card" phx-hook="Card">', "</p>"] },
+      },
+    });
+    expect(events).toEqual([]);
+
+    update({
+      0: { k: { kc: 0 }, stream: ["0", [], ["outer"]] },
+      1: {
+        k: { 0: { 0: "wrap", 1: 1 }, kc: 1 },
+        stream: ["1", [["wrap", -1, null, false]], []],
+      },
+    });
+    view.undoRefs(ref, "event");
+
+    expect(childIds("#to")).toEqual(["wrap"]);
+    expect(find("#card").textContent).toBe("details");
+    expect(view.getHook(find("#card"))).toBeTruthy();
+    expect(events).toEqual(["mount"]);
+    expect(pushed).toEqual([]);
+  });
+
+  // Imagine a `<template data-phx-portal="#target">` containing a joined nested
+  // LiveView `#child`. Directly removing the `<template>` must destroy `#child`
+  // so re-inserting `#child` in a later diff joins a fresh child LiveView.
+  test("direct portal template removal destroys a joined nested LiveView", () => {
+    const portal =
+      '<template id="tp" data-phx-portal="#target"><div id="wrap"><div id="child" data-phx-session="s1" data-phx-parent-id="root" data-phx-root-id="root"></div></div></template>';
+    update({
+      0: portal,
+      s: ['<div id="target"></div><section id="from">', "</section>"],
+    });
+    const child: any = socket.getViewByEl(find("#child"));
+    stubChannel(child);
+    child.onJoin({
+      rendered: { 0: "one", s: ["<b>", "</b>"] },
+      liveview_version: socket.version(),
+    });
+    child.isConnected = () => true;
+
+    update({ 0: "" });
+    expect(child.isDestroyed()).toBe(true);
+    expect(document.getElementById("wrap")).toBeNull();
+
+    update({ 0: portal });
+    const nextChild: any = socket.getViewByEl(find("#child"));
+    expect(nextChild).not.toBe(child);
+    expect(nextChild.el).toBe(find("#child"));
+  });
+
+  // Imagine a `<div id="host" phx-remove=...>` wrapping a `<template data-phx-portal="#target">`.
+  // When `#host` is removed, its transition completes asynchronously; once `#host`
+  // leaves the DOM, the teleported portal content must be swept and its hook destroyed.
+  test("finishing a phx-remove transition on a portal host removes teleported content", () => {
+    let finishTransition: (() => void) | null = null;
+    (socket as any).transitionRemoves = (
+      _els: any,
+      _v: any,
+      cb: () => void,
+    ) => {
+      finishTransition = cb;
+    };
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Card: {
+        mounted() {
+          events.push("mount");
+        },
+        destroyed() {
+          events.push("destroy");
+        },
+      },
+    };
+    update({
+      0: '<div id="host" phx-remove=\'[["hide",{}]]\'><template id="tp" data-phx-portal="#target"><div id="wrap"><p id="card" phx-hook="Card">hi</p></div></template></div>',
+      s: ['<div id="target"></div><section id="from">', "</section>"],
+    });
+    expect(document.getElementById("wrap")).not.toBeNull();
+
+    update({ 0: "" });
+    expect(finishTransition).not.toBeNull();
+    finishTransition!();
+
+    expect(document.getElementById("wrap")).toBeNull();
+    expect(events).toEqual(["mount", "destroy"]);
+  });
 });

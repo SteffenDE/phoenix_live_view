@@ -205,32 +205,12 @@ export default class DOMPatch {
       return existing && existing.isConnected ? existing : null;
     };
 
-    // Report components inside never-mounted evicted/unconsumed stream items,
-    // recursively entering `<template data-phx-portal>` fragments so portal-only
-    // LiveComponents are not leaked on the server (Codex R2 #3).
+    // Report LiveComponents inside never-mounted evicted/unconsumed stream
+    // items, recursively entering `<template data-phx-portal>` fragments so
+    // portal-only components are not leaked on the server.
     const discardUnmountedItem = (root: Element) => {
       this.trackAfterDiscarded(root);
-      const walkPortals = (el: Element) => {
-        if (DOM.isPortalTemplate(el)) {
-          const content = el.content.firstElementChild;
-          if (content) {
-            this.trackAfterDiscarded(content);
-            walkPortals(content);
-          }
-        }
-        if (el.firstElementChild) {
-          DOM.all(el, `template[${PHX_PORTAL}]`, (tpl) => {
-            if (DOM.isPortalTemplate(tpl)) {
-              const content = tpl.content.firstElementChild;
-              if (content) {
-                this.trackAfterDiscarded(content);
-                walkPortals(content);
-              }
-            }
-          });
-        }
-      };
-      walkPortals(root);
+      this.discardDeferredPortalContent(root);
     };
 
     // Only elements whose `phx-remove` transition has already started carry
@@ -386,8 +366,16 @@ export default class DOMPatch {
           const restored = takeStreamRestorable(current, containerEl);
           if (restored && restored.nodeName === current.nodeName) {
             cancelPendingRemove(restored);
+            // A descendant rescued from a row that only existed in a private
+            // lock clone was never mounted; notify it like a new element.
+            const row = restored.closest(`[${PHX_STREAM_REF}]`);
+            const neverMounted =
+              containerEl.isConnected &&
+              !restored.isConnected &&
+              !!row &&
+              !!DOM.private(row, "unmounted");
             current.replaceWith(restored);
-            restoredNodes.add(restored);
+            if (!neverMounted) restoredNodes.add(restored);
             afterMorph.push(() => doMorph(restored, current, true));
             child = next;
             continue;
@@ -404,6 +392,9 @@ export default class DOMPatch {
       targetContainer,
       source,
       withChildren = this.withChildren,
+      // Only a private lock clone holds the complete list of its streams.
+      // Teleported content keeps its rows on the page.
+      completeStreams = this.undoRef !== null,
     ) => {
       const morphCallbacks: MorphdomOptions = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
@@ -436,17 +427,17 @@ export default class DOMPatch {
         // unlocking a private lock clone, which contains the full target list)
         skipFromChildren: (from) => {
           return (
-            this.undoRef === null && from.getAttribute(phxUpdate) === PHX_STREAM
+            !completeStreams && from.getAttribute(phxUpdate) === PHX_STREAM
           );
         },
         onBeforeElChildrenUpdated: (fromEl, toEl) => {
           // Stream items are reconciled by `applyStream`; skip walking
           // existing stream children when `toEl` has no non-stream children.
-          // When unpacking a private lock clone (`undoRef !== null`), `toEl`
+          // When unpacking a private lock clone (`completeStreams`), `toEl`
           // is the complete target list (possibly empty after a reset), so
           // morphdom must walk children normally.
           if (
-            this.undoRef === null &&
+            !completeStreams &&
             fromEl.getAttribute(phxUpdate) === PHX_STREAM &&
             toEl.children.length === 0
           ) {
@@ -487,11 +478,11 @@ export default class DOMPatch {
               "prepend",
             ])
           ) {
-            // When unlocking a private lock clone (`undoRef !== null`), stream
+            // When unlocking a private lock clone (`completeStreams`), stream
             // items that were deleted or evicted while locked are absent from
             // the clone and must be discarded; keep non-stream client nodes.
             if (
-              this.undoRef !== null &&
+              completeStreams &&
               el.parentElement.getAttribute(phxUpdate) === PHX_STREAM &&
               el.hasAttribute(PHX_STREAM_REF)
             ) {
@@ -517,9 +508,11 @@ export default class DOMPatch {
               el.content.firstElementChild?.id || "",
             );
             if (teleportedEl) {
+              this.destroyChildViews(teleportedEl);
               teleportedEl.remove();
               morphCallbacks.onNodeDiscarded!(teleportedEl);
               this.view.dropPortalElementId(teleportedEl.id);
+              DOM.putPrivate(el, "portalDiscarded", true);
             }
           }
 
@@ -631,7 +624,21 @@ export default class DOMPatch {
             // Note: we can't write fromEl.innerHTML = toEl.innerHTML because in Chrome
             // the HTML parser would drop nested forms, even when it should not.
             // https://issues.chromium.org/issues/490290430
-            fromEl.content.replaceChildren(toEl.content.cloneNode(true));
+            const content = toEl.content.cloneNode(true) as DocumentFragment;
+            if (!fromEl.isConnected) {
+              // A portal template waiting in a private lock clone is the only
+              // place holding its stream rows; carry them across template diffs.
+              const streams = `[${phxUpdate}="${PHX_STREAM}"][id]`;
+              DOM.all(fromEl.content, streams, (old) => {
+                const container = content.getElementById(old.id);
+                if (!container) return;
+                const rows = Array.from(old.children).filter((row) =>
+                  row.hasAttribute(PHX_STREAM_REF),
+                );
+                if (rows.length > 0) container.prepend(...rows);
+              });
+            }
+            fromEl.content.replaceChildren(content);
             return false;
           }
 
@@ -737,7 +744,7 @@ export default class DOMPatch {
           deferredStreamDiscards.push(child);
         }
       }
-      // Report any incoming stream items evicted before reaching the DOM (N5)
+      // Report any incoming stream items evicted before reaching the DOM
       // so newly mounted LiveComponents inside them are destroyed on the server.
       for (const [id, itemEl] of items) {
         if (!finalSet.has(id)) {
@@ -749,7 +756,7 @@ export default class DOMPatch {
       //    non-stream children. Only newly inserted, transferred, or explicitly
       //    repositioned items (re-entered after delete/reset/limit) are moved,
       //    so untouched siblings, fading phx-remove rows, and client-added nodes
-      //    stay in place (B1/B2).
+      //    stay in place.
       let anchor: Element | null = nonStreamAnchor;
       let frag: DocumentFragment | null = null;
       let fragAdded: Element[] = [];
@@ -959,25 +966,14 @@ export default class DOMPatch {
         if (!el.isConnected) {
           this.destroyChildViews(el);
           this.trackAfterDiscarded(el);
+          this.discardDeferredPortalContent(el);
         }
       }
 
       // check for any teleported elements that are not in the view any more
-      // and remove them
-      this.view.portalElementIds.forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) {
-          const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
-          if (srcId) {
-            const source = document.getElementById(srcId);
-            if (!source) {
-              el.remove();
-              this.onNodeDiscarded(el);
-              this.view.dropPortalElementId(id);
-            }
-          }
-        }
-      });
+      // and remove them (loop so nested portals inside a removed portal are
+      // swept too).
+      this.sweepUnusedPortals((el) => this.onNodeDiscarded(el));
     });
 
     if (liveSocket.isDebugEnabled()) {
@@ -1076,12 +1072,53 @@ export default class DOMPatch {
     }
   }
 
+  private sweepUnusedPortals(onRemoved: (el: Element) => void) {
+    let removed = true;
+    while (removed) {
+      removed = false;
+      for (const id of Array.from(this.view.portalElementIds)) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
+        if (srcId && !document.getElementById(srcId)) {
+          this.destroyChildViews(el);
+          el.remove();
+          this.view.dropPortalElementId(id);
+          onRemoved(el);
+          removed = true;
+        }
+      }
+    }
+  }
+
+  private discardDeferredPortalContent(root: Element) {
+    const inspect = (tpl: Element) => {
+      if (!DOM.isPortalTemplate(tpl) || DOM.private(tpl, "portalDiscarded")) {
+        return;
+      }
+      const content = tpl.content.firstElementChild;
+      if (!content) return;
+      // If the portal already teleported to the live document, its teleported
+      // copy owns cleanup via direct teardown or `sweepUnusedPortals`.
+      if (content.id && document.getElementById(content.id)) return;
+      this.trackAfterDiscarded(content);
+      this.discardDeferredPortalContent(content);
+    };
+    inspect(root);
+    if (root.firstElementChild) {
+      DOM.all(root, `template[${PHX_PORTAL}]`, inspect);
+    }
+  }
+
   private onNodeDiscarded(el) {
     // nested view handling
     if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
       this.liveSocket.destroyViewByEl(el);
     }
     this.trackAfterDiscarded(el);
+    if (el instanceof Element) {
+      this.discardDeferredPortalContent(el);
+    }
   }
 
   private maybePendingRemove(node) {
@@ -1236,7 +1273,7 @@ export default class DOMPatch {
       // Mark rows as actively fading and reset change-tracking for components
       // inside them: because already-fading elements are not reused, a
       // re-insert before the fade ends must render full HTML rather than a
-      // `data-phx-skip` shell (R2-2).
+      // `data-phx-skip` shell.
       pendingRemoves.forEach((el) => DOM.putPrivate(el, "fading", true));
       this.view.resetComponentRenders(pendingRemoves);
       liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
@@ -1252,6 +1289,7 @@ export default class DOMPatch {
           el.remove();
         });
         if (stillRemoving.length > 0) {
+          this.sweepUnusedPortals((el) => stillRemoving.push(el));
           this.trackAfterTransitionsDiscarded(stillRemoving);
         }
       });
@@ -1393,8 +1431,8 @@ export default class DOMPatch {
     toTeleport.setAttribute(PHX_TELEPORTED_SRC, el.id);
     // We need to clone the element, because in some cases morphdom might
     // morph the same element multiple times and morphdom modifies the source
-    // element.
-    morph(portalTarget, toTeleport.cloneNode(true), true);
+    // element. Teleported content never uses complete-list stream replay.
+    morph(portalTarget, toTeleport.cloneNode(true), true, false);
     toTeleport.removeAttribute(PHX_TELEPORTED_REF);
     toTeleport.removeAttribute(PHX_TELEPORTED_SRC);
     // store a reference to the teleported element in the view
