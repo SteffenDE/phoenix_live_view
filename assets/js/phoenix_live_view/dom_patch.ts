@@ -311,6 +311,8 @@ export default class DOMPatch {
         portalCallbacks.push(() =>
           clone ? this.patchPortal(el, el, morph) : this.teleport(el, morph),
         );
+      } else if (!isFromClone && el instanceof HTMLTemplateElement) {
+        this.view.noteIgnoredContent(el, el);
       }
       if (clone) return;
 
@@ -628,6 +630,10 @@ export default class DOMPatch {
             // https://issues.chromium.org/issues/490290430
             fromEl.content.replaceChildren(toEl.content.cloneNode(true));
             return false;
+          }
+
+          if (!isFromClone && toEl instanceof HTMLTemplateElement) {
+            this.view.noteIgnoredContent(fromEl, toEl);
           }
 
           // skip patching focused inputs unless explicitly opted in or focus is

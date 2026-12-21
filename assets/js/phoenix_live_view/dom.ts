@@ -311,6 +311,12 @@ const DOM = {
     );
   },
 
+  copyIgnoredCIDs(target: Element, source: Element) {
+    const cids = this.private(source, "ignoredCIDs");
+    if (cids) this.putPrivate(target, "ignoredCIDs", cids);
+    else this.deletePrivate(target, "ignoredCIDs");
+  },
+
   copyPrivates(target, source) {
     if (source[PHX_PRIVATE]) {
       target[PHX_PRIVATE] = source[PHX_PRIVATE];

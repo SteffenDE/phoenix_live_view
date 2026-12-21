@@ -1005,4 +1005,129 @@ describe("leaving an ignored region", () => {
     expect(by("card")?.hasAttribute("data-phx-skip")).toBe(false);
     expect(calls).toEqual([]);
   });
+
+  // Imagine parent CID 1 and nested child CID 2 rendered into an existing
+  // `phx-update="ignore"` slot, then a component-only `send_update` makes
+  // parent 1 drop child 2 while parent 1 stays in the ignored slot. Because
+  // only root CID 1 is anchored on the ignored element (and descendants are
+  // followed via `Rendered`), child 2 must be destroyed cleanly without leak.
+  test.each([false, true])(
+    "send_update removing a hidden child while its parent stays in an ignored slot releases the child (lock=%s)",
+    async (locked) => {
+      update({
+        0: "",
+        s: [
+          '<section id="from"><div id="slot" phx-update="ignore">',
+          "</div></section>",
+        ],
+      });
+      const ref = locked
+        ? view.putRef(
+            [{ el: by("from"), lock: true, loading: true }],
+            "event",
+            "click",
+          )[0]
+        : null;
+      update({
+        0: 1,
+        c: {
+          1: { 0: 2, r: 1, s: ['<article id="parent">', "</article>"] },
+          2: { 0: "shown", r: 1, s: ['<div id="child">', "</div>"] },
+        },
+      });
+      expect(by("slot")?.childElementCount).toBe(0);
+      expect(await flush()).toEqual([]);
+
+      update({ c: { 1: { 0: "" } } });
+      if (ref !== null) view.undoRefs(ref, "event");
+      expect(await flush()).toEqual([2]);
+      expect(Object.keys(view.rendered.get().c)).toEqual(["1"]);
+
+      calls = [];
+      update({ 0: "" });
+      expect(await flush()).toEqual([1]);
+    },
+  );
+
+  // Imagine a retained stream row containing a plain `<template>` holding a
+  // LiveComponent. Anchoring the hidden root CID on `<template>` keeps the
+  // component alive across updates (unlocked or locked), renders it in full
+  // when moved out, and releases it when cleared or when the row is deleted.
+  test.each([
+    [false, "delete-row"],
+    [true, "delete-row"],
+    [false, "clear-template"],
+    [true, "clear-template"],
+    [false, "move-out"],
+    [true, "move-out"],
+  ] as const)(
+    "a plain template in a retained stream row keeps its component until removed (lock=%s, %s)",
+    async (locked, outcome) => {
+      update({
+        0: {
+          k: { kc: 0 },
+          s: [
+            '<article id="',
+            '"><template id="tpl">',
+            "</template></article>",
+          ],
+        },
+        1: "",
+        s: [
+          '<section id="rows" phx-update="stream">',
+          '</section><aside id="visible">',
+          "</aside>",
+        ],
+      });
+      const ref = locked
+        ? view.putRef(
+            [{ el: by("rows"), lock: true, loading: true }],
+            "event",
+            "click",
+          )[0]
+        : null;
+      update({
+        0: {
+          k: { 0: { 0: "rows-1", 1: 1 }, kc: 1 },
+          stream: ["0", [["rows-1", -1, null, false]], []],
+        },
+        c: { 1: { 0: "shown", r: 1, s: ['<div id="child">', "</div>"] } },
+      });
+      if (ref !== null) view.undoRefs(ref, "event");
+      expect(
+        (by("tpl") as HTMLTemplateElement).content.querySelector("#child")
+          ?.textContent,
+      ).toBe("shown");
+      expect(await flush()).toEqual([]);
+
+      update({ c: { 1: { 0: "edited" } } });
+      expect(await flush()).toEqual([]);
+
+      const next = locked
+        ? view.putRef(
+            [{ el: by("rows"), lock: true, loading: true }],
+            "event",
+            "click",
+          )[0]
+        : null;
+      if (outcome === "delete-row") {
+        update({ 0: { k: { kc: 0 }, stream: ["0", [], ["rows-1"]] } });
+      } else {
+        update({
+          0: {
+            k: { 0: { 0: "rows-1", 1: "" }, kc: 1 },
+            stream: ["0", [["rows-1", -1, null, false]], []],
+          },
+          1: outcome === "move-out" ? 1 : "",
+        });
+      }
+      if (next !== null) view.undoRefs(next, "event");
+      if (outcome === "move-out") {
+        expect(by("visible")?.textContent).toBe("edited");
+        expect(await flush()).toEqual([]);
+      } else {
+        expect(await flush()).toEqual([1]);
+      }
+    },
+  );
 });

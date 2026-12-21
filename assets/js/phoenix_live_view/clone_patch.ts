@@ -104,13 +104,17 @@ export default class ClonePatch {
     } else {
       const target = this.targetOf(node, !!this.view.getHook(el));
       if (this.callbacks.onBeforeElUpdated(el, target) !== false) {
+        if (node instanceof HTMLTemplateElement) {
+          DOM.copyIgnoredCIDs(el, node);
+          (el as HTMLTemplateElement).content.replaceChildren(
+            node.content.cloneNode(true),
+          );
+        }
         syncAttributes(el, target);
         this.callbacks.onElUpdated(el);
         this.patchChildren(node, el, target);
       } else if (DOM.isIgnored(el, this.view.binding("update"))) {
-        const ignoredCIDs = DOM.private(node, "ignoredCIDs");
-        if (ignoredCIDs) DOM.putPrivate(el, "ignoredCIDs", ignoredCIDs);
-        else DOM.deletePrivate(el, "ignoredCIDs");
+        DOM.copyIgnoredCIDs(el, node);
         this.patchInside(node);
       }
     }
@@ -303,6 +307,7 @@ export default class ClonePatch {
     if (DOM.isPortalTemplate(node)) {
       this.portals.push([node, el]);
     } else if (node instanceof HTMLTemplateElement) {
+      DOM.copyIgnoredCIDs(el, node);
       (el as HTMLTemplateElement).content.replaceChildren(
         node.content.cloneNode(true),
       );

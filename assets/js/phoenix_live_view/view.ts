@@ -3197,6 +3197,7 @@ export default class View {
   private walkRenderedCIDs(
     roots: Iterable<number>,
     includeView = false,
+    descendantsOnly = false,
   ): Set<number> {
     const reached = new Set<number>();
     const components = this.rendered?.get()[COMPONENTS];
@@ -3227,42 +3228,57 @@ export default class View {
     if (includeView) walk(this.rendered!.get());
     for (const cid of roots) {
       if (!reached.has(cid) && components[cid]) {
-        reached.add(cid);
+        if (!descendantsOnly) reached.add(cid);
         walk(components[cid]);
       }
     }
     return reached;
   }
 
-  // Track CIDs skipped by `phx-update="ignore"` directly on the ignored DOM
-  // element so retained stream rows (whose `Rendered` entries are cleared
-  // after render), rejoins into ignore, and in-flight returns into ignore keep
-  // their hidden references alive until the ignored element updates or leaves.
+  // Anchor CIDs hidden inside `phx-update="ignore"` elements or plain
+  // `<template>` fragments directly on the owning DOM element so retained
+  // stream rows (whose `Rendered` entries are cleared after render), rejoins,
+  // and in-flight returns keep their hidden roots alive until updated or
+  // removed. Store only the roots of the hidden component graph and follow
+  // current descendants via `Rendered` so a `send_update` that drops a child
+  // under a hidden parent releases that child cleanly.
   noteIgnoredContent(fromEl: Element, toEl: Element) {
-    const cids = toEl.firstElementChild
-      ? this.componentIDsIn([toEl], true)
-      : [];
-    if (cids.length > 0) {
-      this.skippedComponents = true;
-      DOM.putPrivate(fromEl, "ignoredCIDs", cids);
-      const components = this.rendered?.get()[COMPONENTS];
-      if (components) {
-        for (const cid of cids) {
-          if (components[cid] && !this.hasComponent(cid)) {
-            this.rendered!.resetRender(cid);
-            this.unmountedAlive.add(cid);
-          }
-        }
+    const cids = new Set<number>();
+    const scan = (root: Element | DocumentFragment) => {
+      if (!root.firstElementChild) return;
+      this.collectCIDs(DOM.all(root, this.componentSelector()), cids);
+      for (const template of DOM.all(root, "template")) {
+        scan((template as HTMLTemplateElement).content);
       }
-    } else {
+    };
+    scan(toEl instanceof HTMLTemplateElement ? toEl.content : toEl);
+    if (!cids.size) {
       DOM.deletePrivate(fromEl, "ignoredCIDs");
+      return;
+    }
+    const nested =
+      cids.size > 1 ? this.walkRenderedCIDs(cids, false, true) : null;
+    const anchors = Array.from(cids).filter((cid) => !nested?.has(cid));
+    this.skippedComponents = true;
+    DOM.putPrivate(fromEl, "ignoredCIDs", anchors);
+    for (const cid of cids) {
+      if (this.pendingRemovalCIDs) {
+        this.pendingRemovalCIDs.add(cid);
+      } else if (
+        this.rendered?.get()[COMPONENTS]?.[cid] &&
+        !this.hasComponent(cid)
+      ) {
+        // Joins run outside a removal batch.
+        this.rendered.resetRender(cid);
+        this.unmountedAlive.add(cid);
+      }
     }
   }
 
   private collectIgnoredCIDs(): Set<number> {
     const cids = new Set<number>();
     if (!this.skippedComponents) return cids;
-    const selector = `[${this.binding(PHX_UPDATE)}="ignore"],[data-phx-update="ignore"]`;
+    const selector = `[${this.binding(PHX_UPDATE)}="ignore"],[data-phx-update="ignore"],template`;
     const addFrom = (el: Element) => {
       if (el.isConnected && !this.ownsElement(el)) return;
       const stored: number[] | undefined = DOM.private(el, "ignoredCIDs");
