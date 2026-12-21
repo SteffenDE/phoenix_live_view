@@ -364,6 +364,9 @@ describe("leaving an ignored region", () => {
     calls = [];
     view.pushWithReply = (_ref: any, event: string, { cids }: any) =>
       new Promise((resolve) => calls.push({ event, cids, resolve }));
+  });
+
+  const showCounter = () => {
     update({
       0: 1,
       1: "",
@@ -377,7 +380,7 @@ describe("leaving an ignored region", () => {
       c: { 1: { 0: "42", r: 1, s: ['<div id="counter">', "</div>"] } },
     });
     expect(by("counter")?.textContent).toBe("42");
-  });
+  };
 
   afterEach(() => {
     socket.destroyAllViews();
@@ -392,6 +395,7 @@ describe("leaving an ignored region", () => {
   test.each([0, 1, 2])(
     "returning an unchanged component after %i unrelated updates",
     async (ticks) => {
+      showCounter();
       update({ 0: "", 1: 1 });
       expect(by("counter")).toBeNull();
       for (let i = 1; i <= ticks; i++) update({ 2: String(i) });
@@ -409,6 +413,7 @@ describe("leaving an ignored region", () => {
   test.each(["normal", "locked", "in-flight"])(
     "the last reference is removed from ignore (%s)",
     async (mode) => {
+      showCounter();
       if (mode === "locked") {
         const ref = view.putRef(
           [{ el: by("from"), lock: true, loading: true }],
@@ -432,6 +437,66 @@ describe("leaving an ignored region", () => {
       update({ 1: "" });
       expect(await flush()).toEqual([1]);
       expect(view.rendered.get().c[1]).toBeUndefined();
+    },
+  );
+
+  // The locked parent still references its hidden child after the copy
+  // drops the whole subtree. An unrelated ignored div must make no difference.
+  test.each(["return", "other-ignore", "delete"])(
+    "a child must not be deleted ahead of its locked parent (%s)",
+    async (mode) => {
+      update({
+        0: 1,
+        1: "",
+        2:
+          mode === "other-ignore"
+            ? '<div id="unrelated" phx-update="ignore"></div>'
+            : "",
+        s: [
+          '<section id="from">',
+          '</section><section id="to">',
+          "</section>",
+          "",
+        ],
+        c: {
+          1: {
+            0: 2,
+            1: "",
+            r: 1,
+            s: [
+              '<article id="parent"><div id="shown">',
+              '</div><div id="slot" phx-update="ignore">',
+              "</div></article>",
+            ],
+          },
+          2: { 0: "shown", r: 1, s: ['<div id="counter">', "</div>"] },
+        },
+      });
+      expect(by("counter")?.textContent).toBe("shown");
+      // The child is still referenced by its parent, but has no DOM element.
+      update({ c: { 1: { 0: "", 1: 2 }, 2: { 0: "hidden" } } });
+      expect(by("counter")).toBeNull();
+      expect(calls).toEqual([]);
+
+      const ref = view.putRef(
+        [{ el: by("from"), lock: true, loading: true }],
+        "event",
+        "click",
+      )[0];
+      update({ 0: "" });
+      expect(by("from")?.contains(by("parent"))).toBe(true);
+      const early = await flush();
+      if (mode !== "delete") update({ 1: 1 });
+      view.undoRefs(ref, "event");
+      expect(early).toEqual([]);
+      if (mode === "delete") {
+        expect((await flush()).sort()).toEqual([1, 2]);
+      } else {
+        expect(by("to")?.contains(by("parent"))).toBe(true);
+        update({ c: { 1: { 0: 2, 1: "" }, 2: { 0: "visible" } } });
+        expect(by("counter")?.textContent).toBe("visible");
+        expect(calls).toEqual([]);
+      }
     },
   );
 });

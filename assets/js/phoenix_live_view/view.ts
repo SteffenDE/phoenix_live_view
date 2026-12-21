@@ -3341,7 +3341,9 @@ export default class View {
         (root instanceof Element && root.matches(selector)) ||
         !!root.querySelector(selector),
     );
-    if (!hasIgnored) return cids;
+    // A parent removed from the copy can still own an ignored child until
+    // it leaves the page. Check its rendered references during that wait.
+    if (!hasIgnored && !this.clone?.waitingForRemoval.size) return cids;
 
     // Include visible components as starting points because `Rendered` frees
     // stream entries after each patch, while the global component cache still
