@@ -3267,8 +3267,9 @@ export default class View {
   private withRenderedChildren(
     cids: number[],
     present?: (cid: number) => boolean,
+    includeView = false,
   ): number[] {
-    if (cids.length === 0) return cids;
+    if (cids.length === 0 && !includeView) return cids;
     const components = this.rendered?.get()[COMPONENTS];
     if (!components) return cids;
     const all = new Set<number>(cids);
@@ -3283,6 +3284,7 @@ export default class View {
       } else if (node && typeof node === "object") {
         for (const key in node) {
           if (
+            key === COMPONENTS ||
             key === "s" ||
             key === "r" ||
             key === "p" ||
@@ -3294,10 +3296,40 @@ export default class View {
         }
       }
     };
+    if (includeView) walk(this.rendered!.get());
     for (const cid of cids) {
       if (components[cid]) walk(components[cid]);
     }
     return all.size === cids.length ? cids : Array.from(all);
+  }
+
+  // An ignored region can reference a CID in `Rendered` without ever mounting
+  // its element. Recheck on confirmation in case placement moved during the
+  // `cids_will_destroy` handshake.
+  private excludeIgnoredReferences(
+    cids: number[],
+    present: Set<number> | null,
+  ): number[] {
+    if (!cids.length) return cids;
+    const selector = `[${this.binding(PHX_UPDATE)}="ignore"],[data-phx-update="ignore"]`;
+    const roots = this.clone
+      ? this.clone.roots()
+      : [this.portalElementIds.size ? document : this.el];
+    const hasIgnored = roots.some(
+      (root) =>
+        (root instanceof Element && root.matches(selector)) ||
+        !!root.querySelector(selector),
+    );
+    if (!hasIgnored) return cids;
+
+    // Include visible components as starting points because `Rendered` frees
+    // stream entries after each patch, while the global component cache still
+    // holds removed components and must not count as a placement itself.
+    const active = present ?? this.collectPresentCIDs();
+    const referenced = new Set(
+      this.withRenderedChildren([...active], undefined, true),
+    );
+    return cids.filter((cid) => !referenced.has(cid));
   }
 
   maybePushComponentsDestroyed(destroyedCIDs) {
@@ -3311,6 +3343,8 @@ export default class View {
       present ??= this.collectPresentCIDs();
       return present.has(cid);
     });
+
+    willDestroyCIDs = this.excludeIgnoredReferences(willDestroyCIDs, present);
 
     const onError = (result, cids) => {
       if (!this.isDestroyed()) {
@@ -3367,6 +3401,10 @@ export default class View {
               stillPresent ? !stillPresent.has(cid) : !this.hasComponent(cid),
             );
 
+            completelyDestroyCIDs = this.excludeIgnoredReferences(
+              completelyDestroyCIDs,
+              stillPresent,
+            );
             const destroyingSet = new Set(completelyDestroyCIDs);
             for (const cid of latest) {
               if (!destroyingSet.has(cid) && !this.destroyReports.has(cid)) {

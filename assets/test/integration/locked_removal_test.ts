@@ -220,3 +220,122 @@ describe("removal while a placement waits behind a lock", () => {
     expect(calls).toEqual([]);
   });
 });
+
+describe("children referenced inside ignored regions", () => {
+  let socket: LiveSocket;
+  let view: any;
+  let calls: { event: string; cids: number[]; resolve: (value: any) => void }[];
+  const by = (id: string) => document.getElementById(id)!;
+  const update = (diff: object) => view.update(diff, []);
+  const hold = () =>
+    view.putRef(
+      [{ el: by("from"), lock: true, loading: true }],
+      "event",
+      "click",
+    )[0];
+  const ack = (ref: number) => view.undoRefs(ref, "event");
+  const child = () => ({ 0: "first", r: 1, s: ['<i id="first">', "</i>"] });
+  const flush = async () => {
+    for (const call of calls) {
+      call.resolve({ type: "ok", resp: { cids: call.cids } });
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    return calls
+      .filter((c) => c.event === "cids_destroyed")
+      .flatMap((c) => c.cids)
+      .sort();
+  };
+
+  beforeEach(() => {
+    socket = new LiveSocket("/live", Socket);
+    const el = rootContainer("");
+    el.setAttribute("data-phx-session", "session");
+    view = simulateJoinedView(el, socket);
+    calls = [];
+    view.pushWithReply = (_ref: any, event: string, { cids }: any) =>
+      new Promise((resolve) => calls.push({ event, cids, resolve }));
+    update({
+      0: 1,
+      1: "",
+      2: "0",
+      s: [
+        '<section id="from">',
+        '</section><div id="to" phx-update="ignore">',
+        '</div><span id="tick">',
+        "</span>",
+      ],
+      c: {
+        1: {
+          0: "",
+          r: 1,
+          s: [
+            '<div id="parent"><div id="ig" phx-update="ignore">',
+            "</div></div>",
+          ],
+        },
+      },
+    });
+  });
+
+  afterEach(() => {
+    socket.destroyAllViews();
+    document.body.innerHTML = "";
+  });
+
+  // Imagine the following DOM and sequence of events:
+  //   1. Parent component 1 renders child 2 inside its ignored `#ig` div.
+  //   2. In one diff, the view removes parent 1 and renders child 2 inside the
+  //      LiveView's ignored `#to` div (or removes both in `"remove"` mode).
+  //   3. Because child 2 has no DOM element in either ignored region,
+  //      `excludeIgnoredReferences` must check active `Rendered` references so
+  //      only parent 1 is destroyed and subsequent view updates do not crash.
+  test.each(["normal", "locked", "remove"])(
+    "a child moves to another ignored region in the same diff (%s)",
+    async (mode) => {
+      update({ c: { 1: { 0: 2 }, 2: child() } });
+      expect(by("ig").childElementCount).toBe(0);
+      const ref = mode === "locked" ? hold() : null;
+      update(
+        mode === "remove"
+          ? { 0: "" }
+          : { 0: "", 1: 2, c: { 2: { 0: "moved" } } },
+      );
+      if (ref !== null) ack(ref);
+      const deleted = await flush();
+      expect(by("to").childElementCount).toBe(0);
+      update({ 2: "1" });
+      expect(by("tick").textContent).toBe("1");
+      expect(deleted).toEqual(mode === "remove" ? [1, 2] : [1]);
+    },
+  );
+
+  // An unseen child was added and cleared under a locked removed parent, then
+  // placed inside the LiveView's ignored `#to` div before unlock. Unlocking
+  // must keep child 2 alive because the view still references it.
+  test("an unseen child is still referenced by the view at unlock", async () => {
+    const ref = hold();
+    update({ 0: "" });
+    update({ c: { 1: { 0: 2 }, 2: child() } });
+    update({ c: { 1: { 0: "" } } });
+    update({ 1: 2, c: { 2: { 0: "moved" } } });
+    ack(ref);
+    const deleted = await flush();
+    update({ 2: "1" });
+    expect(by("tick").textContent).toBe("1");
+    expect(deleted).toEqual([1]);
+  });
+
+  // Child 2 returns inside the LiveView's ignored `#to` div while
+  // `cids_will_destroy` is in flight; confirmation must recheck ignored
+  // references so child 2 is not destroyed.
+  test("the child returns inside ignore while cids_will_destroy is pending", async () => {
+    update({ c: { 1: { 0: 2 }, 2: child() } });
+    update({ 0: "" });
+    expect(calls[0].cids).toContain(2);
+    update({ 1: 2 });
+    const deleted = await flush();
+    update({ 2: "1" });
+    expect(by("tick").textContent).toBe("1");
+    expect(deleted).toEqual([1]);
+  });
+});
