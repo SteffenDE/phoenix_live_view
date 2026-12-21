@@ -543,6 +543,7 @@ const DOM = {
     if (el instanceof Element && DOM.isPortalTemplate(el)) {
       return [el, ...DOM.portalRoots(el.content)];
     }
+    if (!el.firstElementChild) return [el];
     const portals = DOM.all(el, `template[${PHX_PORTAL}]`);
     return [
       el,

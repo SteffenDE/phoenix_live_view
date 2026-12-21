@@ -1181,16 +1181,12 @@ export default class View {
       clone.pendingRemoval,
     );
     removed.push(...discarded);
-    const cids = this.componentIDsIn(removed);
-    if (places.unmounted.length > 0) {
-      const seen = new Set(cids);
-      for (const cid of this.componentIDsIn(places.unmounted, true)) {
-        if (!seen.has(cid)) {
-          seen.add(cid);
-          cids.push(cid);
-        }
-      }
-    }
+    // Include portal template contents: a portal removed before its locked
+    // source unlocks only ever existed inside the copy.
+    const cids = this.componentIDsIn(
+      places.unmounted.length > 0 ? [...removed, ...places.unmounted] : removed,
+      true,
+    );
     // They can still be visible in a locked element, but must be rendered
     // completely if the server adds them back.
     const presentInClone =
@@ -1363,9 +1359,13 @@ export default class View {
   // Remove the content of portals whose template is not on the page anymore.
   private removeUnusedPortals(pruneCids: boolean) {
     if (this.portalElementIds.size === 0) return;
+    // A parked root can itself be the portal <template> (e.g. a streamed
+    // portal row waiting for a locked destination), so reuse parkedElements
+    // which checks both roots and descendants.
+    const selector = `template[${PHX_PORTAL}]`;
     const templates = new Set(
-      [document, ...(this.clone?.parked.values() || [])].flatMap((root) =>
-        DOM.all(root, `template[${PHX_PORTAL}]`).map(({ id }) => id),
+      [...DOM.all(document, selector), ...this.parkedElements(selector)].map(
+        ({ id }) => id,
       ),
     );
     this.portalElementIds.forEach((id) => {
@@ -3171,9 +3171,11 @@ export default class View {
         clone,
       });
       patch.perform(false);
-      // Index any newly rendered child components inside the waiting parent so
-      // they are tracked and destroyed together if the parent never returns (Codex R3 #2).
-      this.indexComponents([target], waiting);
+      // Index any newly rendered child components inside the waiting parent
+      // (using waiting.get(cid) in case morphdom replaced the detached root
+      // tag) so they are tracked and destroyed together if the parent never
+      // returns (Codex R3 #2).
+      this.indexComponents([waiting.get(cid)!], waiting);
     }
   }
 

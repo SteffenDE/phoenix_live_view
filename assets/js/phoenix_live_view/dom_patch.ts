@@ -162,7 +162,7 @@ export default class DOMPatch {
       this;
     const reportError = (code, message, metadata, context?) =>
       view.logError(code, message, metadata, context);
-    const { targetContainer } = this;
+    let { targetContainer } = this;
     // Detached components have their own stream rows outside all view roots.
     const detached =
       clone &&
@@ -173,7 +173,13 @@ export default class DOMPatch {
     const findScopedById = (id: string): Element | null => {
       if (detached) {
         if (targetContainer.id === id) return targetContainer;
-        return targetContainer.querySelector(`#${CSS.escape(id)}`);
+        // Include portal template contents inside a detached waiting component
+        // so streams rendered inside a portal still receive their rows.
+        for (const root of DOM.portalRoots(targetContainer)) {
+          const el = root.querySelector(`#${CSS.escape(id)}`);
+          if (el) return el;
+        }
+        return null;
       }
       if (clone) return clone.byId(id);
       const byId = document.getElementById(id);
@@ -983,6 +989,22 @@ export default class DOMPatch {
       // a component can have a new root element
       if (parent && targetContainer.parentNode !== parent)
         clone?.markVisited(parent);
+
+      // A detached waiting component has no parent to retain a replacement
+      // root when its tag changes (e.g. <article> -> <main>). Update its
+      // pendingRemoval entry and re-scope subsequent stream ops to the new root.
+      if (
+        detached &&
+        morphedRoot instanceof Element &&
+        morphedRoot !== targetContainer
+      ) {
+        clone!.pendingRemoval.set(
+          view.componentID(targetContainer)!,
+          morphedRoot,
+        );
+        targetContainer = morphedRoot;
+        this.targetContainer = morphedRoot;
+      }
 
       // Drain portals, incoming stream ops, and deferred post-restore morphs
       // in a small fixed-point loop so portals and nested streams settle together.
