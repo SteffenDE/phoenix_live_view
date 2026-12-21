@@ -27,6 +27,10 @@ export default class ViewClone {
   needsPatch = false;
   /** Elements that moved into a locked element. They are not on the page for now. */
   readonly parked = new Map<string, Element>();
+  /** CIDs removed from the copy while a lock/fade still keeps them on the page. */
+  readonly waitingForRemoval = new Set<number>();
+  /** Intermediate child CIDs rendered under `waitingForRemoval` before unlock. */
+  readonly unseenChildren = new Set<number>();
   // Elements that a patch visited and that the page did not receive yet. The server sent
   // nothing for the other ones, so the page keeps its own version of them.
   readonly visited = new Set<Node>();
@@ -226,7 +230,9 @@ export default class ViewClone {
     DOM.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
       if (
         el.contains(child) &&
-        this.view.ownsElement(child) &&
+        // A detached parked wrapper has no enclosing view (`closestViewEl` is
+        // null). Still skip internals of nested LiveViews, which have their own.
+        (this.view.ownsElement(child) || !DOM.closestViewEl(child)) &&
         DOM.private(child, "fading") !== this.view.id &&
         this.has(child)
       ) {
