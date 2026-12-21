@@ -32,6 +32,8 @@ export default class ViewClone {
   readonly visited = new Set<Node>();
   /** Stream items that a patch put at a new position in the copy. */
   readonly moved = new WeakSet<Node>();
+  /** CIDs removed from the copy while a lock/fade may still keep them visible. */
+  readonly removedCIDs = new Set<number>();
   // The nodes on the page that belong to the nodes of the copy, and the other way around
   private links = new WeakMap<Node, Node>();
   private origins = new WeakMap<Node, Node>();
@@ -43,6 +45,7 @@ export default class ViewClone {
     const doc = document.implementation.createHTMLDocument("");
     this.el = doc.importNode(view.el, true);
     this.linkAll(this.el, view.el);
+    this.dropFading(view.el);
     doc.body.appendChild(this.el);
 
     // Nested LiveViews update themselves.
@@ -50,6 +53,19 @@ export default class ViewClone {
     DOM.findPhxSticky(this.el).forEach((el) => el.replaceChildren());
     this.copyPortals();
     this.roots().forEach((root) => this.clean(root));
+  }
+
+  // The server already removed elements that are fading out on the page;
+  // drop their copies so a later diff does not resurrect them (Claude R4-1).
+  private dropFading(onPage: Element) {
+    const removeAttr = this.view.binding("remove");
+    const dropIfRemoving = (el: Element) => {
+      if (DOM.private(el, "removing") === this.view.id) {
+        (this.inCopy(el) as Element | undefined)?.remove();
+      }
+    };
+    if (onPage.hasAttribute(removeAttr)) dropIfRemoving(onPage);
+    DOM.all(onPage, `[${removeAttr}]`, dropIfRemoving);
   }
 
   /** Must be called for each element that a patch updates in the copy. */
@@ -91,9 +107,13 @@ export default class ViewClone {
     const existing = this.findExisting(node);
     if (!existing) return null;
     const root = this.inCopy(existing)?.getRootNode();
+    // Only reject origins still reachable in the current copy or its active
+    // portal templates (a removed template's DocumentFragment is stale - Codex R4 #5).
     if (
       root &&
-      (root === this.el.ownerDocument || root instanceof DocumentFragment)
+      (root === this.el.ownerDocument ||
+        (root instanceof DocumentFragment &&
+          this.portalFragments().includes(root)))
     )
       return null;
     this.link(node, existing);
@@ -120,9 +140,7 @@ export default class ViewClone {
     return this.roots().flatMap((root) => DOM.all(root, selector));
   }
 
-  byId(id: string): Element | null {
-    const direct = this.el.ownerDocument.getElementById(id);
-    if (direct) return direct;
+  private portalFragments(): DocumentFragment[] {
     // Cache portal fragments per update so ordinary non-portal <template> tags
     // do not trigger a full DOM scan on every new stream row insert.
     if (!this.portalRootsCache) {
@@ -135,7 +153,13 @@ export default class ViewClone {
         }
       }
     }
-    for (const frag of this.portalRootsCache) {
+    return this.portalRootsCache;
+  }
+
+  byId(id: string): Element | null {
+    const direct = this.el.ownerDocument.getElementById(id);
+    if (direct) return direct;
+    for (const frag of this.portalFragments()) {
       const el = frag.getElementById(id);
       if (el) return el;
     }
@@ -169,10 +193,7 @@ export default class ViewClone {
     for (const v of this.visited) {
       if (v.isConnected) continue;
       if (!portalFragments) {
-        portalFragments = new Set<Node>();
-        for (const root of this.roots()) {
-          if (root instanceof DocumentFragment) portalFragments.add(root);
-        }
+        portalFragments = new Set<Node>(this.portalFragments());
       }
       if (!portalFragments.has(v.getRootNode())) {
         this.visited.delete(v);
@@ -184,23 +205,28 @@ export default class ViewClone {
    * Keep all parts of a removed element that are still in the copy. Only the removed
    * element itself runs phx-remove. It keeps the rest of its content while it fades.
    */
-  park(el: Element, isInside = false): boolean {
+  park(el: Element): boolean {
+    const isFading = (node: Element) =>
+      DOM.private(node, "fading") === this.view.id;
     // An element already fading from an earlier diff must finish its transition
     // rather than being parked/cut short when its ID is reinserted elsewhere (R2-5).
-    if (DOM.private(el, "fading") === this.view.id) return false;
+    if (isFading(el)) return false;
     if (this.has(el)) {
       this.parked.set(ViewClone.keyOf(el)!, el);
       return true;
     }
-    const isFading = !isInside && el.hasAttribute(this.view.binding("remove"));
+    // Single document-order pass: removing a parked descendant excludes its
+    // own subtree via `el.contains(child)` without exponential recursion (R4-2).
     DOM.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
       if (
         el.contains(child) &&
         this.view.ownsElement(child) &&
-        (!isFading || this.has(child)) &&
-        this.park(child, true)
-      )
+        !isFading(child) &&
+        this.has(child)
+      ) {
+        this.parked.set(ViewClone.keyOf(child)!, child);
         child.remove();
+      }
     });
     return false;
   }
@@ -270,6 +296,7 @@ export default class ViewClone {
       if (teleported?.hasAttribute(PHX_TELEPORTED_REF)) {
         const copy = this.el.ownerDocument.importNode(teleported, true);
         this.linkAll(copy, teleported);
+        this.dropFading(teleported);
         copy.removeAttribute(PHX_TELEPORTED_REF);
         copy.removeAttribute(PHX_TELEPORTED_SRC);
         DOM.findPhxChildren(copy, this.view.id).forEach((el) =>

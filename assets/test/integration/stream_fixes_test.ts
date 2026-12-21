@@ -1027,4 +1027,107 @@ describe("stream reconciliation fixes (N5-N10, N12, N14, multi-stream resets)", 
     finish.forEach((done) => done());
     expect(childIds("#list")).toEqual(["a", "c", "e"]);
   });
+
+  // Codex R4 #1:
+  // Imagine an empty `<section id="to">` locked by an in-flight event.
+  //   1. Diff 1 renders a brand-new `<ul id="comments" phx-update="stream">`
+  //      with initial rows `[a, b]` inside `#to`.
+  //   2. Diff 2 deletes `a` while `#to` is still locked.
+  //   3. When `#to` unlocks, `#comments` must appear with `[b]` (or `[a, b]`
+  //      without Diff 2) — not empty — and a streamed LiveComponent inside it
+  //      must mount its hook only on unlock without any premature
+  //      `cids_will_destroy` report.
+  test("Codex R4 #1: new stream container rendered inside a locked ancestor receives initial rows and later deletes", () => {
+    update({
+      0: "",
+      s: ['<section id="to">', "</section>"],
+    });
+    const [ref] = view.putRef(
+      [{ el: find("#to"), lock: true, loading: true }],
+      "event",
+      "click",
+    );
+
+    update({
+      0: {
+        0: {
+          k: { 0: { 0: "a" }, 1: { 0: "b" }, kc: 2 },
+          stream: [
+            "0",
+            [
+              ["b", -1, null, false],
+              ["a", -1, null, false],
+            ],
+            [],
+          ],
+          s: ['<li id="', '">item</li>'],
+        },
+        s: ['<ul id="comments" phx-update="stream">', "</ul>"],
+      },
+    });
+    expect(document.getElementById("comments")).toBeNull();
+
+    // A later delete while still locked must also target the deferred clone.
+    update({
+      0: {
+        0: {
+          k: { kc: 0 },
+          stream: ["0", [], ["a"]],
+        },
+      },
+    });
+    expect(document.getElementById("comments")).toBeNull();
+
+    view.undoRefs(ref, "event");
+    expect(childIds("#comments")).toEqual(["b"]);
+  });
+
+  test("Codex R4 #1: new stream container with LiveComponent behind a lock does not prematurely destroy or mount it", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Card: {
+        mounted() {
+          events.push("mount");
+        },
+        destroyed() {
+          events.push("destroy");
+        },
+      },
+    };
+    update({
+      0: "",
+      s: ['<section id="to">', "</section>"],
+    });
+    const [ref] = view.putRef(
+      [{ el: find("#to"), lock: true, loading: true }],
+      "event",
+      "click",
+    );
+
+    update({
+      0: {
+        0: {
+          k: { 0: { 0: 1 }, kc: 1 },
+          stream: ["0", [["card", -1, null, false]], []],
+          s: ["", ""],
+        },
+        s: ['<div id="comments" phx-update="stream">', "</div>"],
+      },
+      c: {
+        1: {
+          0: "details",
+          r: 1,
+          s: ['<p id="card" phx-hook="Card">', "</p>"],
+        },
+      },
+    });
+    expect(pushed).toEqual([]);
+    expect(events).toEqual([]);
+    expect(document.getElementById("card")).toBeNull();
+
+    view.undoRefs(ref, "event");
+    expect(childIds("#comments")).toEqual(["card"]);
+    expect(events).toEqual(["mount"]);
+    expect(pushed).toEqual([]);
+  });
 });

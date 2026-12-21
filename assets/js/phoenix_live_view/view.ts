@@ -1168,7 +1168,12 @@ export default class View {
       .filter((cid) =>
         presentInClone ? !presentInClone.has(cid) : !clone.findComponent(cid),
       )
-      .forEach((cid) => this.rendered!.resetRender(cid));
+      .forEach((cid) => {
+        this.rendered!.resetRender(cid);
+        // Track CIDs removed from the authoritative copy even if a lock or
+        // fade delays the initial `cids_will_destroy` report (Codex R4 #3).
+        clone.removedCIDs.add(cid);
+      });
     this.maybePushComponentsDestroyed(cids);
     clone.pruneVisited();
   }
@@ -1188,6 +1193,10 @@ export default class View {
     clone.parked.forEach(
       (el, key) => el.isConnected && clone.parked.delete(key),
     );
+    // Clean up unused portals before finalizing parked components so any
+    // surviving descendant extracted from a discarded portal wrapper enters
+    // `clone.parked` and goes through the same parked lifecycle (Codex R4 #4).
+    this.removeUnusedPortals(true);
     clone.separateParkedComponents();
     const unused = Array.from(clone.parked).filter(
       ([, el]) => !isLocked || !clone.has(el),
@@ -1196,7 +1205,6 @@ export default class View {
       unused.forEach(([key]) => clone.parked.delete(key));
       this.destroyElements(unused.map(([, el]) => el));
     }
-    this.removeUnusedPortals(true);
     if (!isLocked) this.clone = null;
     // Any child LiveView that was parked while its host waited behind a lock
     // is now back in the document; flush its deferred copy top-down so hooks
@@ -1300,7 +1308,11 @@ export default class View {
       if (!templateId || templates.has(templateId)) return;
       el!.remove();
       this.dropPortalElementId(id);
-      this.destroyElements([el!], pruneCids);
+      // Park surviving descendants before destroying an unused portal wrapper
+      // when a parent removal dropped the portal template (Codex R4 #4).
+      if (!this.clone?.park(el!)) {
+        this.destroyElements([el!], pruneCids);
+      }
     });
   }
 
@@ -3111,8 +3123,11 @@ export default class View {
     prevReports: Map<number, symbol>,
     prevDestroying: Set<number>,
   ) {
+    const cloneRemoved = this.clone?.removedCIDs;
     if (
-      (prevReports.size === 0 && prevDestroying.size === 0) ||
+      (prevReports.size === 0 &&
+        prevDestroying.size === 0 &&
+        !cloneRemoved?.size) ||
       cids.length === 0
     )
       return;
@@ -3142,7 +3157,15 @@ export default class View {
       }
     };
     for (const cid of cids) {
-      if (prevReports.has(cid) || prevDestroying.has(cid)) {
+      let isRemovedInClone = false;
+      if (cloneRemoved?.has(cid)) {
+        if (this.clone!.findComponent(cid)) {
+          cloneRemoved.delete(cid);
+        } else {
+          isRemovedInClone = true;
+        }
+      }
+      if (prevReports.has(cid) || prevDestroying.has(cid) || isRemovedInClone) {
         destroying.add(cid);
         const compDiff = this.rendered!.getComponent(diff, cid);
         if (compDiff) addChildCIDs(compDiff);

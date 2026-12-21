@@ -1,5 +1,6 @@
 import { Socket } from "phoenix";
 import LiveSocket from "phoenix_live_view/live_socket";
+import ViewClone from "phoenix_live_view/view_clone";
 import {
   rootContainer,
   simulateJoinedView,
@@ -435,7 +436,7 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
   // Imagine an empty stream inserts `r1, r2, r3` with `limit: -2`, each
   // wrapping a LiveComponent with a hooked `<span>`. `r1` is evicted before
   // reaching the DOM. Reinserting `r1` before `cids_will_destroy` replies must
-  // mount `r1`'s hook fresh (not reuse an unmounted element from `pendingRemoval`).
+  // mount `r1`'s hook fresh.
   test("H4: limit-evicted never-shown component mounts hooks fresh when it returns", () => {
     const mounted: string[] = [];
     (socket as any).hooks = {
@@ -925,6 +926,150 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
       finish.forEach((done) => done());
       if (lockId === "outside") ack(ref);
       expect(ids("list")).toEqual(["a1", "c1", "e1"]);
+    },
+  );
+
+  // Claude R4-1:
+  // Imagine a stream `[a, b, c]` with `phx-remove="[]"`.
+  //   1. Diff 1 deletes `b` so `b` begins fading.
+  //   2. While `b` is still fading, a lock is taken on `#x`, `#list`, or `#wrap`
+  //      and another diff arrives (creating `ViewClone` mid-fade).
+  //   3. `ViewClone` must drop copies of already-removing elements so `b` is
+  //      never duplicated during the fade or resurrected after the fade/ack.
+  test.each(["x", "list", "wrap"])(
+    "Claude R4-1: locking #%s during a phx-remove fade does not resurrect the deleted stream row",
+    (lockId) => {
+      const finish: (() => void)[] = [];
+      jest
+        .spyOn(socket, "transitionRemoves")
+        .mockImplementation((_nodes, _view, done) => {
+          finish.push(done);
+        });
+
+      update({
+        0: "v0",
+        1: {
+          k: { 0: { 0: "a" }, 1: { 0: "b" }, 2: { 0: "c" }, kc: 3 },
+          stream: [
+            "0",
+            [
+              ["c", -1, null, false],
+              ["b", -1, null, false],
+              ["a", -1, null, false],
+            ],
+            [],
+          ],
+          s: ['<li id="', '" phx-remove="[]">row</li>'],
+        },
+        s: [
+          '<button id="x">',
+          '</button><div id="wrap"><ul id="list" phx-update="stream">',
+          "</ul></div>",
+        ],
+      });
+
+      // Delete b; fade transition stays in flight.
+      update({ 1: { k: { kc: 0 }, stream: ["0", [], ["b"]] } });
+      expect(ids("list")).toEqual(["a", "b", "c"]);
+
+      // Take a lock mid-fade and send an unrelated diff (and a stream insert).
+      const ref = hold(lockId);
+      update({
+        0: "v1",
+        1: {
+          k: { 0: { 0: "d" }, kc: 1 },
+          stream: ["0", [["d", -1, null, false]], []],
+        },
+      });
+      // No duplicate `b` while fading.
+      expect(
+        Array.from(by("list").children).filter((el) => el.id === "b"),
+      ).toHaveLength(1);
+
+      finish.forEach((done) => done());
+      ack(ref);
+      expect(ids("list")).toEqual(["a", "c", "d"]);
+    },
+  );
+
+  // Claude R4-2:
+  // Imagine a deeply nested chain of 16 keyed divs removed while an unrelated
+  // button `#x` is locked. `ViewClone.park` must scan descendants in a single
+  // pass (1 call) rather than recursing exponentially (2^15 calls).
+  test("Claude R4-2: ViewClone.park removes deeply nested keyed subtrees in a single pass", () => {
+    let html = '<span id="leaf">leaf</span>';
+    for (let i = 15; i >= 0; i--) {
+      html = `<div id="d${i}">${html}</div>`;
+    }
+    update({
+      0: html,
+      s: ['<button id="x"></button><main id="main">', "</main>"],
+    });
+
+    const spy = jest.spyOn(ViewClone.prototype, "park");
+    const ref = hold("x");
+    update({ 0: '<p id="other">other</p>' });
+    ack(ref);
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(by("main").innerHTML).toBe('<p id="other">other</p>');
+    spy.mockRestore();
+  });
+
+  // Codex R4 #3:
+  // Imagine `#from` contains CID 1 and is locked before Diff 1 removes CID 1.
+  // Because `#card` is still visible inside locked `#from`, the initial
+  // `cids_will_destroy` is deferred (`destroyReports` and `destroyingCIDs` are
+  // empty). Before `#from` unlocks, Diff 2 updates CID 1 to render a new child
+  // CID 2. Neither returns. When `#from` unlocks, BOTH CID 2 and CID 1 must be
+  // reported and destroyed so CID 2 does not leak on the server.
+  test.each(["locked-source", "fading-remove"])(
+    "Codex R4 #3: child component rendered under a removed-from-clone parent is reported (%s)",
+    async (mode) => {
+      const calls: {
+        event: string;
+        cids: number[];
+        resolve: (v: any) => void;
+      }[] = [];
+      view.pushWithReply = (_ref: any, event: string, { cids }: any) =>
+        new Promise((resolve) => calls.push({ event, cids, resolve }));
+
+      const finish: (() => void)[] = [];
+      jest
+        .spyOn(socket, "transitionRemoves")
+        .mockImplementation((_nodes, _view, done) => {
+          finish.push(done);
+        });
+
+      const cardStatic =
+        mode === "fading-remove"
+          ? ['<p id="card" phx-remove="[]">', "</p>"]
+          : ['<p id="card">', "</p>"];
+      update({
+        0: 1,
+        s: ['<aside id="other"></aside><section id="from">', "</section>"],
+        c: { 1: { 0: "details", r: 1, s: cardStatic } },
+      });
+
+      const ref = hold(mode === "locked-source" ? "from" : "other");
+      update({ 0: "" });
+      update({
+        c: { 1: { 0: 2 }, 2: { 0: "kid", r: 1, s: ["<i>", "</i>"] } },
+      });
+      finish.forEach((done) => done());
+      ack(ref);
+
+      for (const call of calls) {
+        call.resolve({ type: "ok", resp: { cids: call.cids } });
+        await new Promise((r) => setTimeout(r, 0));
+      }
+
+      const destroyed = calls
+        .filter((c) => c.event === "cids_destroyed")
+        .flatMap((c) => c.cids)
+        .sort();
+      expect(destroyed).toEqual([1, 2]);
+      expect(Object.keys(view.rendered.get().c)).toEqual([]);
     },
   );
 });

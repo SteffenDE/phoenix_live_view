@@ -1,6 +1,10 @@
 import { Socket } from "phoenix";
 import LiveSocket from "phoenix_live_view/live_socket";
-import { rootContainer, simulateJoinedView } from "../test_helpers";
+import {
+  rootContainer,
+  simulateJoinedView,
+  stubChannel,
+} from "../test_helpers";
 
 describe("portal and stream lifetimes while detached", () => {
   let socket: LiveSocket, view: any;
@@ -189,4 +193,144 @@ describe("portal and stream lifetimes while detached", () => {
       ]);
     },
   );
+
+  // Codex R4 #4:
+  // Imagine a portal `<template id="row" data-phx-portal="#target">` inside
+  // `#from` wrapping a hooked LiveComponent `#card` (with a stream or child
+  // LiveView), and an empty locked `#to`.
+  //   1. One diff `{0: "", 1: 1}` removes the portal (directly or via an
+  //      enclosing parent) and moves unchanged CID 1 into locked `#to`.
+  //   2. Before tearing down the removed portal wrapper `#wrap`, `ViewClone.park`
+  //      must extract `#card` so its hook (and nested LiveView) stays mounted
+  //      through the move and unlock.
+  test.each(["direct", "parent"])(
+    "Codex R4 #4: moving a hooked component out of a portal into a locked destination keeps its hook (%s removal)",
+    (kind) => {
+      const wrapped =
+        kind === "parent"
+          ? { 0: portal(1), s: ['<div id="holder">', "</div>"] }
+          : portal(1);
+      update({
+        0: wrapped,
+        1: "",
+        s: [
+          '<div id="target"></div><section id="from">',
+          '</section><section id="to">',
+          "</section>",
+        ],
+        c: {
+          1: {
+            0: { ...rows(["old"], "1-0"), s: ['<li id="', '">item</li>'] },
+            r: 1,
+            s: [
+              '<article id="card" phx-hook="Card"><ul id="comments" phx-update="stream">',
+              "</ul></article>",
+            ],
+          },
+        },
+      });
+      const old = by("card");
+      expect(events).toEqual(["mount"]);
+
+      const ref = hold("to");
+      update({ 0: "", 1: 1 });
+      expect(events).toEqual(["mount"]);
+      expect(view.getHook(old)).toBeTruthy();
+
+      ack(ref);
+      expect(by("card")).toBe(old);
+      expect(by("to").contains(old)).toBe(true);
+      expect(Array.from(by("comments").children, (el) => el.id)).toEqual([
+        "old",
+      ]);
+      expect(events).toEqual(["mount"]);
+      expect(view.getHook(old)).toBeTruthy();
+      expect(reports).toEqual([]);
+    },
+  );
+
+  test("Codex R4 #4: moving a nested LiveView out of a portal into a locked destination keeps both hook and child view", () => {
+    const nested =
+      '<div id="child" data-phx-session="child" data-phx-parent-id="root" data-phx-root-id="root"></div>';
+    update({
+      0: portal(1),
+      1: "",
+      s: [
+        '<div id="target"></div><section id="from">',
+        '</section><section id="to">',
+        "</section>",
+      ],
+      c: {
+        1: {
+          s: [`<article id="card" phx-hook="Card">${nested}</article>`],
+          r: 1,
+        },
+      },
+    });
+    const old = by("card");
+    const child: any = socket.getViewByEl(by("child"));
+    stubChannel(child);
+    child.onJoin({
+      rendered: { 0: "ok", s: ["<b>", "</b>"] },
+      liveview_version: socket.version(),
+    });
+    child.isConnected = () => true;
+
+    const ref = hold("to");
+    update({ 0: "", 1: 1 });
+    expect(child.isDestroyed()).toBe(false);
+    expect(view.getHook(old)).toBeTruthy();
+    expect(events).toEqual(["mount"]);
+
+    ack(ref);
+    expect(by("card")).toBe(old);
+    expect(child.isDestroyed()).toBe(false);
+    expect(socket.getViewByEl(by("child"))).toBe(child);
+    expect(view.getHook(old)).toBeTruthy();
+    expect(events).toEqual(["mount"]);
+  });
+
+  // Codex R4 #5:
+  // Imagine a portal inside locked `#from` rendering `#card` into `#target`.
+  //   1. Diff 1 removes the portal from `#from`; `#card` stays visible in
+  //      `#target` because `#from` is locked.
+  //   2. User locks `#card` itself, then Diff 2 inserts CID 1 directly in `#to`
+  //      with updated text `"NEW"`.
+  //   3. Because the removed portal template's DocumentFragment is no longer in
+  //      `clone.roots()`, `ViewClone.adopt` must adopt the still-visible `#card`
+  //      rather than creating a duplicate `#card` that bypasses `#card`'s lock.
+  test("Codex R4 #5: locked portal source adopts visible card without duplicate IDs or lock bypass", () => {
+    update({
+      0: portal(1),
+      1: "",
+      s: [
+        '<div id="target"></div><section id="from">',
+        '</section><section id="to">',
+        "</section>",
+      ],
+      c: { 1: card() },
+    });
+    const old = by("card");
+    const outer = hold("from");
+    update({ 0: "" });
+    expect(by("card")).toBe(old);
+
+    const inner = hold("card");
+    update({ 1: 1, c: { 1: { 0: "NEW" } } });
+    expect(document.querySelectorAll("#card")).toHaveLength(1);
+    expect(by("card")).toBe(old);
+    expect(by("to").contains(old)).toBe(true);
+    expect(by("card").textContent).toBe("details");
+    expect(events).toEqual(["mount"]);
+
+    ack(outer);
+    expect(by("card")).toBe(old);
+    expect(by("card").textContent).toBe("details");
+
+    ack(inner);
+    expect(by("card")).toBe(old);
+    expect(by("card").textContent).toBe("NEW");
+    expect(events).toEqual(["mount"]);
+    expect(reports).toEqual([]);
+  });
 });

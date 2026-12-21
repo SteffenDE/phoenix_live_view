@@ -535,8 +535,15 @@ export default class DOMPatch {
                 el.content.firstElementChild?.id || "",
               );
               if (teleportedEl) {
-                teleportedEl.remove();
-                morphCallbacks.onNodeDiscarded!(teleportedEl);
+                // Park wanted descendants (or the teleported root itself) before
+                // sweeping the removed portal wrapper so hooks and child views
+                // moving into a locked destination stay alive (Codex R4 #4).
+                if (isFromClone && this.view.clone!.park(teleportedEl)) {
+                  teleportedEl.remove();
+                } else {
+                  teleportedEl.remove();
+                  morphCallbacks.onNodeDiscarded!(teleportedEl);
+                }
                 this.view.dropPortalElementId(teleportedEl.id);
               }
             }
