@@ -568,9 +568,12 @@ export default class View {
 
   private releaseExternalRefs() {
     const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
-    const external = this.refElements(selector).filter(
-      (el) => !this.el.contains(el) && !this.ownsElement(el),
-    );
+    const isExternal = (el: Element) => {
+      const ownerViewEl = DOM.closestViewEl(el);
+      if (ownerViewEl) return ownerViewEl !== this.el;
+      return !this.el.contains(el) && !this.ownsElement(el);
+    };
+    const external = this.refElements(selector).filter(isExternal);
     if (external.length === 0) return;
     const viewsWithClone = this.liveSocket
       .views()
@@ -1388,15 +1391,21 @@ export default class View {
       }
     }
     // They can still be visible in a locked element, but must be rendered
-    // completely if the server adds them back.
+    // completely if the server adds them back. Also renew reset for any diff
+    // CID absent from the copy (e.g. a send_update with new statics that
+    // overwrote a prior reset flag while the old element stays locked).
+    const checkCIDs = diffCIDs.length > 0 ? [...cids, ...diffCIDs] : cids;
     const presentInClone =
-      cids.length >= 2
+      checkCIDs.length >= 2
         ? this.collectCIDs(clone.all(this.componentSelector()))
         : undefined;
-    const removedCIDs = cids.filter((cid) =>
-      presentInClone ? !presentInClone.has(cid) : !clone.findComponent(cid),
-    );
-    removedCIDs.forEach((cid) => this.rendered!.resetRender(cid));
+    for (const cid of checkCIDs) {
+      if (
+        presentInClone ? !presentInClone.has(cid) : !clone.findComponent(cid)
+      ) {
+        this.rendered!.resetRender(cid);
+      }
+    }
     // A component moved from a locked region into `phx-update="ignore"` stays
     // present on the locked page, so `classifyDeadCIDs` will not renew its
     // reset. Renew it here while it is absent from the copy so leaving ignore
@@ -3819,6 +3828,9 @@ export default class View {
     for (const cid of unique) {
       const isPresent = present ? present.has(cid) : this.hasComponent(cid);
       if (isPresent) {
+        const live = DOM.hasFading(this.id) && this.findLiveComponent(cid);
+        if (live && DOM.isFading(live, this.id))
+          this.rendered!.resetRender(cid);
         this.unmountedAlive.delete(cid);
       } else {
         unmounted.push(cid);

@@ -1249,5 +1249,55 @@ describe("Portal handling", () => {
         Array.from(document.querySelectorAll("#c20 #cs li"), (el) => el.id),
       ).toEqual(["s1", "s2"]);
     });
+
+    test("moving a LiveComponent out of a closing portal into a stream row after portal re-render preserves live node and hook", () => {
+      update({
+        0: "v1",
+        1: {
+          0: 1,
+          s: [
+            '<template id="p-close" data-phx-portal="#portal-target"><div id="wrap">',
+            "</div></template>",
+          ],
+        },
+        2: { k: { kc: 0 }, stream: ["0", [], []], s: ["", ""] },
+        c: {
+          1: {
+            0: "Card Body",
+            r: 1,
+            s: ['<div id="card" phx-hook="Hook"><b>', "</b><input></div>"],
+          },
+        },
+        s: [
+          '<div id="portal-target"></div><span>',
+          "</span>",
+          '<div id="rows" phx-update="stream">',
+          "</div>",
+        ],
+      });
+      const card = document.getElementById("card")!;
+      (card.querySelector("input") as HTMLInputElement).value = "typed";
+      expect(calls).toEqual(["mounted card"]);
+
+      // Re-render the portal first so the inert <template> content holds a data-phx-skip shell.
+      update({ 0: "v2" });
+
+      // Close portal and move unchanged CID 1 into the stream in one diff.
+      update({
+        1: "",
+        2: {
+          k: { 0: { 0: 1 }, kc: 1 },
+          stream: ["0", [["card", -1, null, false]], []],
+        },
+      });
+
+      const inStream = document.querySelector("#rows #card")!;
+      expect(inStream).toBe(card);
+      expect(inStream.hasAttribute("data-phx-skip")).toBe(false);
+      expect((inStream.querySelector("input") as HTMLInputElement).value).toBe(
+        "typed",
+      );
+      expect(calls).toEqual(["mounted card"]);
+    });
   });
 });

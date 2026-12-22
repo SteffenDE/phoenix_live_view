@@ -201,18 +201,28 @@ export default class ClonePatch {
 
   private patchChildren(node: Element, onPage: Element, target: Element) {
     const children = this.placeChildren(node, target);
+    const isStream = DOM.isPhxUpdate(onPage, this.view.binding("update"), [
+      PHX_STREAM,
+    ]);
     for (const child of children) {
-      if (
-        child instanceof Element &&
-        child.getAttribute(PHX_TELEPORTED_REF) === this.view.id
-      ) {
+      if (!(child instanceof Element)) continue;
+      if (child.getAttribute(PHX_TELEPORTED_REF) === this.view.id) {
         child.removeAttribute(PHX_TELEPORTED_REF);
         child.removeAttribute(PHX_TELEPORTED_SRC);
         if (child.id) this.view.dropPortalElementId(child.id);
       }
+      if (!isStream && child.hasAttribute(PHX_STREAM_REF)) {
+        const source = this.clone.inCopy(child);
+        if (
+          !(source instanceof Element) ||
+          !source.hasAttribute(PHX_STREAM_REF)
+        ) {
+          child.removeAttribute(PHX_STREAM_REF);
+          DOM.deleteSticky(child, PHX_STREAM_REF);
+        }
+      }
     }
-    if (DOM.isPhxUpdate(onPage, this.view.binding("update"), [PHX_STREAM]))
-      return this.patchStream(onPage, children);
+    if (isStream) return this.patchStream(onPage, children);
     const isUsed = new Set<Node>(children);
     const nextUsed = (node: Node | null) => {
       while (node && !isUsed.has(node)) node = node.nextSibling;

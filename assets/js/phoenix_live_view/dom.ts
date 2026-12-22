@@ -896,6 +896,14 @@ const DOM = {
     });
   },
 
+  deleteSticky(el, name) {
+    const ops = DOM.private(el, "sticky");
+    if (!ops) return;
+    const filtered = ops.filter(([existingName]) => existingName !== name);
+    if (filtered.length > 0) this.putPrivate(el, "sticky", filtered);
+    else this.deletePrivate(el, "sticky");
+  },
+
   applyStickyOperations(el) {
     const ops = DOM.private(el, "sticky");
     if (!ops) {
@@ -944,6 +952,10 @@ const DOM = {
       if (next > 0) fadingCounts.set(viewId, next);
       else fadingCounts.delete(viewId);
     }
+  },
+
+  hasFading(viewId: string): boolean {
+    return fadingCounts.has(viewId);
   },
 
   clearViewFading(viewId: string) {

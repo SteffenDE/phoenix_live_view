@@ -2848,4 +2848,186 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
     expect(by("badge").textContent).toBe("2");
     stickyEl.remove();
   });
+
+  test.each([false, true])(
+    "deleting or resetting a stream row while moving its ID/component to ordinary DOM keeps it and strips stream ref (reset=%p)",
+    (reset) => {
+      const events: string[] = [];
+      (socket as any).hooks = {
+        H: {
+          mounted() {
+            events.push("mount");
+          },
+          updated() {
+            events.push("update");
+          },
+          destroyed() {
+            events.push("destroy");
+          },
+        },
+      };
+      update({
+        0: {
+          k: { 0: { 0: 1 }, kc: 1 },
+          stream: ["0", [["a", -1, null, false]], []],
+          s: ["", ""],
+        },
+        1: "",
+        c: {
+          1: { 0: "init", r: 1, s: ['<li id="a" phx-hook="H">', "</li>"] },
+        },
+        s: ['<ul id="one" phx-update="stream">', '</ul><ul id="two">', "</ul>"],
+      });
+      update({
+        0: {
+          k: { kc: 0 },
+          stream: reset ? ["0", [], [], true] : ["0", [], ["a"]],
+        },
+        1: 1,
+        c: { 1: { 0: "new" } },
+      });
+      expect(ids("one")).toEqual([]);
+      expect(ids("two")).toEqual(["a"]);
+      expect(by("a").hasAttribute("data-phx-stream")).toBe(false);
+      expect(by("a").textContent).toBe("new");
+
+      // A later reset of stream "0" must not touch #a in ordinary DOM.
+      update({
+        0: { k: { kc: 0 }, stream: ["0", [], [], true] },
+        c: { 1: { 0: "updated" } },
+      });
+      expect(by("a").textContent).toBe("updated");
+      expect(events).toEqual(["mount", "update", "update"]);
+    },
+  );
+
+  test("resetting a stream rendered across two disjoint filtered containers preserves both containers", () => {
+    const grp = (items: string[], allInserts: string[], reset = false) => ({
+      k: Object.assign(
+        { kc: items.length },
+        Object.fromEntries(items.map((id, i) => [i, { 0: id }])),
+      ),
+      stream: [
+        "0",
+        allInserts.map((id) => [id, -1, null, false]).reverse(),
+        [],
+        ...(reset ? [true] : []),
+      ],
+      s: ['<li id="', '">row</li>'],
+    });
+    update({
+      0: grp(["a"], ["a", "b"]),
+      1: grp(["b"], ["a", "b"]),
+      s: [
+        '<ul id="g1" phx-update="stream">',
+        '</ul><ul id="g2" phx-update="stream">',
+        "</ul>",
+      ],
+    });
+    expect(ids("g1")).toEqual(["a"]);
+    expect(ids("g2")).toEqual(["b"]);
+
+    // Reset with c in g1 and d in g2.
+    update({
+      0: grp(["c"], ["c", "d"], true),
+      1: grp(["d"], ["c", "d"], true),
+    });
+    expect(ids("g1")).toEqual(["c"]);
+    expect(ids("g2")).toEqual(["d"]);
+
+    // Reset with e in g1 and empty g2.
+    update({
+      0: grp(["e"], ["e"], true),
+      1: grp([], ["e"], true),
+    });
+    expect(ids("g1")).toEqual(["e"]);
+    expect(ids("g2")).toEqual([]);
+  });
+
+  test("stream reuse does not steal keyed DOM from inside a deleted child LiveView", () => {
+    const kidHtml =
+      '<div id="kid" data-phx-parent-id="root" data-phx-session="s" data-phx-static=""></div>';
+    update({
+      0: {
+        k: { 0: { 0: "a", 1: kidHtml }, kc: 1 },
+        stream: ["0", [["a", -1, null, false]], []],
+        s: ['<li id="', '">', "</li>"],
+      },
+      1: {
+        k: { kc: 0 },
+        stream: ["1", [], []],
+        s: ['<li id="', '">', "</li>"],
+      },
+      s: [
+        '<ul id="s1" phx-update="stream">',
+        '</ul><ul id="s2" phx-update="stream">',
+        "</ul>",
+      ],
+    });
+    const child = view.getChildById("kid");
+    stubChannel(child);
+    child.isConnected = () => true;
+    child.onJoin({
+      rendered: { s: ['<p id="match" phx-update="ignore">OLD</p>'] },
+      liveview_version: socket.version(),
+    });
+
+    update({
+      0: { k: { kc: 0 }, stream: ["0", [], ["a"]] },
+      1: {
+        k: { 0: { 0: "b", 1: '<p id="match">NEW</p>' }, kc: 1 },
+        stream: ["1", [["b", -1, null, false]], []],
+      },
+    });
+    expect(child.isDestroyed()).toBe(true);
+    expect(by("match").textContent).toBe("NEW");
+    expect(by("match").hasAttribute("phx-update")).toBe(false);
+  });
+
+  test("component send_update with new statics while removed from ViewClone renders in full when re-added", () => {
+    update({
+      0: 1,
+      1: "",
+      c: { 1: { 0: "v1", r: 1, s: ['<div id="a"><b>', "</b></div>"] } },
+      s: ['<div id="outer">', '</div><div id="before">', "</div>"],
+    });
+    const ref = hold("outer");
+    // Remove CID 1 while #outer is locked, update CID 1 with new statics (tag change), then re-add into #before.
+    update({ 0: "" });
+    update({
+      c: { 1: { 0: "v2", r: 1, s: ['<section id="a"><b>', "</b></section>"] } },
+    });
+    update({ 1: 1 });
+    ack(ref);
+
+    expect(by("before").querySelector("section#a b")?.textContent).toBe("v2");
+  });
+
+  test("parent rejoin releases locks held inside a child LiveView and flushes waiting child diffs", () => {
+    update({
+      0: '<div id="kid-l" data-phx-parent-id="root" data-phx-session="s" data-phx-static=""></div>',
+      s: ["<div>", "</div>"],
+    });
+    const child = view.getChildById("kid-l");
+    stubChannel(child);
+    child.isConnected = () => true;
+    child.onJoin({
+      rendered: { 0: "0", s: ['<b id="b">', "</b>"] },
+      liveview_version: socket.version(),
+    });
+
+    // Parent locks #b inside child, child gets update while locked, then parent rejoins.
+    view.putRef([{ el: by("b"), lock: true, loading: true }], "go", "click");
+    child.update({ 0: "1" }, []);
+    expect(by("b").textContent).toBe("0");
+
+    view.onJoin({
+      rendered: {
+        0: '<div id="kid-l" data-phx-parent-id="root" data-phx-session="s" data-phx-static=""></div>',
+        s: ["<div>", "</div>"],
+      },
+      liveview_version: socket.version(),
+    });
+    expect(by("b").textContent).toBe("1");
+  });
 });

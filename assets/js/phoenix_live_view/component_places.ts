@@ -92,7 +92,7 @@ export default class ComponentPlaces {
       if (this.taken.has(el) && this.isPlaced(el)) return true;
       // A later patch in the same diff can take a child without taking its old parent.
       this.detached.set(cid, el);
-      for (const root of DOM.portalRoots(el)) {
+      for (const root of this.clone ? DOM.portalRoots(el) : [el]) {
         if (root === el && !el.firstElementChild) continue;
         for (const child of DOM.all(root, this.selector)) {
           if (!this.isInsideIgnored(child)) {
@@ -103,7 +103,7 @@ export default class ComponentPlaces {
       el.remove();
       return true;
     }
-    for (const root of DOM.portalRoots(el)) {
+    for (const root of this.clone ? DOM.portalRoots(el) : [el]) {
       if (root === el && !el.firstElementChild) continue;
       this.outermost(root).forEach((child) => this.detach(child));
     }

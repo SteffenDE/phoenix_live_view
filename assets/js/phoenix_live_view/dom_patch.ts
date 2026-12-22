@@ -187,7 +187,9 @@ export default class DOMPatch {
     const findScopedById = (id: string, skipFading = false): Element | null => {
       if (clone) return clone.byId(id);
       const isEligible = (el: Element): boolean =>
-        (!el.isConnected || view.ownsElement(el)) &&
+        (!el.isConnected ||
+          view.ownsElement(el) ||
+          (DOM.isPhxSticky(el) && view.ownsElement(el.parentNode))) &&
         (!skipFading || !isRemovingOrFading(el));
       const byId = document.getElementById(id);
       if (byId && isEligible(byId)) return byId;
@@ -242,6 +244,7 @@ export default class DOMPatch {
       this.streamTransfer?.deferredStreamDiscards ?? [];
     const ignoredContainers = new Set<Element>();
     const enteredStreamContainers = new WeakSet<Element>();
+    const claimedInPatch = new WeakSet<Element>();
 
     const discardUnmountedItem = (itemEl: Element) => {
       if (this.places) {
@@ -295,10 +298,29 @@ export default class DOMPatch {
         const magic = el.getAttribute(PHX_MAGIC_ID);
         if (magic) streamRestorables.set(magic, el);
       };
-      indexEl(root);
-      if (root.firstElementChild) {
-        DOM.all(root, `[id], [${PHX_MAGIC_ID}]`, indexEl);
-      }
+      const walk = (el: Element) => {
+        indexEl(el);
+        // Do not index internals of nested child/sticky LiveViews or foreign
+        // portals: the host element itself may move, while its internals stay
+        // owned by the nested view.
+        if (
+          el !== container &&
+          (DOM.isPhxChild(el) ||
+            DOM.isPhxSticky(el) ||
+            (el.hasAttribute(PHX_TELEPORTED_REF) &&
+              el.getAttribute(PHX_TELEPORTED_REF) !== view.id))
+        ) {
+          return;
+        }
+        for (
+          let child = el.firstElementChild;
+          child;
+          child = child.nextElementSibling
+        ) {
+          walk(child);
+        }
+      };
+      walk(root);
     };
 
     const isViewOwnedOrSticky = (el: Element): boolean =>
@@ -696,6 +718,16 @@ export default class DOMPatch {
           if (waiting) {
             reused.delete(el);
             waiting.forEach(([existing, to]) => {
+              claimedInPatch.add(existing);
+              if (
+                existing.parentElement?.getAttribute(phxUpdate) !==
+                  PHX_STREAM &&
+                existing.hasAttribute(PHX_STREAM_REF) &&
+                !to.hasAttribute(PHX_STREAM_REF)
+              ) {
+                existing.removeAttribute(PHX_STREAM_REF);
+                DOM.deleteSticky(existing, PHX_STREAM_REF);
+              }
               morph(existing, to, true);
               reusedSubtrees.add(existing);
             });
@@ -821,6 +853,16 @@ export default class DOMPatch {
         onBeforeElUpdated: (fromEl, toEl) => {
           // morphdom finds an element again after it was reused in an added element
           if (fromEl === toEl) return false;
+          claimedInPatch.add(fromEl);
+          if (
+            !isFromClone &&
+            fromEl.hasAttribute(PHX_STREAM_REF) &&
+            !toEl.hasAttribute(PHX_STREAM_REF) &&
+            fromEl.parentElement?.getAttribute(phxUpdate) !== PHX_STREAM
+          ) {
+            fromEl.removeAttribute(PHX_STREAM_REF);
+            DOM.deleteSticky(fromEl, PHX_STREAM_REF);
+          }
           this.keepStreamRef(fromEl, toEl);
           DOM.syncPendingAttrs(fromEl, toEl);
           DOM.maintainPrivateHooks(
@@ -1133,17 +1175,29 @@ export default class DOMPatch {
         }
       }
       // Also reach rows that client JS (e.g. Sortable) moved out of this
-      // stream container when the server deletes or resets them.
+      // stream container when the server deletes or resets them, without
+      // touching rows claimed by this patch or another filtered container of
+      // the same stream ref.
       if (!ignoredAncestor) {
         const seenMoved = new Set<Element>();
-        const removeMoved = (moved: Element) => {
+        const removeMoved = (moved: Element, opRef?: string) => {
           if (
             seenMoved.has(moved) ||
+            claimedInPatch.has(moved) ||
             moved.parentElement === liveContainer ||
             liveContainer.contains(moved) ||
             finalSet.has(moved.id) ||
             isAlreadyFading(moved) ||
             (!clone && moved.isConnected && !this.view.ownsElement(moved))
+          ) {
+            return;
+          }
+          if (
+            opRef &&
+            moved.parentElement?.id &&
+            incomingStreams
+              .get(moved.parentElement.id)
+              ?.some((o) => o.ref === opRef)
           ) {
             return;
           }
@@ -1171,7 +1225,7 @@ export default class DOMPatch {
               : [this.container, ...this.view.allPortalWrappers()];
             const sel = `[${PHX_STREAM_REF}="${CSS.escape(op.ref)}"]`;
             for (const root of roots) {
-              DOM.all(root, sel, removeMoved);
+              DOM.all(root, sel, (el) => removeMoved(el, op.ref));
             }
           }
         }
@@ -1285,6 +1339,7 @@ export default class DOMPatch {
           }
 
           if (node) {
+            claimedInPatch.add(node);
             if (isNewDetached) {
               if (!frag)
                 frag = liveContainer.ownerDocument.createDocumentFragment();
