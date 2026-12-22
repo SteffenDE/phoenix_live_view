@@ -170,10 +170,44 @@ export default class DOMPatch {
       view.logError(code, message, metadata, context);
     const { targetContainer } = this;
 
-    const findScopedById = (id: string): Element | null => {
+    const isRemovingOrFading = (el: Element): boolean => {
+      for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+        if (
+          DOM.private(cur, "fading") === this.view.id ||
+          DOM.private(cur, "removing") === this.view.id
+        )
+          return true;
+      }
+      return false;
+    };
+
+    const findScopedById = (id: string, skipFading = false): Element | null => {
       if (clone) return clone.byId(id);
+      const isEligible = (el: Element): boolean =>
+        (!el.isConnected || view.ownsElement(el)) &&
+        (!skipFading || !isRemovingOrFading(el));
       const byId = document.getElementById(id);
-      return byId && view.ownsElement(byId) ? byId : null;
+      if (byId && isEligible(byId)) return byId;
+      // Fall back to searching within this view's root and its portal wrappers
+      // (both connected and detached) so duplicate IDs in another view, a
+      // fading container being replaced by another tag, or a temporarily
+      // detached portal still resolve to the right container.
+      const selector = `[id="${CSS.escape(id)}"]`;
+      const searchRoot = (root: Element): Element | null => {
+        if (root.id === id && isEligible(root)) return root;
+        if (!root.firstElementChild) return null;
+        for (const el of DOM.all(root, selector)) {
+          if (isEligible(el)) return el;
+        }
+        return null;
+      };
+      const inView = searchRoot(view.el);
+      if (inView) return inView;
+      for (const wrapper of view.allPortalWrappers()) {
+        const found = searchRoot(wrapper);
+        if (found) return found;
+      }
+      return null;
     };
 
     const focused = clone ? null : liveSocket.getActiveElement();
@@ -208,12 +242,11 @@ export default class DOMPatch {
       }
     };
 
-    // Only elements whose `phx-remove` transition has already started carry
-    // the `"fading"` marker (set in `runPendingRemoves`). Elements queued
-    // earlier in THIS diff have not started fading yet and can still be
-    // reclaimed and canceled.
+    // Only elements whose `phx-remove` transition has already started (or their
+    // descendants) count as fading. Elements queued earlier in THIS diff have
+    // not started fading yet and can still be reclaimed and canceled.
     const isAlreadyFading = (el: Element): boolean =>
-      DOM.private(el, "fading") === this.view.id;
+      DOM.isFading(el, this.view.id);
 
     const cancelPendingRemove = (el: Element) => {
       const idx = this.pendingRemoves.indexOf(el);
@@ -231,10 +264,10 @@ export default class DOMPatch {
       return false;
     };
 
-    // as the portal target itself could be at the end of the DOM,
-    // it may not be present while morphing previous parts;
-    // therefore we apply all teleports after the morphing is done
-    let portalCallbacks: Array<() => void> = [];
+    // as the portal target itself could be at the end of the DOM or inserted
+    // by a stream in the same diff, apply teleports after morphing and defer
+    // unresolved targets while streams/post-morphs can still create them
+    let portalCallbacks: Array<(allowMissing: boolean) => boolean> = [];
 
     let externalFormTriggered: Element | null = null;
 
@@ -315,9 +348,13 @@ export default class DOMPatch {
       // phx-portal handling
       if (DOM.isPortalTemplate(el) && !isFromClone) {
         clone?.invalidatePortals();
-        portalCallbacks.push(() =>
-          clone ? this.patchPortal(el, el, morph) : this.teleport(el, morph),
-        );
+        portalCallbacks.push((allowMissing) => {
+          if (clone) {
+            this.patchPortal(el, el, morph);
+            return true;
+          }
+          return this.teleport(el, morph, allowMissing);
+        });
       } else if (!isFromClone && el instanceof HTMLTemplateElement) {
         this.view.noteIgnoredContent(el, el);
       }
@@ -527,7 +564,7 @@ export default class DOMPatch {
             !this.clone &&
             !(
               isFromClone &&
-              DOM.private(el, "fading") !== this.view.id &&
+              !DOM.isFading(el, this.view.id) &&
               this.view.clone!.has(el)
             ) &&
             el.getAttribute(this.phxRemove) !== null;
@@ -654,12 +691,17 @@ export default class DOMPatch {
 
           // phx-portal handling
           if (DOM.isPortalTemplate(toEl)) {
+            DOM.mergeAttrs(fromEl, toEl);
             if (clone) {
-              DOM.mergeAttrs(fromEl, toEl);
-              portalCallbacks.push(() => this.patchPortal(fromEl, toEl, morph));
+              portalCallbacks.push(() => {
+                this.patchPortal(fromEl, toEl, morph);
+                return true;
+              });
               return false;
             }
-            portalCallbacks.push(() => this.teleport(toEl, morph));
+            portalCallbacks.push((allowMissing) =>
+              this.teleport(toEl, morph, allowMissing),
+            );
             // for the magicId optimization we need to ensure that the template contents
             // are properly updated as they are used when restoring a cloned tree
             // Note: we can't write fromEl.innerHTML = toEl.innerHTML because in Chrome
@@ -827,6 +869,9 @@ export default class DOMPatch {
           if (touched.has(id) && itemEl) {
             const ref = refById.get(id);
             if (ref) {
+              if (existing.getAttribute(PHX_STREAM_REF) !== ref) {
+                containerChanged = true;
+              }
               this.setStreamRef(existing, ref);
               this.setStreamRef(itemEl, ref);
             }
@@ -1004,23 +1049,17 @@ export default class DOMPatch {
       if (parent && targetContainer.parentNode !== parent)
         clone?.markVisited(parent);
 
-      // Drain portals, incoming stream ops, and deferred post-restore morphs
-      // in a fixed-point loop so nested streams and portals inside stream items
-      // settle together. Normal trees settle in 1-3 passes; 8 bounds pathological
-      // portal/stream nesting cycles.
+      // Drain incoming stream ops, deferred post-restore morphs, and portals
+      // in a fixed-point loop so portals targeting newly inserted stream rows
+      // and nested streams inside newly teleported portals settle together.
+      // Normal trees settle in 1-3 passes; 8 bounds pathological nesting cycles.
       let pass = 0;
       let progressed = true;
       while (progressed && pass < 8) {
         progressed = false;
         pass++;
-        while (portalCallbacks.length > 0) {
-          const copy = portalCallbacks.slice();
-          portalCallbacks = [];
-          copy.forEach((callback) => callback());
-          progressed = true;
-        }
         for (const [containerId, ops] of Array.from(incomingStreams)) {
-          const liveContainer = findScopedById(containerId);
+          const liveContainer = findScopedById(containerId, true);
           if (!liveContainer) continue;
           incomingStreams.delete(containerId);
           applyStream(liveContainer, ops);
@@ -1031,6 +1070,29 @@ export default class DOMPatch {
           pendingAfter.forEach((fn) => fn());
           progressed = true;
         }
+        if (portalCallbacks.length > 0) {
+          const copy = portalCallbacks.slice();
+          portalCallbacks = [];
+          const deferredPortals: Array<(allowMissing: boolean) => boolean> = [];
+          const hasMoreWork = incomingStreams.size > 0 || afterMorph.length > 0;
+          for (const callback of copy) {
+            if (callback(hasMoreWork)) {
+              progressed = true;
+            } else {
+              deferredPortals.push(callback);
+            }
+          }
+          if (deferredPortals.length > 0) {
+            portalCallbacks.unshift(...deferredPortals);
+          }
+        }
+      }
+      // Any portal still waiting once all streams and post-morphs have settled
+      // genuinely has a missing target — run once more so it reports the error.
+      if (portalCallbacks.length > 0) {
+        const remaining = portalCallbacks.slice();
+        portalCallbacks = [];
+        remaining.forEach((callback) => callback(false));
       }
 
       // Report LiveComponents inside any unconsumed nested stream items (e.g.
@@ -1123,6 +1185,16 @@ export default class DOMPatch {
   }
 
   private parse(html: string): Element {
+    // Mirror morphdom's HTML/BODY parsing: <template>.innerHTML strips
+    // <body> and <html> start/end tags per HTML5 fragment parsing rules.
+    if (this.targetCID === null) {
+      const name = this.targetContainer.nodeName;
+      if (name === "HTML" || name === "BODY") {
+        const docEl = document.createElement("html");
+        docEl.innerHTML = html;
+        return name === "BODY" ? docEl.querySelector("body") || docEl : docEl;
+      }
+    }
     const template = document.createElement("template");
     template.innerHTML = html;
     return template.content.firstElementChild!;
@@ -1299,7 +1371,7 @@ export default class DOMPatch {
     morph(target, source, true);
   }
 
-  private teleport(el, morph) {
+  private teleport(el, morph, allowMissing = false): boolean {
     const targetSelector = el.getAttribute(PHX_PORTAL);
     const portalContainer = document.querySelector(targetSelector);
     // phx-portal templates must have a single root element, so we assume this to be
@@ -1307,7 +1379,7 @@ export default class DOMPatch {
     const toTeleport = el.content.firstElementChild;
     // the PHX_SKIP optimization can also apply inside of the <template> elements
     if (this.skipCIDSibling(toTeleport)) {
-      return;
+      return true;
     }
     if (!toTeleport?.id) {
       throw new Error(
@@ -1316,6 +1388,7 @@ export default class DOMPatch {
     }
     const entry = this.view.getPortalEntry(toTeleport.id);
     if (!portalContainer && !(entry && entry.target === targetSelector)) {
+      if (allowMissing) return false;
       throw new Error(
         "portal target with selector " + targetSelector + " not found",
       );
@@ -1325,7 +1398,11 @@ export default class DOMPatch {
     if (existing) {
       // check if the element needs to be moved to another target
       if (portalContainer && !portalContainer.contains(existing)) {
+        const wasDetached = !existing.isConnected;
         portalContainer.appendChild(existing);
+        if (wasDetached) {
+          this.view.onPortalReattached(existing);
+        }
       }
       // we already teleported in a previous patch
       portalTarget = existing;
@@ -1356,20 +1433,27 @@ export default class DOMPatch {
     // to cleanup when the view is destroyed and to re-attach if its target
     // container is replaced or temporarily removed
     this.view.pushPortalElement(updated, targetSelector, el.id);
+    return true;
   }
 
   private handleRuntimeHook(el: HTMLScriptElement, source: string | Node) {
     // usually, scripts are not executed when morphdom adds them to the DOM
     // we special case runtime colocated hooks
     const name = el.getAttribute(PHX_RUNTIME_HOOK)!;
-    let nonce = el.hasAttribute("nonce") ? el.getAttribute("nonce") : null;
+    let nonce =
+      el.nonce ||
+      (el.hasAttribute("nonce") ? el.getAttribute("nonce") : null) ||
+      (this.view.clone?.inCopy(el) as Element | undefined)?.getAttribute(
+        "nonce",
+      ) ||
+      null;
     if (el.hasAttribute("nonce") && typeof source === "string") {
       const template = document.createElement("template");
       template.innerHTML = source;
       nonce =
         template.content
           .querySelector(`script[${PHX_RUNTIME_HOOK}="${CSS.escape(name)}"]`)
-          ?.getAttribute("nonce") ?? null;
+          ?.getAttribute("nonce") ?? nonce;
     }
     const script = document.createElement("script");
     script.textContent = el.textContent;

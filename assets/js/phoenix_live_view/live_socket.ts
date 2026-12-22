@@ -968,7 +968,10 @@ export default class LiveSocket {
       : this.currentLocation.href;
     this.outgoingMainEl = this.outgoingMainEl || this.main!.el;
 
-    const stickies = DOM.findPhxSticky(document) || [];
+    const parkedStickies = this.main.parkedStickyElements();
+    const stickies = Array.from(
+      new Set([...(DOM.findPhxSticky(document) || []), ...parkedStickies]),
+    );
     const removeEls = this.phxRemoveElementsForNavigation(
       this.outgoingMainEl!,
       stickies,
@@ -1122,10 +1125,15 @@ export default class LiveSocket {
   destroyViewByEl(el) {
     const root = this.getRootById(el.getAttribute(PHX_ROOT_ID));
     if (root && root.id === el.id) {
-      root.destroy();
-      delete this.roots[root.id];
+      if (root.el === el) {
+        root.destroy();
+        delete this.roots[root.id];
+      }
     } else if (root) {
-      root.destroyDescendent(el.id);
+      const desc = root.getDescendentByEl(el);
+      if (!desc || desc.el === el) {
+        root.destroyDescendent(el.id);
+      }
     }
   }
 

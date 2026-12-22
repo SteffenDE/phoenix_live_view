@@ -28,6 +28,7 @@ import {
   PHX_ROOT_ID,
   PHX_SESSION,
   PHX_STATIC,
+  PHX_STICKY,
   PHX_TRACK_STATIC,
   PHX_TRACK_UPLOADS,
   PHX_UPDATE,
@@ -672,6 +673,13 @@ export default class View {
     this.performPatch(patch, false, true);
     this.removeUnusedPortals(false);
     if (patch.unmountedDiscarded.length > 0) {
+      patch.unmountedDiscarded.forEach((el) => {
+        DOM.all(el, `${PHX_VIEW_SELECTOR}`, (childEl) => {
+          const child = this.getChildById(childEl.id);
+          if (child && !child.el.isConnected) child.destroy();
+        });
+        DOMPatch.destroyChildViews(el, this.liveSocket);
+      });
       this.withRemovalBatch(() => {
         this.maybePushComponentsDestroyed(
           this.componentIDsIn(patch.unmountedDiscarded, true),
@@ -966,8 +974,16 @@ export default class View {
   }
 
   joinChild(el) {
-    const child = this.getChildById(el.id);
+    if (DOM.isFading(el, this.id)) return;
+    let child: View | undefined = this.getChildById(el.id);
+    if (child && child.el !== el && DOM.isFading(child.el, this.id)) {
+      child.destroy();
+      child = undefined;
+    }
     if (!child) {
+      if (!el.hasAttribute(PHX_ROOT_ID)) {
+        el.setAttribute(PHX_ROOT_ID, this.root.id);
+      }
       const view = new View(el, this.liveSocket, this);
       this.root.children![this.id][view.id] = view;
       view.join();
@@ -1078,13 +1094,21 @@ export default class View {
         if (componentOnly) {
           this.liveSocket.time("component patch complete", () => {
             parentCids!.forEach((parentCID: any) => {
+              const compEl =
+                DOM.findComponent(this.id, parentCID) ||
+                this.findDetachedPortalComponent(parentCID);
               if (
                 !isEmpty(this.rendered!.getComponent(diff, parentCID)) &&
-                (DOM.findComponent(this.id, parentCID) ||
-                  this.findDetachedPortalComponent(parentCID)) &&
-                this.componentPatch(parentCID, places, streamTransfer)
+                compEl &&
+                this.componentPatch(parentCID, places, streamTransfer, diffCIDs)
               ) {
                 phxChildrenAdded = true;
+              }
+              // Patching a component inside a fading `phx-remove` subtree
+              // consumes `component.reset`; renew it so a re-insert before the
+              // fade ends still renders full HTML instead of a skip shell.
+              if (compEl && DOM.isFading(compEl, this.id)) {
+                this.resetComponentRenders([compEl]);
               }
             });
             if (streamTransfer) {
@@ -1179,7 +1203,11 @@ export default class View {
     );
   }
 
-  private detachedPortalElements(selector: string): Array<Element> {
+  parkedStickyElements(): Array<Element> {
+    return this.parkedElements(`[${PHX_STICKY}]`);
+  }
+
+  detachedPortalElements(selector: string): Array<Element> {
     const detached = this.detachedPortalWrappers();
     return detached.length > 0 ? this.elementsInRoots(detached, selector) : [];
   }
@@ -1212,7 +1240,10 @@ export default class View {
     if (componentOnly) {
       parentCids!.forEach((cid: any) => {
         if (isEmpty(this.rendered!.getComponent(diff, cid))) return;
-        const { buffer, streams } = this.rendered!.componentToString(cid);
+        const { buffer, streams } = this.rendered!.componentToString(
+          cid,
+          diffCIDs,
+        );
         perform(buffer, streams, cid);
       });
       if (streamTransfer) {
@@ -1251,6 +1282,15 @@ export default class View {
       presentInClone ? !presentInClone.has(cid) : !clone.findComponent(cid),
     );
     removedCIDs.forEach((cid) => this.rendered!.resetRender(cid));
+    // A component moved from a locked region into `phx-update="ignore"` stays
+    // present on the locked page, so `classifyDeadCIDs` will not renew its
+    // reset. Renew it here while it is absent from the copy so leaving ignore
+    // before unlock renders in full instead of a stale `data-phx-skip` shell.
+    if (this.skippedComponents) {
+      for (const cid of this.collectIgnoredCIDs()) {
+        if (!clone.findComponent(cid)) this.rendered!.resetRender(cid);
+      }
+    }
     this.maybePushComponentsDestroyed(cids);
     clone.pruneVisited();
   }
@@ -1365,8 +1405,12 @@ export default class View {
     cid,
     places: ComponentPlaces,
     streamTransfer?: StreamTransferState,
+    diffCIDs?: number[],
   ) {
-    const { buffer: html, streams } = this.rendered!.componentToString(cid);
+    const { buffer: html, streams } = this.rendered!.componentToString(
+      cid,
+      diffCIDs,
+    );
     const patch = new DOMPatch(this, this.el, html, streams, cid, {
       places,
       streamTransfer,
@@ -1395,7 +1439,7 @@ export default class View {
     // portal removes any inner portal whose source lived inside it).
     const selector = `template[${PHX_PORTAL}]`;
     let changed = true;
-    let reattached = false;
+    let reattached: Element[] = [];
     while (changed && this.portalElementIds.size > 0) {
       changed = false;
       const templates = new Map<string, Element>();
@@ -1436,13 +1480,29 @@ export default class View {
             container.appendChild(el);
             this.pushPortalElement(el, targetSelector!, source.id);
             changed = true;
-            reattached = true;
+            reattached.push(el);
           }
         }
       }
     }
-    if (reattached) {
-      this.flushConnectedChildren();
+    if (reattached.length > 0) {
+      this.onPortalsReattached(reattached);
+    }
+  }
+
+  onPortalReattached(el: Element) {
+    this.onPortalsReattached([el]);
+  }
+
+  private onPortalsReattached(reattached: Element[]) {
+    this.flushConnectedChildren();
+    this.joinNewChildren();
+    if (
+      reattached.some(
+        (el) => DOM.isPhxSticky(el) || DOM.findPhxSticky(el).length > 0,
+      )
+    ) {
+      this.liveSocket.joinRootViews();
     }
   }
 
@@ -2046,17 +2106,21 @@ export default class View {
     }
 
     // Release the locks and patch the page, then run the listeners. They expect
-    // that the element is up to date.
+    // that the element is up to date. Dispatch in finally so a throwing hook
+    // does not leave lockComplete / loadingComplete promises hanging.
     const refs = Array.from(new Set(els), (el) => new ElementRef(el));
     refs.forEach((elRef) => elRef.release(ref));
     viewsWithClone.forEach((view) => (view.clone!.needsPatch = true));
-    update?.();
-    viewsWithClone.forEach((view) => {
-      if (view.clone?.needsPatch && view.patchFromClone()) {
-        view.joinNewChildren();
-      }
-    });
-    refs.forEach((elRef) => elRef.dispatchUndoEvents(ref, phxEvent));
+    try {
+      update?.();
+      viewsWithClone.forEach((view) => {
+        if (view.clone?.needsPatch && view.patchFromClone()) {
+          view.joinNewChildren();
+        }
+      });
+    } finally {
+      refs.forEach((elRef) => elRef.dispatchUndoEvents(ref, phxEvent));
+    }
   }
 
   refSrc() {
@@ -3642,6 +3706,14 @@ export default class View {
       if (!wrapper.isConnected) detached.push(wrapper);
     }
     return detached;
+  }
+
+  allPortalWrappers(): Element[] {
+    const wrappers: Element[] = [];
+    for (const { wrapper } of this.portalWrappers.values()) {
+      wrappers.push(wrapper);
+    }
+    return wrappers;
   }
 
   findDetachedPortalComponent(cid: number): Element | null {

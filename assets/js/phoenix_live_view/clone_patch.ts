@@ -62,6 +62,7 @@ export default class ClonePatch {
 
   perform() {
     const { clone, view } = this;
+    clone.startPatch();
     this.collectChanges();
     if (clone.visited.delete(clone.el)) {
       this.patchChildren(clone.el, view.el, clone.el);
@@ -282,7 +283,7 @@ export default class ClonePatch {
   private place(node: Node): Node {
     let existing = this.clone.onPage(node);
     // Do not reuse a live element that is already fading out from an earlier diff.
-    if (existing && DOM.private(existing, "fading") === this.view.id) {
+    if (existing instanceof Element && DOM.isFading(existing, this.view.id)) {
       existing = undefined;
     }
     existing = existing || this.clone.adopt(node) || undefined;
@@ -311,12 +312,33 @@ export default class ClonePatch {
         stale.localName !== node.localName &&
         this.view.ownsElement(stale) &&
         !DOM.isLocked(stale) &&
-        DOM.private(stale, "fading") !== this.view.id
+        !DOM.isFading(stale, this.view.id)
       ) {
         const origin = this.clone.inCopy(stale);
         if (!origin || !this.clone.isAttached(origin)) {
+          DOMPatch.rescuePortals(stale, this.view.liveSocket, this.view);
           this.clone.parkDescendants(stale);
-          this.discard(stale);
+          // Detach any remaining descendants whose copy origin is still
+          // attached (e.g. unkeyed children moved by morphdom's moveChildren)
+          // so notifyDiscarded only runs on genuinely discarded nodes.
+          if (stale.firstChild) {
+            const detachAttached = (parent: Node) => {
+              let child = parent.firstChild;
+              while (child) {
+                const next = child.nextSibling;
+                const childOrigin = this.clone.inCopy(child);
+                if (childOrigin && this.clone.isAttached(childOrigin)) {
+                  child.parentNode?.removeChild(child);
+                } else if (child.firstChild) {
+                  detachAttached(child);
+                }
+                child = next;
+              }
+            };
+            detachAttached(stale);
+          }
+          stale.remove();
+          this.notifyDiscarded(stale);
         }
       }
     }
@@ -368,6 +390,7 @@ export default class ClonePatch {
   }
 
   private patchPortal(template: HTMLTemplateElement, onPage: Element) {
+    syncAttributes(onPage, template);
     (onPage as HTMLTemplateElement).content.replaceChildren(
       template.content.cloneNode(true),
     );
@@ -380,18 +403,29 @@ export default class ClonePatch {
       );
     }
     const entry = this.view.getPortalEntry(content.id);
-    if (!container && !(entry && entry.target === selector)) {
-      throw new Error("portal target with selector " + selector + " not found");
+    if (!container) {
+      const targetDeferredInCopy = this.clone.all(selector).length > 0;
+      if (targetDeferredInCopy) {
+        // The portal's target container exists in the server's latest tree
+        // behind an active lock. Wait until the lock releases it to the page.
+        this.clone.markVisited(template);
+        if (!entry) return;
+      } else if (!(entry && entry.target === selector)) {
+        throw new Error(
+          "portal target with selector " + selector + " not found",
+        );
+      }
     }
-    // targetOf caches this element. A form field needs its children when
-    // morphdom receives the target below.
+    const previous = document.getElementById(content.id) || entry?.wrapper;
+    // targetOf caches this element. A form field or hooked portal root needs
+    // its children so morphdom/beforeUpdate sees the incoming subtree.
     const target = this.targetOf(
       content,
-      FORM_FIELDS.includes(content.localName),
+      FORM_FIELDS.includes(content.localName) ||
+        !!(previous && this.view.getHook(previous)),
     );
     target.setAttribute(PHX_TELEPORTED_REF, this.view.id);
     target.setAttribute(PHX_TELEPORTED_SRC, template.id);
-    const previous = document.getElementById(content.id) || entry?.wrapper;
     const el = this.place(content) as Element;
     // A changed wrapper tag leaves the old wrapper outside the patched
     // tree. Park any surviving descendants (e.g. components moving to a
@@ -401,21 +435,32 @@ export default class ClonePatch {
       previous !== el &&
       previous.getAttribute(PHX_TELEPORTED_SRC) === template.id
     ) {
-      DOMPatch.rescuePortals(previous, this.view.liveSocket);
+      DOMPatch.rescuePortals(previous, this.view.liveSocket, this.view);
       this.clone.parkDescendants(previous);
       if (previous.isConnected) previous.replaceWith(el);
       this.notifyDiscarded(previous);
     }
-    if (container && !container.contains(el)) container.appendChild(el);
+    if (container && !container.contains(el)) {
+      const wasDetached = !el.isConnected;
+      container.appendChild(el);
+      if (wasDetached) {
+        this.view.onPortalReattached(el);
+      }
+    }
     this.view.pushPortalElement(el, selector, template.id);
   }
 
   // A hook or callback can look at the children, too.
   private targetOf(node: Element, withChildren: boolean): Element {
-    const existing = this.targets.get(node);
-    if (existing) return existing as Element;
+    const existing = this.targets.get(node) as Element | undefined;
+    if (existing && (!withChildren || this.withChildren.has(existing))) {
+      return existing;
+    }
     const isDeep = withChildren || this.hasUpdateCallback;
-    const target = node.cloneNode(isDeep);
+    const target = node.cloneNode(isDeep) as Element;
+    if (existing) {
+      syncAttributes(target, existing);
+    }
     const add = (node: Node, target: Node) => {
       this.targets.set(node, target);
       if (!isDeep) return;
@@ -427,6 +472,6 @@ export default class ClonePatch {
       });
     };
     add(node, target);
-    return target as Element;
+    return target;
   }
 }

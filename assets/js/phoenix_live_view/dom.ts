@@ -896,6 +896,13 @@ const DOM = {
     return el.getAttribute?.(PHX_REF_LOCK) != null;
   },
 
+  isFading(el: Element, viewId: string): boolean {
+    for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+      if (this.private(cur, "fading") === viewId) return true;
+    }
+    return false;
+  },
+
   attributeIgnored(attribute, ignoredAttributes) {
     return ignoredAttributes.some(
       (toIgnore) =>

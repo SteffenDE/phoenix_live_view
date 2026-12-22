@@ -524,5 +524,224 @@ describe("Portal handling", () => {
       expect(view.portalElementIds.has("ghost-portal")).toBe(false);
       expect(view.portalElementIds.has("wrapper-source")).toBe(true);
     });
+
+    test.each([false, true])(
+      "teleports into a target inserted by a stream in the same diff (locked=%p)",
+      (withLock) => {
+        update({
+          0: { k: { kc: 0 }, stream: ["0", [], []], s: ["", ""] },
+          1: "",
+          s: [
+            '<button id="x"></button><div id="rows" phx-update="stream">',
+            "</div><div>",
+            "</div>",
+          ],
+        });
+        const ref = withLock
+          ? view.putRef(
+              [
+                {
+                  el: document.getElementById("x")!,
+                  lock: true,
+                  loading: true,
+                },
+              ],
+              "event",
+              "click",
+            )[0]
+          : null;
+        update({
+          0: {
+            k: { 0: { 0: "target" }, kc: 1 },
+            stream: ["0", [["target", -1, null, false]], []],
+            s: ['<div id="', '"></div>'],
+          },
+          1: '<template id="tpl" data-phx-portal="#target"><div id="wrap">hello</div></template>',
+        });
+        if (ref !== null) view.undoRefs(ref, "event");
+        expect(document.querySelector("#target #wrap")?.textContent).toBe(
+          "hello",
+        );
+      },
+    );
+
+    test("component-only update under a lock preserves an earlier portal retarget", () => {
+      update({
+        0: "#target-a",
+        s: [
+          '<button id="x"></button><div id="target-a"></div><div id="target-b"></div><template id="tp" data-phx-portal="',
+          '"><div id="wrap">',
+          "</div></template>",
+        ],
+        1: 1,
+        c: { 1: component("one") },
+      });
+      expect(document.querySelector("#target-a #wrap #card")?.textContent).toBe(
+        "one",
+      );
+
+      update({ 0: "#target-b" });
+      expect(document.querySelector("#target-b #wrap #card")?.textContent).toBe(
+        "one",
+      );
+      expect(document.querySelector("#target-a #wrap")).toBeNull();
+
+      const [ref] = view.putRef(
+        [{ el: document.getElementById("x")!, lock: true, loading: true }],
+        "event",
+        "click",
+      );
+      update({ c: { 1: { 0: "two" } } });
+      view.undoRefs(ref, "event");
+
+      expect(document.querySelector("#target-b #wrap #card")?.textContent).toBe(
+        "two",
+      );
+      expect(document.querySelector("#target-a #wrap")).toBeNull();
+    });
+
+    test("defers teleporting when a portal target is waiting behind an active lock", () => {
+      update({
+        0: "",
+        1: "",
+        s: [
+          '<section id="locked">',
+          '</section><section id="free">',
+          "</section>",
+        ],
+      });
+      const [ref] = view.putRef(
+        [{ el: document.getElementById("locked")!, lock: true, loading: true }],
+        "event",
+        "click",
+      );
+      expect(() =>
+        update({
+          0: '<div id="deferred-target"></div>',
+          1: '<template id="tp" data-phx-portal="#deferred-target"><div id="wrap">ready</div></template>',
+        }),
+      ).not.toThrow();
+      expect(document.getElementById("deferred-target")).toBeNull();
+
+      view.undoRefs(ref, "event");
+      expect(
+        document.querySelector("#deferred-target #wrap")?.textContent,
+      ).toBe("ready");
+    });
+
+    test("applies stream ops, moves components out, and joins child views across detached portal lifetime", async () => {
+      const pushes: Array<{ event: string; cids: number[] }> = [];
+      view.pushWithReply = (_ref: any, event: string, { cids }: any) => {
+        pushes.push({ event, cids });
+        return Promise.resolve({ type: "ok", resp: { cids } });
+      };
+
+      const streamOp = (
+        ids: string[],
+        deletes: string[] = [],
+        cids: Record<string, number> = {},
+      ) => ({
+        k: {
+          ...ids.map((id) =>
+            cids[id] ? { 0: id, 1: cids[id] } : { 0: id, 1: id },
+          ),
+          kc: ids.length,
+        },
+        stream: [
+          "0",
+          ids.map((id) => [id, -1, null, false]).reverse(),
+          deletes,
+        ],
+        s: ['<li id="', '">', "</li>"],
+      });
+
+      update({
+        0: target(),
+        1: {
+          0: streamOp(["a"]),
+          1: 1,
+          2: "",
+          s: [
+            '<template id="tp" data-phx-portal="#portal-target"><div id="wrap"><ul id="ps" phx-update="stream">',
+            "</ul><div>",
+            "</div><div>",
+            "</div></div></template>",
+          ],
+        },
+        2: "",
+        s: ["", "", '<aside id="out">', "</aside>"],
+        c: { 1: component("moving") },
+      });
+      const movingCard = document.getElementById("card")!;
+
+      // Detach portal by removing its target.
+      update({ 0: "" });
+      // Update stream (delete a, insert b with CID 2) and add child LiveView while detached.
+      update({
+        1: {
+          0: streamOp(["b"], ["a"], { b: 2 }),
+          2: '<div id="child-lv" data-phx-session="sess" data-phx-static="" data-phx-parent-id="root"></div>',
+        },
+        c: { 2: { 0: "row2", s: ['<span id="r2">', "</span>"], r: 1 } },
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(pushes).toEqual([]);
+
+      // Move unchanged CID 1 out of the detached portal onto the page.
+      update({ 1: { 1: "" }, 2: 1 });
+      expect(document.querySelector("#out #card")).toBe(movingCard);
+      expect(movingCard.hasAttribute("data-phx-skip")).toBe(false);
+      expect(movingCard.textContent).toBe("moving");
+
+      // Restore target: stream has only b (CID 2 alive) and child LV joins.
+      update({ 0: target() });
+      expect(
+        Array.from(document.querySelectorAll("#ps > li"), (el) => el.id),
+      ).toEqual(["b"]);
+      expect(document.querySelector("#ps #r2")?.textContent).toBe("row2");
+      expect(view.getChildById("child-lv")).toBeDefined();
+      expect(pushes).toEqual([]);
+      expect(calls).toEqual(["mounted card"]);
+    });
+
+    test("fires beforeUpdate (with children) and updated on a hooked portal root while locked", () => {
+      const hookLog: string[] = [];
+      (view.liveSocket as any).hooks = {
+        PortalRootHook: {
+          mounted() {
+            hookLog.push("mounted");
+          },
+          beforeUpdate(this: any, toEl: Element) {
+            hookLog.push(`beforeUpdate:${toEl.innerHTML}`);
+          },
+          updated(this: any) {
+            hookLog.push(`updated:${this.el.innerHTML}`);
+          },
+        },
+      };
+
+      update({
+        0: "",
+        s: [
+          '<button id="x"></button><div id="portal-target"></div><template id="tp" data-phx-portal="#portal-target"><div id="p-root" phx-hook="PortalRootHook">',
+          "</div></template>",
+        ],
+      });
+      expect(hookLog).toEqual(["mounted"]);
+
+      const [ref] = view.putRef(
+        [{ el: document.getElementById("x")!, lock: true, loading: true }],
+        "event",
+        "click",
+      );
+      update({ 0: "<span>Hello</span>" });
+      view.undoRefs(ref, "event");
+
+      expect(hookLog).toEqual([
+        "mounted",
+        "beforeUpdate:<span>Hello</span>",
+        "updated:<span>Hello</span>",
+      ]);
+    });
   });
 });

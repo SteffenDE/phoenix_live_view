@@ -38,6 +38,7 @@ export default class ViewClone {
   private keys: Set<string> | null = null;
   private portalRootsCache: DocumentFragment[] | null = null;
   private parkedIndex: Map<string, Element> | null = null;
+  private liveMagicIndex: Map<string, Element> | null = null;
   private displacedParked: Element[] = [];
 
   constructor(private view: View) {
@@ -165,6 +166,11 @@ export default class ViewClone {
     this.keys = null;
     this.portalRootsCache = null;
     this.parkedIndex = null;
+    this.liveMagicIndex = null;
+  }
+
+  startPatch() {
+    this.liveMagicIndex = null;
   }
 
   invalidatePortals() {
@@ -211,12 +217,15 @@ export default class ViewClone {
     return this.all(selector)[0] || null;
   }
 
-  static keyOf(el: Element): string | null {
+  private keyOf(el: Element): string | null {
+    if (DOM.private(this.onPage(el) ?? el, "clientsideIdAttribute")) {
+      return el.getAttribute(PHX_MAGIC_ID);
+    }
     return el.id || el.getAttribute(PHX_MAGIC_ID);
   }
 
-  private static typedKey(el: Element): string | null {
-    const key = ViewClone.keyOf(el);
+  private typedKey(el: Element): string | null {
+    const key = this.keyOf(el);
     return key === null ? null : `${el.localName}\0${key}`;
   }
 
@@ -224,15 +233,23 @@ export default class ViewClone {
   // (same tag name and key) exists there; an incompatible tag replacement must
   // destroy the old root immediately instead of parking it under the same key.
   has(el: Element): boolean {
-    this.keys ??= new Set(
-      this.all(`[id], [${PHX_MAGIC_ID}]`).map((el) => ViewClone.typedKey(el)!),
-    );
-    const key = ViewClone.typedKey(el);
+    if (!this.keys) {
+      this.keys = new Set();
+      for (const copyEl of this.all(`[id], [${PHX_MAGIC_ID}]`)) {
+        this.keys.add(this.typedKey(copyEl)!);
+        // Also index by PHX_MAGIC_ID when both id and magicId exist so a live
+        // element whose id was changed via JS (`clientsideIdAttribute`) still
+        // matches its server copy and gets parked instead of destroyed.
+        const magic = copyEl.id ? copyEl.getAttribute(PHX_MAGIC_ID) : null;
+        if (magic) this.keys.add(`${copyEl.localName}\0${magic}`);
+      }
+    }
+    const key = this.typedKey(el);
     return key !== null && this.keys.has(key);
   }
 
   private setParked(el: Element) {
-    const key = ViewClone.keyOf(el)!;
+    const key = this.keyOf(el)!;
     const prev = this.parked.get(key);
     if (prev && prev !== el) {
       this.displacedParked.push(prev);
@@ -276,7 +293,7 @@ export default class ViewClone {
   park(el: Element): boolean {
     // An element already fading from an earlier diff must finish its transition
     // rather than being parked/cut short when its ID is reinserted elsewhere.
-    if (DOM.private(el, "fading") === this.view.id) return false;
+    if (DOM.isFading(el, this.view.id)) return false;
     if (this.has(el)) {
       this.setParked(el);
       return true;
@@ -299,7 +316,7 @@ export default class ViewClone {
         // A detached parked wrapper has no enclosing view (`closestViewEl` is
         // null). Still skip internals of nested LiveViews, which have their own.
         (this.view.ownsElement(child) || !DOM.closestViewEl(child)) &&
-        DOM.private(child, "fading") !== this.view.id &&
+        !DOM.isFading(child, this.view.id) &&
         this.has(child)
       ) {
         this.setParked(child);
@@ -334,7 +351,7 @@ export default class ViewClone {
       for (const root of this.parked.values()) {
         if (!root.firstElementChild) continue;
         for (const child of DOM.all(root, `[id], [${PHX_MAGIC_ID}]`)) {
-          const k = ViewClone.keyOf(child);
+          const k = this.keyOf(child);
           if (k && !this.parkedIndex.has(k)) this.parkedIndex.set(k, child);
         }
       }
@@ -345,35 +362,83 @@ export default class ViewClone {
     return null;
   }
 
+  private findLiveByMagicId(key: string): Element | null {
+    if (!this.liveMagicIndex) {
+      this.liveMagicIndex = new Map();
+      const indexRoot = (root: Element) => {
+        if (root.hasAttribute(PHX_MAGIC_ID)) {
+          const k = root.getAttribute(PHX_MAGIC_ID)!;
+          if (!this.liveMagicIndex!.has(k)) this.liveMagicIndex!.set(k, root);
+        }
+        if (root.firstElementChild) {
+          for (const child of DOM.all(root, `[${PHX_MAGIC_ID}]`)) {
+            const k = child.getAttribute(PHX_MAGIC_ID)!;
+            if (
+              !this.liveMagicIndex!.has(k) &&
+              (!child.isConnected || this.view.ownsElement(child))
+            ) {
+              this.liveMagicIndex!.set(k, child);
+            }
+          }
+        }
+      };
+      indexRoot(this.view.el);
+      for (const wrapper of this.view.allPortalWrappers()) {
+        indexRoot(wrapper);
+      }
+    }
+    return this.liveMagicIndex.get(key) || null;
+  }
+
   /** Returns the existing element that belongs to an added element. */
   private findExisting(el: Element): Element | null {
-    const key = ViewClone.keyOf(el);
+    const key = this.keyOf(el);
     if (key === null) return null;
+    const magic = el.getAttribute(PHX_MAGIC_ID);
+    const altKey = magic && magic !== key ? magic : null;
+    const hasClientId = (candidate: Element | null) =>
+      candidate && DOM.private(candidate, "clientsideIdAttribute")
+        ? candidate
+        : null;
     // It can still be parked or in another part of the page (e.g. a locked element).
-    const directParked = this.parked.get(key) || null;
-    let existing: Element | null = directParked;
-    let fromIndex = false;
+    let matchedParkedKey: string | null = null;
+    let existing: Element | null = this.parked.get(key) || null;
+    if (existing) {
+      matchedParkedKey = key;
+    } else if (altKey) {
+      existing = hasClientId(this.parked.get(altKey) || null);
+      if (existing) matchedParkedKey = altKey;
+    }
+    let fromIndexKey: string | null = null;
     if (!existing && this.parked.size > 0) {
       existing = this.findParkedDescendant(key);
-      fromIndex = !!existing;
+      if (existing) {
+        fromIndexKey = key;
+      } else if (altKey) {
+        existing = hasClientId(this.findParkedDescendant(altKey));
+        if (existing) fromIndexKey = altKey;
+      }
     }
     if (!existing) {
-      existing = el.id
-        ? document.getElementById(el.id)
-        : document.querySelector(`[${PHX_MAGIC_ID}="${CSS.escape(key)}"]`);
+      const useMagic =
+        !el.id || !!DOM.private(this.onPage(el) ?? el, "clientsideIdAttribute");
+      existing = useMagic
+        ? this.findLiveByMagicId(key)
+        : document.getElementById(el.id) ||
+          (altKey ? hasClientId(this.findLiveByMagicId(altKey)) : null);
     }
     if (
       !existing ||
       existing.localName !== el.localName ||
-      DOM.private(existing, "fading") === this.view.id ||
+      DOM.isFading(existing, this.view.id) ||
       (existing.isConnected && !this.view.ownsElement(existing))
     ) {
       return null;
     }
-    if (directParked === existing) {
-      this.deleteParked(key);
-    } else if (fromIndex) {
-      this.parkedIndex?.delete(key);
+    if (matchedParkedKey) {
+      this.deleteParked(matchedParkedKey);
+    } else if (fromIndexKey) {
+      this.parkedIndex?.delete(fromIndexKey);
     }
     return existing;
   }
@@ -400,6 +465,7 @@ export default class ViewClone {
         DOM.findPhxChildren(copy, this.view.id).forEach((el) =>
           el.replaceChildren(),
         );
+        DOM.findPhxSticky(copy).forEach((el) => el.replaceChildren());
         template.content.replaceChildren(copy);
       }
       this.copyPortalsIn(template.content);

@@ -1260,4 +1260,301 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
       expect(by("b").querySelector("div#i")?.textContent).toBe("v3");
     },
   );
+
+  test("supports LiveViews mounted directly on document.body", () => {
+    socket.destroyAllViews();
+    document.body.innerHTML = "";
+    document.body.id = "body-root";
+    document.body.setAttribute("data-phx-session", "session");
+    const bodyView: any = simulateJoinedView(document.body, socket);
+
+    // Empty / text-only render does not throw.
+    bodyView.onJoin({
+      rendered: { 0: "Hello", s: ["", ""] },
+      liveview_version: socket.version(),
+    });
+    expect(document.body.textContent).toBe("Hello");
+
+    // Multi-element DOM and top-level streams render intact.
+    bodyView.update(
+      {
+        0: '<h1>Title</h1><ul id="s" phx-update="stream"></ul>',
+        s: ["", ""],
+      },
+      [],
+    );
+    expect(document.body.querySelector("h1")?.textContent).toBe("Title");
+    expect(document.body.querySelector("#s")).not.toBeNull();
+    bodyView.destroy();
+    document.body.removeAttribute("id");
+    document.body.removeAttribute("data-phx-session");
+  });
+
+  test("resolves stream containers within the owning view and skips fading containers", () => {
+    // Two root LiveViews using the same stream container id both populate.
+    const el2 = rootContainer("");
+    el2.id = "root2";
+    el2.setAttribute("data-phx-session", "session2");
+    const view2: any = simulateJoinedView(el2, socket);
+
+    const streamDiff = (item: string) => ({
+      0: {
+        k: { 0: { 0: item }, kc: 1 },
+        stream: ["0", [[item, -1, null, false]], []],
+        s: ['<li id="', '">row</li>'],
+      },
+      s: ['<ul id="shared-list" phx-update="stream">', "</ul>"],
+    });
+    update(streamDiff("v1-row"));
+    view2.update(streamDiff("v2-row"), []);
+    expect(by("root").querySelectorAll("#shared-list > li").length).toBe(1);
+    expect(by("root2").querySelectorAll("#shared-list > li").length).toBe(1);
+    view2.destroy();
+    el2.remove();
+
+    // Fading ul#items replaced by ol#items sends items to the new ol.
+    const finishes: Array<() => void> = [];
+    socket.transitionRemoves = (_els, _v, done) => {
+      if (done) finishes.push(done);
+    };
+    update({
+      0: {
+        0: {
+          k: { 0: { 0: "a1" }, kc: 1 },
+          stream: ["0", [["a1", -1, null, false]], []],
+          s: ['<li id="', '">A</li>'],
+        },
+        s: ['<ul id="swap-list" phx-update="stream" phx-remove="[]">', "</ul>"],
+      },
+      s: ["<main>", "</main>"],
+    });
+    update({
+      0: {
+        0: {
+          k: { 0: { 0: "b1" }, kc: 1 },
+          stream: ["0", [["b1", -1, null, false]], []],
+          s: ['<li id="', '">B</li>'],
+        },
+        s: ['<ol id="swap-list" phx-update="stream" phx-remove="[]">', "</ol>"],
+      },
+    });
+    finishes.forEach((fn) => fn());
+    expect(
+      Array.from(document.querySelectorAll("ol#swap-list > li"), (el) => el.id),
+    ).toEqual(["b1"]);
+  });
+
+  test("bulk stream appends of id-less r:1 rows under a lock avoid per-row document.querySelector scans", () => {
+    const makeBatch = (from: number, count: number) => {
+      const k: Record<string, any> = { kc: count };
+      const inserts: any[] = [];
+      for (let i = 0; i < count; i++) {
+        const id = `r-${from + i}`;
+        k[i] = { 0: id, 1: { 0: id, r: 1, s: ["<span>", "</span>"] } };
+        inserts.unshift([id, -1, null, false]);
+      }
+      return {
+        k,
+        stream: ["0", inserts, []],
+        s: ['<li id="', '">', "</li>"],
+      };
+    };
+
+    update({
+      0: makeBatch(0, 20),
+      s: [
+        '<button id="x"></button><ul id="rows" phx-update="stream">',
+        "</ul>",
+      ],
+    });
+    const ref = hold("x");
+    const spy = jest.spyOn(document, "querySelector");
+    update({ 0: makeBatch(20, 50) });
+    ack(ref);
+
+    const magicQueries = spy.mock.calls.filter(([sel]) =>
+      String(sel).includes("data-phx-id"),
+    );
+    spy.mockRestore();
+    expect(magicQueries.length).toBe(0);
+    expect(by("rows").children.length).toBe(70);
+  });
+
+  test("re-inserting a fading phx-remove stream row with a LiveComponent and child view stays live", () => {
+    const finishes: Array<() => void> = [];
+    socket.transitionRemoves = (_els, _v, done) => {
+      if (done) finishes.push(done);
+    };
+
+    const row = (present: boolean, del = false) => ({
+      k: present
+        ? {
+            0: {
+              0: "items-1",
+              1: 1,
+              2: '<div id="child-lv" data-phx-session="s" data-phx-static="" data-phx-parent-id="root" data-phx-root-id="root"></div>',
+            },
+            kc: 1,
+          }
+        : { kc: 0 },
+      stream: [
+        "0",
+        present ? [["items-1", -1, null, false]] : [],
+        del ? ["items-1"] : [],
+      ],
+      s: ['<li id="', '" phx-remove="[]"><div>', "</div>", "</li>"],
+    });
+
+    update({
+      0: row(true),
+      s: ['<ul id="items" phx-update="stream">', "</ul>"],
+      c: {
+        1: { 0: "Initial", r: 1, s: ['<article id="card-1">', "</article>"] },
+      },
+    });
+    // Delete row -> starts fading.
+    update({ 0: row(false, true) });
+    // send_update while fading must not consume resetRender.
+    update({ c: { 1: { 0: "Updated" } } });
+    // Re-insert before fade completes.
+    update({ 0: row(true) });
+    // Finish fading the old row.
+    finishes.forEach((fn) => fn());
+
+    const card = by("card-1");
+    expect(card.textContent).toBe("Updated");
+    expect(card.hasAttribute("data-phx-skip")).toBe(false);
+    expect(socket.getViewByEl(by("child-lv"))).toBeDefined();
+  });
+
+  test("tag change on a phx-remove element while locked retires stale node without duplicate IDs", () => {
+    const finishes: Array<() => void> = [];
+    socket.transitionRemoves = (_els, _v, done) => {
+      if (done) finishes.push(done);
+    };
+
+    update({
+      0: '<p id="badge" phx-remove="[]">v1</p>',
+      s: ['<button id="x"></button><div id="slot">', "</div>"],
+    });
+    const ref = hold("x");
+    update({ 0: '<article id="badge" phx-remove="[]">v2</article>' });
+    ack(ref);
+
+    expect(finishes.length).toBe(0);
+    expect(document.querySelectorAll("#badge").length).toBe(1);
+    expect(by("badge").localName).toBe("article");
+    expect(by("badge").textContent).toBe("v2");
+  });
+
+  test("preserves hooked element with clientsideIdAttribute when moving into a locked destination", () => {
+    const hookCalls: string[] = [];
+    (socket as any).hooks = {
+      Widget: {
+        mounted() {
+          hookCalls.push("mounted");
+        },
+        destroyed() {
+          hookCalls.push("destroyed");
+        },
+      },
+    };
+    const widget = {
+      0: "hello",
+      r: 1,
+      s: ['<div id="server-id" phx-hook="Widget">', "</div>"],
+    };
+
+    update({
+      0: widget,
+      1: "",
+      s: ['<section id="from">', '</section><section id="to">', "</section>"],
+    });
+    const el = by("server-id");
+    socket.js().setAttribute(el, "id", "client-custom-id");
+
+    const ref = hold("to");
+    update({ 0: "", 1: widget });
+    ack(ref);
+
+    expect(by("to").contains(el)).toBe(true);
+    expect(el.id).toBe("client-custom-id");
+    expect(hookCalls).toEqual(["mounted"]);
+  });
+
+  test("component-only diff propagates nested component update through unchanged r:1 wrapper", () => {
+    update({
+      0: 1,
+      s: ["", ""],
+      c: {
+        1: {
+          0: "outer1",
+          1: { 0: 2, r: 1, s: ['<div id="wrap">', "</div>"] },
+          r: 1,
+          s: ['<section id="outer">', "", "</section>"],
+        },
+        2: { 0: "inner1", r: 1, s: ['<span id="inner">', "</span>"] },
+      },
+    });
+    update({ c: { 1: { 0: "outer2" }, 2: { 0: "inner2" } } });
+    expect(by("outer").textContent).toBe("outer2inner2");
+  });
+
+  test("component moving from locked area into ignore and back before unlock renders in full", () => {
+    update({
+      0: 1,
+      1: "",
+      2: "",
+      3: "0",
+      s: [
+        '<section id="a">',
+        '</section><div id="ig" phx-update="ignore">',
+        '</div><section id="b">',
+        "</section><span>",
+        "</span>",
+      ],
+      c: { 1: { 0: "v1", r: 1, s: ['<p id="c1">', "</p>"] } },
+    });
+    const ref = hold("a");
+    // Move CID 1 into ignore, then tick an extra full diff, then update & move to #b.
+    update({ 0: "", 1: 1 });
+    update({ 3: "1" });
+    update({ 1: "", 2: 1, c: { 1: { 0: "v2" } } });
+    ack(ref);
+
+    expect(by("b").querySelector("#c1")?.textContent).toBe("v2");
+    expect(by("b").querySelector("#c1")?.hasAttribute("data-phx-skip")).toBe(
+      false,
+    );
+  });
+
+  test("undoRefs still dispatches phx:undo-lock if an updated hook throws", () => {
+    let shouldThrow = false;
+    (socket as any).hooks = {
+      BadHook: {
+        updated() {
+          if (shouldThrow) throw new Error("boom");
+        },
+      },
+    };
+    update({
+      0: "v1",
+      s: ['<button id="x"></button><div id="h" phx-hook="BadHook">', "</div>"],
+    });
+    const btn = by("x");
+    const [ref] = view.putRef(
+      [{ el: btn, lock: true, loading: true }],
+      "event",
+      "click",
+    );
+    let undone = false;
+    btn.addEventListener(`phx:undo-lock:${ref}`, () => {
+      undone = true;
+    });
+    shouldThrow = true;
+    expect(() =>
+      view.undoRefs(ref, "event", null, () => update({ 0: "v2" })),
+    ).toThrow("boom");
+    expect(undone).toBe(true);
+  });
 });

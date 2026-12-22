@@ -19,7 +19,7 @@ export default class ComponentPlaces {
   ) {}
 
   private isAlreadyFading(el: Element): boolean {
-    return DOM.private(el, "fading") === this.view.id;
+    return DOM.isFading(el, this.view.id);
   }
 
   private existing(cid: number) {
@@ -27,7 +27,10 @@ export default class ComponentPlaces {
       this.index = new Map();
       const components = this.clone
         ? this.clone.all(this.selector)
-        : DOM.all(document, this.selector);
+        : [
+            ...DOM.all(document, this.selector),
+            ...this.view.detachedPortalElements(this.selector),
+          ];
       for (const el of components) {
         if (this.isAlreadyFading(el)) continue;
         const id = this.cidOf(el)!;

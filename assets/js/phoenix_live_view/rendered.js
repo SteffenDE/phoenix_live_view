@@ -71,8 +71,10 @@ export default class Rendered {
     changeTracking,
     rootAttrs,
     cid,
+    changedCids = null,
   ) {
     onlyCids = onlyCids ? new Set(onlyCids) : null;
+    changedCids = changedCids ? new Set(changedCids) : null;
     const bufferClass = this.bufferClass();
     // Only what the class installed right now kept for itself: a class
     // installed since the last merge has nothing of that diff to be handed.
@@ -85,6 +87,7 @@ export default class Rendered {
       buffer,
       components: components,
       onlyCids: onlyCids,
+      changedCids: changedCids,
       streams: new Set(),
       changedCIDCount: 0,
     };
@@ -322,11 +325,12 @@ export default class Rendered {
     delete rendered.newRender;
   }
 
-  componentToString(cid) {
+  componentToString(cid, changedCids) {
     const { buffer: str, streams } = this.recursiveCIDToString(
       this.rendered[COMPONENTS],
       cid,
       null,
+      changedCids ? new Set(changedCids) : null,
     );
     const [strippedHTML, _before, _after] = modifyRoot(str, {});
     return { buffer: strippedHTML, streams: streams };
@@ -493,6 +497,7 @@ export default class Rendered {
         output.components,
         rendered,
         output.onlyCids,
+        output.changedCids,
       );
       if (changed) output.changedCIDCount++;
       output.buffer.write(str);
@@ -506,7 +511,7 @@ export default class Rendered {
     }
   }
 
-  recursiveCIDToString(components, cid, onlyCids) {
+  recursiveCIDToString(components, cid, onlyCids, changedCids = null) {
     if (components[cid]) {
       const component = components[cid];
 
@@ -548,6 +553,7 @@ export default class Rendered {
         changeTracking,
         attrs,
         cid,
+        changedCids,
       );
       // disable reset after we've rendered
       delete component.reset;
@@ -555,7 +561,12 @@ export default class Rendered {
       return {
         buffer: html,
         streams: streams,
-        changed: Boolean(onlyCids?.has(cid) || !changeTracking || changed),
+        changed: Boolean(
+          onlyCids?.has(cid) ||
+          changedCids?.has(cid) ||
+          !changeTracking ||
+          changed,
+        ),
       };
     } else {
       logError(
