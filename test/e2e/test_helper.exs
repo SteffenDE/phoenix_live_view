@@ -183,6 +183,8 @@ defmodule Phoenix.LiveViewTest.E2E.Router do
       live "/select", E2E.SelectLive
       live "/components", E2E.ComponentsLive
       live "/keyed-comprehension", E2E.KeyedComprehensionLive
+      live "/kanban", E2E.KanbanLive
+      live "/kanban/layout", E2E.KanbanLive.LayoutLive
     end
 
     scope "/portal", Phoenix.LiveViewTest do

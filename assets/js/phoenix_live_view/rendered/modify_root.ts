@@ -53,7 +53,7 @@ export const modifyRoot = (
       break;
     }
     if (html.charAt(i) === "=") {
-      const isId = html.slice(i - 3, i) === " id";
+      const isId = /\sid$/.test(html.slice(i - 3, i));
       i++;
       const char = html.charAt(i);
       if (quoteChars.has(char)) {

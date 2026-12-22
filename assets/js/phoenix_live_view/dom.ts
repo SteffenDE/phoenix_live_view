@@ -37,6 +37,9 @@ export type FormInputLike = HTMLElement & {
 
 export type QueryableNode = Element | Document | DocumentFragment;
 
+const fadingCounts = new Map<string, number>();
+let fadingKeySeq = 0;
+
 const DOM = {
   byId(id) {
     return (
@@ -107,8 +110,11 @@ const DOM = {
     cid: string | number,
     doc: QueryableNode = document,
   ): Element | null {
-    return doc.querySelector(
-      `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`,
+    const selector = `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`;
+    const first = doc.querySelector(selector);
+    if (!first || !this.isFading(first, viewId)) return first;
+    return (
+      this.all(doc, selector).find((el) => !this.isFading(el, viewId)) || first
     );
   },
 
@@ -241,7 +247,11 @@ const DOM = {
     return this.all(el, `${PHX_VIEW_SELECTOR}[${PHX_PARENT_ID}="${parentId}"]`);
   },
 
-  findExistingParentCIDs(viewId, cids) {
+  findExistingParentCIDs(
+    viewId,
+    cids,
+    roots: Array<Document | Element | DocumentFragment> = [document],
+  ) {
     // we only want to find parents that exist on the page
     // if a cid is not on the page, the only way it can be added back to the page
     // is if a parent adds it back, therefore if a cid does not exist on the page,
@@ -249,14 +259,18 @@ const DOM = {
     // one by the parent, and a second time by itself)
     const parentCids = new Set();
     const childrenCids = new Set();
+    const allSelector = `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`;
 
     cids.forEach((cid) => {
-      this.all(
-        document,
-        `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`,
-      ).forEach((parent) => {
+      const cidSelector = `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`;
+      const allMatches = roots.flatMap((root) => this.all(root, cidSelector));
+      const liveMatches = allMatches.filter((el) => !this.isFading(el, viewId));
+      const matches = liveMatches.length > 0 ? liveMatches : allMatches;
+      matches.forEach((parent) => {
         parentCids.add(cid);
-        this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`)
+        const parentFading = this.isFading(parent, viewId);
+        this.all(parent, allSelector)
+          .filter((el) => parentFading || !this.isFading(el, viewId))
           .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!))
           .forEach((childCID) => childrenCids.add(childCID));
       });
@@ -303,6 +317,35 @@ const DOM = {
         toEl.setAttribute(attr, fromEl.getAttribute(attr));
       },
     );
+  },
+
+  copyIgnoredCIDs(target: Element, source: Element) {
+    const cids = this.private(source, "ignoredCIDs");
+    if (cids) this.putPrivate(target, "ignoredCIDs", cids);
+    else this.deletePrivate(target, "ignoredCIDs");
+    const streams:
+      | Map<
+          string,
+          {
+            ids: string[];
+            refById: Map<string, string>;
+            cidsByRow: Map<string, number[]>;
+          }
+        >
+      | undefined = this.private(source, "ignoredStreams");
+    if (streams && streams.size > 0) {
+      const cloned = new Map();
+      streams.forEach((st, key) => {
+        cloned.set(key, {
+          ids: st.ids.slice(),
+          refById: new Map(st.refById),
+          cidsByRow: new Map(st.cidsByRow),
+        });
+      });
+      this.putPrivate(target, "ignoredStreams", cloned);
+    } else {
+      this.deletePrivate(target, "ignoredStreams");
+    }
   },
 
   copyPrivates(target, source) {
@@ -531,6 +574,22 @@ const DOM = {
     return this.isPhxChild(el) ? el : this.all(el, `[${PHX_PARENT_ID}]`)[0];
   },
 
+  // Returns the element and the content of all portals in it, as selectors don't match
+  // the content of a template.
+  portalRoots(el: Element | DocumentFragment): (Element | DocumentFragment)[] {
+    if (el instanceof Element && DOM.isPortalTemplate(el)) {
+      return [el, ...DOM.portalRoots(el.content)];
+    }
+    if (!el.firstElementChild) return [el];
+    const portals = DOM.all(el, `template[${PHX_PORTAL}]`);
+    return [
+      el,
+      ...portals.flatMap((portal) =>
+        DOM.portalRoots((portal as HTMLTemplateElement).content),
+      ),
+    ];
+  },
+
   isPortalTemplate(el): el is HTMLTemplateElement {
     return el.tagName === "TEMPLATE" && el.hasAttribute(PHX_PORTAL);
   },
@@ -544,8 +603,11 @@ const DOM = {
       return null;
     }
     if (portalOrViewEl.hasAttribute(PHX_TELEPORTED_REF)) {
-      // PHX_TELEPORTED_REF is set to the id of the view that owns the portal element
-      return this.byId(portalOrViewEl.getAttribute(PHX_TELEPORTED_REF));
+      // PHX_TELEPORTED_REF is set to the id of the view that owns the portal
+      // element. Avoid `DOM.byId` so a portal whose owning child LiveView is
+      // temporarily parked off-DOM does not emit an element-not-found error.
+      const refId = portalOrViewEl.getAttribute(PHX_TELEPORTED_REF);
+      return refId ? document.getElementById(refId) : null;
     } else if (portalOrViewEl.hasAttribute(PHX_SESSION)) {
       return portalOrViewEl;
     }
@@ -834,6 +896,14 @@ const DOM = {
     });
   },
 
+  deleteSticky(el, name) {
+    const ops = DOM.private(el, "sticky");
+    if (!ops) return;
+    const filtered = ops.filter(([existingName]) => existingName !== name);
+    if (filtered.length > 0) this.putPrivate(el, "sticky", filtered);
+    else this.deletePrivate(el, "sticky");
+  },
+
   applyStickyOperations(el) {
     const ops = DOM.private(el, "sticky");
     if (!ops) {
@@ -843,8 +913,70 @@ const DOM = {
     ops.forEach(([name, op, _stashed]) => this.putSticky(el, name, op));
   },
 
+  // Reorder a child within its parent. When supported, use the atomic
+  // moveBefore (https://developer.mozilla.org/en-US/docs/Web/API/Node/moveBefore)
+  // so connected custom elements (and other state-bearing nodes like iframes)
+  // are not disconnected and reconnected by the move. Falls back to
+  // insertBefore otherwise. Passing `ref === null` moves to the end.
+  // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
+  moveOrInsertBefore(parent, child, ref) {
+    // Only use atomic `moveBefore` for already-connected nodes; calling it on
+    // a detached element throws `HierarchyRequestError` in Chromium.
+    if (child.isConnected && typeof parent.moveBefore === "function") {
+      try {
+        parent.moveBefore(child, ref);
+        return;
+      } catch {
+        // moveBefore can throw (e.g. HierarchyRequestError) in cases where
+        // an atomic move is not possible; fall back to insertBefore.
+      }
+    }
+    parent.insertBefore(child, ref);
+  },
+
   isLocked(el) {
-    return el.hasAttribute && el.hasAttribute(PHX_REF_LOCK);
+    return el.getAttribute?.(PHX_REF_LOCK) != null;
+  },
+
+  markFading(el: Element, viewId: string) {
+    if (this.private(el, "fading") !== viewId) {
+      this.putPrivate(el, "fading", viewId);
+      fadingCounts.set(viewId, (fadingCounts.get(viewId) || 0) + 1);
+    }
+  },
+
+  unmarkFading(el: Element, viewId: string) {
+    if (this.private(el, "fading") === viewId) {
+      this.deletePrivate(el, "fading");
+      const next = (fadingCounts.get(viewId) || 0) - 1;
+      if (next > 0) fadingCounts.set(viewId, next);
+      else fadingCounts.delete(viewId);
+    }
+  },
+
+  hasFading(viewId: string): boolean {
+    return fadingCounts.has(viewId);
+  },
+
+  clearViewFading(viewId: string) {
+    fadingCounts.delete(viewId);
+  },
+
+  fadingKey(el: Element): string {
+    let key = this.private(el, "fadingKey");
+    if (!key) {
+      key = `\0fading-${++fadingKeySeq}`;
+      this.putPrivate(el, "fadingKey", key);
+    }
+    return key;
+  },
+
+  isFading(el: Element, viewId: string): boolean {
+    if (!fadingCounts.has(viewId)) return false;
+    for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+      if (this.private(cur, "fading") === viewId) return true;
+    }
+    return false;
   },
 
   attributeIgnored(attribute, ignoredAttributes) {

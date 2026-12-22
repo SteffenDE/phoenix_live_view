@@ -25,12 +25,14 @@ import {
   PHX_THROTTLE,
   PHX_TRACK_UPLOADS,
   PHX_SESSION,
+  PHX_STICKY,
   RELOAD_JITTER_MIN,
   RELOAD_JITTER_MAX,
   PHX_REF_SRC,
   PHX_RELOAD_STATUS,
   PHX_RUNTIME_HOOK,
   PHX_DROP_TARGET_ACTIVE_CLASS,
+  PHX_TELEPORTED_REF,
   PHX_TELEPORTED_SRC,
 } from "./constants";
 
@@ -69,6 +71,8 @@ const BUFFERS = Object.freeze({ RenderingBuffer, ReportingBuffer });
  * @returns {boolean} True if the element was touched by a user, false otherwise.
  */
 export const isUsedInput = (el) => DOM.isUsedInput(el);
+
+const noCallback = () => {};
 
 /**
  * Options for configuring the LiveSocket instance.
@@ -271,6 +275,7 @@ export default class LiveSocket {
   /** @internal */
   main: View | null;
   private outgoingMainEl: Element | null;
+  private preservedStickies: Set<Element> | null;
   private clickStartedAtTarget: EventTarget | null;
   private linkRef: number;
   private roots: Record<string, View>;
@@ -372,6 +377,7 @@ export default class LiveSocket {
     this.silenced = false;
     this.main = null;
     this.outgoingMainEl = null;
+    this.preservedStickies = null;
     this.clickStartedAtTarget = null;
     this.linkRef = 1;
     this.roots = {};
@@ -409,7 +415,7 @@ export default class LiveSocket {
         onPatchStart: closure(),
         onPatchEnd: closure(),
         onNodeAdded: closure(),
-        onBeforeElUpdated: closure(),
+        onBeforeElUpdated: noCallback,
       },
       opts.dom || {},
     );
@@ -651,6 +657,11 @@ export default class LiveSocket {
     this.unloaded = true;
     this.destroyAllViews();
     this.disconnect();
+  }
+
+  /** @internal */
+  hasUpdateCallback(): boolean {
+    return this.domCallbacks.onBeforeElUpdated !== noCallback;
   }
 
   /** @internal */
@@ -961,7 +972,24 @@ export default class LiveSocket {
       : this.currentLocation.href;
     this.outgoingMainEl = this.outgoingMainEl || this.main!.el;
 
-    const stickies = DOM.findPhxSticky(document) || [];
+    // Preserve all active sticky LiveView elements across navigation, including
+    // those parked behind locks (on main or nested children), inside detached
+    // portals, or already held from a superseded in-flight `replaceMain`.
+    const stickyRoots = Object.values(this.roots)
+      .filter((root) => !root.isDestroyed() && DOM.isPhxSticky(root.el))
+      .map((root) => root.el);
+    const parkedStickies = this.views().flatMap((view) =>
+      view
+        .parkedStickyElements()
+        .concat(view.portals.detachedElements(`[${PHX_STICKY}]`)),
+    );
+    const stickies = Array.from(
+      new Set([
+        ...(DOM.findPhxSticky(document) || []),
+        ...stickyRoots,
+        ...parkedStickies,
+      ]),
+    );
     const removeEls = this.phxRemoveElementsForNavigation(
       this.outgoingMainEl!,
       stickies,
@@ -970,7 +998,12 @@ export default class LiveSocket {
     const newMainEl = DOM.cloneNode(this.outgoingMainEl, "");
     const oldMainView = this.main;
     oldMainView.showLoader(this.loaderTimeout);
-    oldMainView.destroy();
+    this.preservedStickies = new Set(stickies);
+    try {
+      oldMainView.destroy();
+    } finally {
+      this.preservedStickies = null;
+    }
 
     this.main = this.newRootView(newMainEl, flash, liveReferer);
     this.main.setRedirect(href);
@@ -991,6 +1024,7 @@ export default class LiveSocket {
           stickies.forEach((el) => newMainEl.appendChild(el));
           this.outgoingMainEl!.replaceWith(newMainEl);
           this.outgoingMainEl = null;
+          this.flushConnectedStickies();
           callback && callback(linkRef);
           onDone();
         });
@@ -1053,6 +1087,35 @@ export default class LiveSocket {
   }
 
   /** @internal */
+  isPreservingSticky(el: Element): boolean {
+    return !!this.preservedStickies?.has(el);
+  }
+
+  /** @internal */
+  flushConnectedStickies(exclude?: View) {
+    for (const root of Object.values(this.roots)) {
+      if (
+        root !== exclude &&
+        !root.isDestroyed() &&
+        DOM.isPhxSticky(root.el) &&
+        root.hasPendingParkedFlush()
+      ) {
+        root.flushParked();
+      }
+    }
+  }
+
+  /** @internal */
+  views(): View[] {
+    return Object.values(this.roots).flatMap((root) => [
+      root,
+      ...Object.values(root.children || {}).flatMap((children) =>
+        Object.values(children as Record<string, View>),
+      ),
+    ]);
+  }
+
+  /** @internal */
   owner(childEl: Element, callback?: (view: View) => any) {
     let view: View | undefined;
     const viewEl = DOM.closestViewEl(childEl);
@@ -1064,12 +1127,18 @@ export default class LiveSocket {
       // in which case we DO NOT want to fallback to the main element
       view = DOM.private(viewEl, "view");
     } else {
-      if (!childEl.isConnected) {
-        // if the element is not part of the DOM any more
-        // there's no owner and we should not do fall back
-        return null;
+      const portalEl = childEl.closest(`[${PHX_TELEPORTED_REF}]`);
+      if (portalEl) {
+        const refId = portalEl.getAttribute(PHX_TELEPORTED_REF);
+        view = refId ? this.views().find((v) => v.id === refId) : undefined;
+      } else {
+        if (!childEl.isConnected) {
+          // if the element is not part of the DOM any more
+          // there's no owner and we should not do fall back
+          return null;
+        }
+        view = this.main!;
       }
-      view = this.main!;
     }
     return view && callback ? callback(view) : view;
   }
@@ -1105,10 +1174,15 @@ export default class LiveSocket {
   destroyViewByEl(el) {
     const root = this.getRootById(el.getAttribute(PHX_ROOT_ID));
     if (root && root.id === el.id) {
-      root.destroy();
-      delete this.roots[root.id];
+      if (root.el === el) {
+        root.destroy();
+        delete this.roots[root.id];
+      }
     } else if (root) {
-      root.destroyDescendent(el.id);
+      const desc = root.getDescendentByEl(el);
+      if (!desc || desc.el === el) {
+        root.destroyDescendent(el.id);
+      }
     }
   }
 
@@ -1478,8 +1552,14 @@ export default class LiveSocket {
   dispatchClickAway(e, clickStartedAt) {
     const phxClickAway = this.binding("click-away");
     const portal = clickStartedAt.closest(`[${PHX_TELEPORTED_SRC}]`);
-    const portalStartedAt =
-      portal && DOM.byId(portal.getAttribute(PHX_TELEPORTED_SRC));
+    const portalSrcId = portal?.getAttribute(PHX_TELEPORTED_SRC);
+    const portalStartedAt = portalSrcId
+      ? document.getElementById(portalSrcId) ||
+        this.views()
+          .map((v) => v.portals.findSource(portalSrcId))
+          .find(Boolean) ||
+        null
+      : null;
     DOM.all(document, `[${phxClickAway}]`, (el) => {
       let startedAt = clickStartedAt;
       if (portal && !portal.contains(el)) {

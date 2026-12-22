@@ -15,7 +15,8 @@ import ARIA from "./aria";
 const findScrollContainer = (el): HTMLElement | null => {
   // the scroll event won't be fired on the html/body element even if overflow is set
   // therefore we return null to instead listen for scroll events on document
-  if (["HTML", "BODY"].indexOf(el.nodeName.toUpperCase()) >= 0) return null;
+  if (!el || ["HTML", "BODY"].indexOf(el.nodeName.toUpperCase()) >= 0)
+    return null;
   if (["scroll", "auto"].indexOf(getComputedStyle(el).overflowY) >= 0)
     return el;
   return findScrollContainer(el.parentElement);
