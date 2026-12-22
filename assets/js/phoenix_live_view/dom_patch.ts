@@ -31,7 +31,7 @@ import morphdom from "morphdom";
 import View from "./view";
 import LiveSocket from "./live_socket";
 import type ViewClone from "./view_clone";
-import ClonePatch from "./clone_patch";
+import ClonePatch, { type ClonePatchCallbacks } from "./clone_patch";
 import type ComponentPlaces from "./component_places";
 
 type Stream = Set<any>;
@@ -76,6 +76,10 @@ export default class DOMPatch {
   // whether this patch updates the page from the copy
   private isFromClone: boolean;
   private places: ComponentPlaces | null;
+  /** Incoming stream items discarded without mounting (e.g. join stream limit). */
+  readonly unmountedDiscarded: Element[] = [];
+  /** View-owned CIDs replaced in place on an updated element during this patch. */
+  readonly replacedCIDs: number[] = [];
 
   constructor(
     view: View,
@@ -109,7 +113,9 @@ export default class DOMPatch {
     if (targetCID) {
       this.targetContainer = this.clone
         ? this.clone.findComponent(targetCID)!
-        : DOM.getComponent(this.view.id, targetCID);
+        : DOM.findComponent(this.view.id, targetCID) ||
+          this.view.findDetachedPortalComponent(targetCID) ||
+          DOM.getComponent(this.view.id, targetCID);
     } else {
       this.targetContainer = container;
     }
@@ -197,6 +203,7 @@ export default class DOMPatch {
       if (this.places) {
         this.places.discardUnmounted(itemEl);
       } else {
+        this.unmountedDiscarded.push(itemEl);
         this.trackAfterDiscarded(itemEl);
       }
     };
@@ -257,10 +264,10 @@ export default class DOMPatch {
           null;
         // Allow reclaiming descendants inside a detached row (e.g. a nested
         // LiveView inside a removed section), while skipping anything already
-        // reattached to the live document or copy root.
+        // reattached to the live document, copy root, or copy portal templates.
         const isDetachedFromRoot = staged
           ? clone
-            ? !clone.el.contains(staged)
+            ? !clone.isAttached(staged)
             : !staged.isConnected
           : false;
         if (staged && isDetachedFromRoot) {
@@ -513,6 +520,20 @@ export default class DOMPatch {
           if (el.getAttribute(PHX_TELEPORTED_REF)) {
             return false;
           }
+          // Keep portal wrappers alive when their target container is replaced
+          // or temporarily removed; leave them inside a `phx-remove` ancestor
+          // while it fades (`runPendingRemoves` rescues them when it ends).
+          const willFade =
+            !this.clone &&
+            !(
+              isFromClone &&
+              DOM.private(el, "fading") !== this.view.id &&
+              this.view.clone!.has(el)
+            ) &&
+            el.getAttribute(this.phxRemove) !== null;
+          if (!this.clone && !willFade) {
+            DOMPatch.rescuePortals(el, this.liveSocket, this.view);
+          }
           if (isFromClone && this.view.clone!.park(el)) {
             el.remove();
             return false;
@@ -559,6 +580,22 @@ export default class DOMPatch {
             isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
           if (this.skipCIDSibling(toEl)) {
             return false;
+          }
+          // Capture a view-owned CID retired in place (same tag + DOM ID,
+          // different component or replaced by plain HTML) so the server can
+          // still destroy it once no placement or Rendered reference remains.
+          if (!isJoinPatch && fromEl.getAttribute(PHX_VIEW_REF) === view.id) {
+            const fromCID = view.componentID(fromEl);
+            if (fromCID !== null) {
+              const toCID =
+                toEl.getAttribute(PHX_VIEW_REF) === view.id
+                  ? view.componentID(toEl)
+                  : null;
+              if (toCID !== fromCID) {
+                this.replacedCIDs.push(fromCID);
+                if (!clone) view.maybePushComponentsDestroyed([fromCID]);
+              }
+            }
           }
           clone?.markVisited(fromEl);
           if (DOM.isPhxSticky(fromEl)) {
@@ -890,7 +927,7 @@ export default class DOMPatch {
         new ClonePatch(
           view,
           view.clone!,
-          callbacksFor(targetContainer, true),
+          callbacksFor(targetContainer, true) as ClonePatchCallbacks,
           liveSocket.hasUpdateCallback(),
         ).perform();
         return;
@@ -1116,6 +1153,9 @@ export default class DOMPatch {
   }
 
   private onNodeDiscarded(el) {
+    if (!this.clone && el instanceof Element) {
+      DOMPatch.rescuePortals(el, this.liveSocket, this.view);
+    }
     // nested view handling
     if (!this.clone && (DOM.isPhxChild(el) || DOM.isPhxSticky(el))) {
       this.liveSocket.destroyViewByEl(el);
@@ -1143,6 +1183,21 @@ export default class DOMPatch {
     DOM.putSticky(el, PHX_STREAM_REF, (el) =>
       el.setAttribute(PHX_STREAM_REF, ref),
     );
+  }
+
+  static rescuePortals(root: Element, liveSocket: LiveSocket, view?: View) {
+    if (!root.firstElementChild) return;
+    DOM.all(root, `[${PHX_TELEPORTED_REF}]`, (wrapper) => {
+      const ownerId = wrapper.getAttribute(PHX_TELEPORTED_REF);
+      if (!ownerId) return;
+      const owner =
+        view && ownerId === view.id
+          ? view
+          : liveSocket.views().find((v) => v.id === ownerId);
+      if (owner?.portalElementIds.has(wrapper.id)) {
+        wrapper.remove();
+      }
+    });
   }
 
   static destroyChildViews(el: Element, liveSocket: LiveSocket) {
@@ -1177,6 +1232,7 @@ export default class DOMPatch {
       );
       stillRemoving.forEach((el) => {
         DOM.deletePrivate(el, "fading");
+        DOMPatch.rescuePortals(el, liveSocket, view);
         DOMPatch.destroyChildViews(el, liveSocket);
         el.remove();
       });
@@ -1246,11 +1302,6 @@ export default class DOMPatch {
   private teleport(el, morph) {
     const targetSelector = el.getAttribute(PHX_PORTAL);
     const portalContainer = document.querySelector(targetSelector);
-    if (!portalContainer) {
-      throw new Error(
-        "portal target with selector " + targetSelector + " not found",
-      );
-    }
     // phx-portal templates must have a single root element, so we assume this to be
     // the case here
     const toTeleport = el.content.firstElementChild;
@@ -1263,11 +1314,17 @@ export default class DOMPatch {
         "phx-portal template must have a single root element with ID!",
       );
     }
-    const existing = document.getElementById(toTeleport.id);
+    const entry = this.view.getPortalEntry(toTeleport.id);
+    if (!portalContainer && !(entry && entry.target === targetSelector)) {
+      throw new Error(
+        "portal target with selector " + targetSelector + " not found",
+      );
+    }
+    const existing = document.getElementById(toTeleport.id) || entry?.wrapper;
     let portalTarget;
     if (existing) {
       // check if the element needs to be moved to another target
-      if (!portalContainer.contains(existing)) {
+      if (portalContainer && !portalContainer.contains(existing)) {
         portalContainer.appendChild(existing);
       }
       // we already teleported in a previous patch
@@ -1278,7 +1335,7 @@ export default class DOMPatch {
         toTeleport.namespaceURI,
         toTeleport.localName,
       );
-      portalContainer.appendChild(portalTarget);
+      portalContainer!.appendChild(portalTarget);
     }
     // mark the target as teleported;
     // to prevent unnecessary attribute modifications, we set the attribute
@@ -1290,13 +1347,15 @@ export default class DOMPatch {
     // We need to clone the element, because in some cases morphdom might
     // morph the same element multiple times and morphdom modifies the source
     // element.
-    morph(portalTarget, toTeleport.cloneNode(true), true);
+    const updated =
+      (morph(portalTarget, toTeleport.cloneNode(true), true) as Element) ||
+      portalTarget;
     toTeleport.removeAttribute(PHX_TELEPORTED_REF);
     toTeleport.removeAttribute(PHX_TELEPORTED_SRC);
     // store a reference to the teleported element in the view
-    // to cleanup when the view is destroyed, in case the portal target
-    // is outside the view itself
-    this.view.pushPortalElementId(toTeleport.id);
+    // to cleanup when the view is destroyed and to re-attach if its target
+    // container is replaced or temporarily removed
+    this.view.pushPortalElement(updated, targetSelector, el.id);
   }
 
   private handleRuntimeHook(el: HTMLScriptElement, source: string | Node) {

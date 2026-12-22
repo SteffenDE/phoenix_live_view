@@ -102,3 +102,56 @@ defmodule Phoenix.LiveViewTest.E2E.KanbanLive do
     {:noreply, socket}
   end
 end
+
+defmodule Phoenix.LiveViewTest.E2E.KanbanLive.LayoutLive do
+  use Phoenix.LiveView
+
+  # One event moves the card from the backlog into the column and renders
+  # the column in a different wrapper.
+
+  defmodule Card do
+    use Phoenix.LiveComponent
+
+    def mount(socket), do: {:ok, assign(socket, count: 0)}
+
+    def handle_event("inc", _params, socket), do: {:noreply, update(socket, :count, &(&1 + 1))}
+
+    def render(assigns) do
+      ~H"""
+      <article id={@id}><button phx-click="inc" phx-target={@myself}>{@count}</button></article>
+      """
+    end
+  end
+
+  defmodule Column do
+    use Phoenix.LiveComponent
+
+    def render(assigns) do
+      ~H"""
+      <section id={@id}><.live_component :if={@has_card} module={Card} id="card" /></section>
+      """
+    end
+  end
+
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, wide: false, revision: 0)}
+  end
+
+  def render(assigns) do
+    ~H"""
+    <button phx-click="move">move</button>
+    <div id="backlog" data-revision={@revision}>
+      <.live_component :if={!@wide} module={Card} id="card" />
+    </div>
+    <div :if={!@wide} class="narrow">
+      <.live_component module={Column} id="column" has_card={@wide} />
+    </div>
+    <hr />
+    <div :if={@wide} class="wide">
+      <.live_component module={Column} id="column" has_card={@wide} />
+    </div>
+    """
+  end
+
+  def handle_event("move", _params, socket), do: {:noreply, assign(socket, :wide, true)}
+end

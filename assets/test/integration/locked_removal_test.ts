@@ -1130,4 +1130,132 @@ describe("leaving an ignored region", () => {
       }
     },
   );
+
+  test.each(["unlocked", "locked-wrapper", "unrelated-lock"] as const)(
+    "reports retired CIDs when components swap in place on the same element (%s)",
+    async (mode) => {
+      const hookEvents: string[] = [];
+      (socket as any).hooks = {
+        Card: {
+          mounted() {
+            hookEvents.push("mount");
+          },
+          destroyed() {
+            hookEvents.push("destroy");
+          },
+        },
+      };
+      const destroyed: number[] = [];
+      view.pushWithReply = (_ref: any, event: string, { cids }: any) => {
+        if (event === "cids_destroyed") destroyed.push(...cids);
+        return Promise.resolve({ type: "ok", resp: { cids } });
+      };
+      const drain = async () => {
+        await new Promise((r) => setTimeout(r, 0));
+        await new Promise((r) => setTimeout(r, 0));
+      };
+      const card = (n: number) => ({
+        0: String(n),
+        s: ['<p id="k" phx-hook="Card">', "</p>"],
+        r: 1,
+      });
+
+      update({
+        0: 1,
+        s: ['<button id="x"></button><div id="L">', "</div>"],
+        c: { 1: card(1) },
+      });
+      const lockTarget =
+        mode === "locked-wrapper"
+          ? by("L")
+          : mode === "unrelated-lock"
+            ? by("x")
+            : null;
+      const ref = lockTarget
+        ? view.putRef(
+            [{ el: lockTarget, lock: true, loading: true }],
+            "event",
+            "click",
+          )[0]
+        : null;
+
+      update({ 0: 2, c: { 2: card(2) } });
+      update({ 0: 3, c: { 3: card(3) } });
+      if (ref !== null) view.undoRefs(ref, "event");
+      await drain();
+
+      expect(by("k")!.textContent).toBe("3");
+      expect(by("k")!.getAttribute("data-phx-component")).toBe("3");
+      expect(destroyed.slice().sort()).toEqual([1, 2]);
+      expect(Object.keys(view.rendered.get().c)).toEqual(["3"]);
+      expect(hookEvents).toEqual(["mount"]);
+    },
+  );
+
+  test("in-place CID replacement expands to children and preserves components moved elsewhere", async () => {
+    const destroyed: number[] = [];
+    view.pushWithReply = (_ref: any, event: string, { cids }: any) => {
+      if (event === "cids_destroyed") destroyed.push(...cids);
+      return Promise.resolve({ type: "ok", resp: { cids } });
+    };
+    const drain = async () => {
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+    };
+
+    update({
+      0: 1,
+      1: "",
+      s: ['<div id="slot">', '</div><aside id="other">', "</aside>"],
+      c: {
+        1: { 0: 2, s: ['<p id="k">', "</p>"], r: 1 },
+        2: { 0: "kid", s: ['<span id="kid">', "</span>"], r: 1 },
+      },
+    });
+
+    // Replace CID 1 in place with plain HTML while moving CID 2 into `#other`.
+    update({ 0: '<p id="k">plain</p>', 1: 2 });
+    await drain();
+    expect(by("k")!.textContent).toBe("plain");
+    expect(by("other")!.querySelector("#kid")?.textContent).toBe("kid");
+    expect(destroyed).toEqual([1]);
+    expect(Object.keys(view.rendered.get().c)).toEqual(["2"]);
+  });
+
+  test("reports CIDs evicted by a stream limit during connected join", async () => {
+    const destroyed: number[] = [];
+    view.pushWithReply = (_ref: any, event: string, { cids }: any) => {
+      if (event === "cids_destroyed") destroyed.push(...cids);
+      return Promise.resolve({ type: "ok", resp: { cids } });
+    };
+
+    view.onJoin({
+      rendered: {
+        0: {
+          k: { 0: { 0: "a", 1: 1 }, 1: { 0: "b", 1: 2 }, kc: 2 },
+          s: ['<section id="', '">', "</section>"],
+          stream: [
+            "0",
+            [
+              ["b", -1, -1, false],
+              ["a", -1, -1, false],
+            ],
+            [],
+          ],
+        },
+        s: ['<main id="lst" phx-update="stream">', "</main>"],
+        c: {
+          1: { r: 1, s: ['<i id="one">1</i>'] },
+          2: { r: 1, s: ['<i id="two">2</i>'] },
+        },
+      },
+      liveview_version: socket.version(),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(Array.from(by("lst")!.children, (el) => el.id)).toEqual(["b"]);
+    expect(destroyed).toEqual([1]);
+    expect(Object.keys(view.rendered.get().c)).toEqual(["2"]);
+  });
 });

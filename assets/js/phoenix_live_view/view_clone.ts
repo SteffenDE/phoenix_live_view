@@ -43,16 +43,49 @@ export default class ViewClone {
   constructor(private view: View) {
     // Nothing runs or loads in this document.
     const doc = document.implementation.createHTMLDocument("");
-    this.el = doc.importNode(view.el, true);
-    this.linkAll(this.el, view.el);
+    const hasNestedViews =
+      DOM.findPhxChildren(view.el, view.id).length > 0 ||
+      DOM.findPhxSticky(view.el).length > 0;
+    if (hasNestedViews) {
+      // Nested LiveViews update themselves; avoid deep-cloning their DOM.
+      this.el = this.cloneSubtree(doc, view.el) as Element;
+    } else {
+      this.el = doc.importNode(view.el, true);
+      this.linkAll(this.el, view.el);
+    }
     this.dropFading(view.el);
     doc.body.appendChild(this.el);
 
-    // Nested LiveViews update themselves.
-    DOM.findPhxChildren(this.el, view.id).forEach((el) => el.replaceChildren());
-    DOM.findPhxSticky(this.el).forEach((el) => el.replaceChildren());
     this.copyPortals();
     this.roots().forEach((root) => this.clean(root));
+  }
+
+  private cloneSubtree(doc: Document, onPage: Node): Node {
+    if (
+      onPage instanceof Element &&
+      onPage !== this.view.el &&
+      (DOM.isPhxChild(onPage) || DOM.isPhxSticky(onPage))
+    ) {
+      const copy = doc.importNode(onPage, false);
+      this.link(copy, onPage);
+      DOM.copyIgnoredCIDs(copy, onPage);
+      return copy;
+    }
+    if (onPage instanceof HTMLTemplateElement) {
+      const copy = doc.importNode(onPage, true);
+      this.link(copy, onPage);
+      DOM.copyIgnoredCIDs(copy, onPage);
+      return copy;
+    }
+    const copy = doc.importNode(onPage, false);
+    this.link(copy, onPage);
+    if (onPage instanceof Element) {
+      DOM.copyIgnoredCIDs(copy as Element, onPage);
+    }
+    onPage.childNodes.forEach((child) => {
+      copy.appendChild(this.cloneSubtree(doc, child));
+    });
+    return copy;
   }
 
   // The server already removed elements that are fading out on the page;
@@ -101,6 +134,15 @@ export default class ViewClone {
     if (node) this.link(node, onPage);
   }
 
+  isAttached(node: Node): boolean {
+    const root = node.getRootNode();
+    return (
+      root === this.el.ownerDocument ||
+      (root instanceof DocumentFragment &&
+        this.portalFragments().includes(root))
+    );
+  }
+
   /**
    * An element can be removed from the copy and added again while its old version is still
    * on the page, for example in a locked element.
@@ -109,16 +151,10 @@ export default class ViewClone {
     if (!(node instanceof Element)) return null;
     const existing = this.findExisting(node);
     if (!existing) return null;
-    const root = this.inCopy(existing)?.getRootNode();
+    const origin = this.inCopy(existing);
     // Only reject origins still reachable in the current copy or its active
     // portal templates (a removed template's DocumentFragment is stale).
-    if (
-      root &&
-      (root === this.el.ownerDocument ||
-        (root instanceof DocumentFragment &&
-          this.portalFragments().includes(root)))
-    )
-      return null;
+    if (origin && this.isAttached(origin)) return null;
     this.link(node, existing);
     this.markVisited(node);
     return existing;
@@ -352,7 +388,9 @@ export default class ViewClone {
     DOM.all(root, "template").forEach((template) => {
       if (!DOM.isPortalTemplate(template)) return;
       const id = template.content.firstElementChild?.id;
-      const teleported = id ? document.getElementById(id) : null;
+      const teleported =
+        (id ? document.getElementById(id) : null) ||
+        (id ? this.view.getPortalEntry(id)?.wrapper : null);
       if (teleported?.hasAttribute(PHX_TELEPORTED_REF)) {
         const copy = this.el.ownerDocument.importNode(teleported, true);
         this.linkAll(copy, teleported);

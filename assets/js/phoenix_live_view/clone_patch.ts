@@ -7,8 +7,17 @@ import {
   PHX_TELEPORTED_SRC,
 } from "./constants";
 import DOM from "./dom";
+import DOMPatch from "./dom_patch";
 import type View from "./view";
 import type ViewClone from "./view_clone";
+
+export type ClonePatchCallbacks = {
+  onBeforeElUpdated: (fromEl: Element, toEl: Element) => boolean | Element;
+  onElUpdated: (el: Element) => void;
+  onNodeAdded: (node: Node) => void;
+  onBeforeNodeDiscarded: (node: Node) => boolean;
+  onNodeDiscarded: (node: Node) => void;
+};
 
 // morphdom handles the properties of these elements
 const FORM_FIELDS = ["input", "select", "textarea"];
@@ -47,7 +56,7 @@ export default class ClonePatch {
   constructor(
     private view: View,
     private clone: ViewClone,
-    private callbacks: any,
+    private callbacks: ClonePatchCallbacks,
     private hasUpdateCallback: boolean,
   ) {}
 
@@ -120,7 +129,7 @@ export default class ClonePatch {
   private patchField(node: Element, el: Element) {
     const target = this.targetOf(node, true);
     if (node.localName !== "select") {
-      morphdom(el, target, this.callbacks);
+      morphdom(el, target, this.callbacks as Parameters<typeof morphdom>[2]);
       return;
     }
 
@@ -136,7 +145,7 @@ export default class ClonePatch {
         }
         return this.callbacks.onBeforeElUpdated(from, to);
       },
-    });
+    } as Parameters<typeof morphdom>[2]);
   }
 
   // Nothing was added, moved or removed here.
@@ -292,6 +301,25 @@ export default class ClonePatch {
   }
 
   private create(node: Element): Element {
+    // If an element with the same ID switched HTML tags while leaving a locked
+    // ancestor, retire the obsolete live placement before publishing the new
+    // element so the document never exposes duplicate IDs.
+    if (node.id) {
+      const stale = document.getElementById(node.id);
+      if (
+        stale &&
+        stale.localName !== node.localName &&
+        this.view.ownsElement(stale) &&
+        !DOM.isLocked(stale) &&
+        DOM.private(stale, "fading") !== this.view.id
+      ) {
+        const origin = this.clone.inCopy(stale);
+        if (!origin || !this.clone.isAttached(origin)) {
+          this.clone.parkDescendants(stale);
+          this.discard(stale);
+        }
+      }
+    }
     const el = this.targetOf(node, false);
     this.clone.visited.delete(node);
     this.add(node, el);
@@ -346,13 +374,14 @@ export default class ClonePatch {
     const content = template.content.firstElementChild;
     const selector = template.getAttribute(PHX_PORTAL)!;
     const container = document.querySelector(selector);
-    if (!container) {
-      throw new Error("portal target with selector " + selector + " not found");
-    }
     if (!content?.id) {
       throw new Error(
         "phx-portal template must have a single root element with ID!",
       );
+    }
+    const entry = this.view.getPortalEntry(content.id);
+    if (!container && !(entry && entry.target === selector)) {
+      throw new Error("portal target with selector " + selector + " not found");
     }
     // targetOf caches this element. A form field needs its children when
     // morphdom receives the target below.
@@ -362,7 +391,7 @@ export default class ClonePatch {
     );
     target.setAttribute(PHX_TELEPORTED_REF, this.view.id);
     target.setAttribute(PHX_TELEPORTED_SRC, template.id);
-    const previous = document.getElementById(content.id);
+    const previous = document.getElementById(content.id) || entry?.wrapper;
     const el = this.place(content) as Element;
     // A changed wrapper tag leaves the old wrapper outside the patched
     // tree. Park any surviving descendants (e.g. components moving to a
@@ -372,12 +401,13 @@ export default class ClonePatch {
       previous !== el &&
       previous.getAttribute(PHX_TELEPORTED_SRC) === template.id
     ) {
+      DOMPatch.rescuePortals(previous, this.view.liveSocket);
       this.clone.parkDescendants(previous);
-      previous.replaceWith(el);
+      if (previous.isConnected) previous.replaceWith(el);
       this.notifyDiscarded(previous);
     }
-    if (!container.contains(el)) container.appendChild(el);
-    this.view.pushPortalElementId(el.id);
+    if (container && !container.contains(el)) container.appendChild(el);
+    this.view.pushPortalElement(el, selector, template.id);
   }
 
   // A hook or callback can look at the children, too.

@@ -86,9 +86,14 @@ export default class Rendered {
       components: components,
       onlyCids: onlyCids,
       streams: new Set(),
+      changedCIDCount: 0,
     };
     this.toOutputBuffer(rendered, null, output, changeTracking, rootAttrs);
-    return { buffer: buffer.toString(), streams: output.streams };
+    return {
+      buffer: buffer.toString(),
+      streams: output.streams,
+      changed: output.changedCIDCount > 0,
+    };
   }
 
   componentCIDs(diff) {
@@ -387,31 +392,31 @@ export default class Rendered {
     }
 
     // this condition is called when first rendering an optimizable function component.
-    // LC have their magicId previously set
-    if (changeTracking && isRoot && !rendered.magicId) {
+    // LC have their magicId previously set. The magicId must also be set when
+    // changeTracking is false. Otherwise, it would be set by a later render whose
+    // HTML may be discarded because a parent is skipped, and we would then skip
+    // an element that is not on the page.
+    if (isRoot && !rendered.magicId) {
       rendered.newRender = true;
       rendered.magicId = this.nextMagicID();
     }
 
+    const prevCIDCount = output.changedCIDCount;
     this.dynamicsToBuffer(rendered, statics, templates, output, changeTracking);
 
     // Applies the root tag "skip" optimization if supported, which clears
     // the root tag attributes and innerHTML, and only maintains the magicId.
     // We can only skip when changeTracking is supported,
-    // and when the root element hasn't experienced an unrendered merge (newRender true).
+    // and when the root element hasn't experienced an unrendered merge (newRender true)
+    // and no nested LiveComponent inside it was rendered for this diff.
     if (isRoot) {
-      let skip = false;
-      let attrs;
       // When a LC is re-added to the page, we need to re-render the entire LC tree,
       // therefore changeTracking is false; however, we need to keep all the magicIds
       // from any function component so the next time the LC is updated, we can apply
       // the skip optimization
-      if (changeTracking || rendered.magicId) {
-        skip = changeTracking && !rendered.newRender;
-        attrs = { [PHX_MAGIC_ID]: rendered.magicId, ...rootAttrs };
-      } else {
-        attrs = rootAttrs;
-      }
+      const hasChangedCID = output.changedCIDCount !== prevCIDCount;
+      const skip = changeTracking && !rendered.newRender && !hasChangedCID;
+      const attrs = { [PHX_MAGIC_ID]: rendered.magicId, ...rootAttrs };
       if (skip) {
         attrs[PHX_SKIP] = true;
       }
@@ -480,11 +485,16 @@ export default class Rendered {
 
   dynamicToBuffer(rendered, templates, output, changeTracking) {
     if (typeof rendered === "number") {
-      const { buffer: str, streams } = this.recursiveCIDToString(
+      const {
+        buffer: str,
+        streams,
+        changed,
+      } = this.recursiveCIDToString(
         output.components,
         rendered,
         output.onlyCids,
       );
+      if (changed) output.changedCIDCount++;
       output.buffer.write(str);
       for (const s of streams) {
         output.streams.add(s);
@@ -527,7 +537,11 @@ export default class Rendered {
       component.magicId = `c${cid}-${this.parentViewId()}`;
       // enable change tracking as long as the component hasn't been reset
       const changeTracking = !component.reset;
-      const { buffer: html, streams } = this.recursiveToString(
+      const {
+        buffer: html,
+        streams,
+        changed,
+      } = this.recursiveToString(
         component,
         components,
         onlyCids,
@@ -538,7 +552,11 @@ export default class Rendered {
       // disable reset after we've rendered
       delete component.reset;
 
-      return { buffer: html, streams: streams };
+      return {
+        buffer: html,
+        streams: streams,
+        changed: Boolean(onlyCids?.has(cid) || !changeTracking || changed),
+      };
     } else {
       logError(
         "render.missing-component",

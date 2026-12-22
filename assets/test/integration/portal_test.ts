@@ -322,4 +322,207 @@ describe("Portal handling", () => {
       portalTarget2.querySelector("#portal-content-portal1"),
     ).not.toBeNull();
   });
+
+  describe("portal target replacement and temporary loss", () => {
+    let view: any;
+    let calls: string[];
+    const update = (diff: object) => view.update(diff, []);
+    const target = () => ({ s: ['<div id="portal-target"></div>'] });
+    const portal = (
+      child: object | number | string,
+      id = "source",
+      selector = "#portal-target",
+    ) => ({
+      0: child,
+      r: 1,
+      s: [
+        `<template id="${id}" data-phx-portal="${selector}"><div id="wrapper-${id}">`,
+        "</div></template>",
+      ],
+    });
+    const component = (text = "Hello") => ({
+      0: text,
+      s: ['<p id="card" phx-hook="Hook">', "</p>"],
+      r: 1,
+    });
+
+    beforeEach(() => {
+      calls = [];
+      document.body.innerHTML = `
+        <div data-phx-session="abc123"
+             data-phx-root-id="root"
+             data-phx-static="456"
+             id="root">
+          <div id="content"></div>
+        </div>
+      `;
+      const rootEl = document.getElementById("root")!;
+      const liveSocket = new LiveSocket("/live", Socket, {
+        hooks: {
+          Hook: {
+            mounted(this: any) {
+              calls.push(`mounted ${this.el.id}`);
+            },
+            destroyed(this: any) {
+              calls.push(`destroyed ${this.el.id}`);
+            },
+          },
+        },
+      });
+      view = simulateJoinedView(rootEl, liveSocket);
+    });
+
+    test.each([
+      ["unlocked", false],
+      ["unrelated lock", true],
+    ])(
+      "preserves portal wrapper, hook, and CID when an unkeyed class target is replaced (%s)",
+      async (_label, withLock) => {
+        const pushes: Array<{ event: string; cids: number[] }> = [];
+        view.pushWithReply = (_ref: any, event: string, { cids }: any) => {
+          pushes.push({ event, cids });
+          return Promise.resolve({ type: "ok", resp: { cids } });
+        };
+
+        const section = (id: string) => ({
+          s: [`<section id="${id}"><div class="slot"></div></section>`],
+        });
+        update({
+          0: section("first"),
+          1: portal(1, "tp", ".slot"),
+          2: "tick1",
+          s: ['<button id="x"></button>', "", "<b>", "</b>"],
+          c: { 1: component("hello") },
+        });
+        const card = document.querySelector("#first .slot #card")!;
+        expect(card.textContent).toBe("hello");
+
+        const ref = withLock
+          ? view.putRef(
+              [
+                {
+                  el: document.getElementById("x")!,
+                  lock: true,
+                  loading: true,
+                },
+              ],
+              "event",
+              "click",
+            )[0]
+          : null;
+
+        update({ 0: section("second") });
+        if (ref !== null) view.undoRefs(ref, "event");
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(document.querySelector("#second .slot #card")).toBe(card);
+        expect(card.textContent).toBe("hello");
+        expect(pushes).toEqual([]);
+        expect(calls).toEqual(["mounted card"]);
+
+        // Subsequent unrelated render must succeed without missing component.
+        update({ 2: "tick2" });
+        expect(document.querySelector("b")?.textContent).toBe("tick2");
+        expect(document.querySelector("#second .slot #card")).toBe(card);
+      },
+    );
+
+    test("preserves LiveComponent and applies updates while target is temporarily absent", () => {
+      const push = jest.spyOn(view, "pushWithReply");
+      update({
+        0: target(),
+        1: portal(1),
+        2: "before",
+        s: ["", "", "<p>", "</p>"],
+        c: { 1: component("Hello") },
+      });
+      const el = document.getElementById("card")!;
+
+      // Target disappears, source stays alive.
+      update({ 0: "" });
+      expect(document.getElementById("card")).toBeNull();
+      expect(push).not.toHaveBeenCalled();
+
+      // Both full-diff and component-only updates reach the detached portal.
+      update({ 2: "after", c: { 1: { 0: "Updated" } } });
+      expect(document.querySelector("p")?.textContent).toBe("after");
+      update({ c: { 1: { 0: "Updated twice" } } });
+
+      // Target returns: same wrapper/hook re-attaches with latest content.
+      update({ 0: target() });
+      expect(document.querySelector("#portal-target #card")).toBe(el);
+      expect(el.textContent).toBe("Updated twice");
+      expect(calls).toEqual(["mounted card"]);
+      expect(push).not.toHaveBeenCalled();
+
+      // Removing source destroys the component and cleans up portalElementIds.
+      update({ 1: "" });
+      expect(push).toHaveBeenCalledWith(null, "cids_will_destroy", {
+        cids: [1],
+      });
+      expect(view.portalElementIds.size).toBe(0);
+    });
+
+    test("moves portal to new target once phx-remove of old target completes", () => {
+      const page = (id: string) => ({
+        s: [`<div id="${id}" phx-remove="[]"><div class="slot"></div></div>`],
+      });
+      update({
+        0: page("one"),
+        1: portal(
+          { 0: "Hello", s: ['<b id="hooked" phx-hook="Hook">', "</b>"], r: 1 },
+          "source",
+          ".slot",
+        ),
+        s: ["", "", ""],
+      });
+      const el = document.querySelector("#one #hooked")!;
+      update({ 0: page("two") });
+      expect(document.getElementById("one")).toBeNull();
+      expect(document.querySelector("#two #hooked")).toBe(el);
+      expect(calls).toEqual(["mounted hooked"]);
+    });
+
+    test.each([true, false])(
+      "keeps portal hooks when a component root containing the target is replaced (source inside: %p)",
+      (sourceInside) => {
+        const src = portal(
+          { 0: "Hello", s: ['<b id="hooked" phx-hook="Hook">', "</b>"], r: 1 },
+          "source",
+          ".slot",
+        );
+        update({
+          0: 1,
+          1: sourceInside ? "" : src,
+          s: ["", "", ""],
+          c: {
+            1: {
+              0: "one",
+              1: sourceInside ? src : "",
+              s: ['<div id="', '"><div class="slot"></div>', "</div>"],
+              r: 1,
+            },
+          },
+        });
+        const el = document.querySelector("#one .slot #hooked")!;
+        update({ c: { 1: { 0: "two" } } });
+        expect(document.querySelector("#two .slot #hooked")).toBe(el);
+        expect(calls).toEqual(["mounted hooked"]);
+      },
+    );
+
+    test("retires stale portalElementIds when wrapper vanishes from DOM", () => {
+      update({
+        0: target(),
+        1: portal(component()),
+        s: ["", "", ""],
+        c: { 1: component() },
+      });
+      expect(view.portalElementIds.has("wrapper-source")).toBe(true);
+      view.pushPortalElementId("ghost-portal");
+      view.removeUnusedPortals(false);
+      expect(view.portalElementIds.has("ghost-portal")).toBe(false);
+      expect(view.portalElementIds.has("wrapper-source")).toBe(true);
+    });
+  });
 });

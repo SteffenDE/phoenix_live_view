@@ -9,6 +9,7 @@ import {
   KEYED,
   KEYED_COUNT,
   KEYED_MOVED,
+  ROOT,
   TEMPLATES,
 } from "phoenix_live_view/constants";
 
@@ -358,6 +359,73 @@ describe("Rendered", () => {
   </p>
 </div>`.trim(),
       );
+    });
+
+    test("only skips function components that were rendered before", () => {
+      const rendered = new Rendered("123", {
+        0: 1,
+        1: "",
+        [STATIC]: ["", "", ""],
+        [COMPONENTS]: {
+          1: { 0: "", 1: "", [STATIC]: ["<div>", "", "</div>"], [ROOT]: 1 },
+        },
+      });
+      rendered.toString();
+
+      // the component is added back with a new function component
+      rendered.resetRender(1);
+      rendered.mergeDiff({
+        [COMPONENTS]: {
+          1: { 1: { 0: "new", [STATIC]: ["<p>", "</p>"], [ROOT]: 1 } },
+        },
+      });
+      const root =
+        '<div data-phx-id="c1-123" data-phx-component="1" data-phx-view="123"';
+      expect(rendered.toString([1]).buffer).toBe(
+        `${root}><p data-phx-id="m1-123">new</p></div>`,
+      );
+
+      // the component is skipped, which discards its content
+      rendered.mergeDiff({ 1: "changed" });
+      expect(rendered.toString([]).buffer).toBe(
+        `${root} data-phx-skip></div>changed`,
+      );
+
+      // the function component has the same id as the rendered one
+      rendered.mergeDiff({ [COMPONENTS]: { 1: { 0: "text" } } });
+      expect(rendered.componentToString(1).buffer).toBe(
+        `${root}>text<p data-phx-id="m1-123">new</p></div>`,
+      );
+    });
+
+    test("does not skip an r:1 function component wrapping a changed LiveComponent", () => {
+      const rendered = new Rendered("123", {
+        0: {
+          0: 1,
+          [STATIC]: ['<section id="wrap">', "</section>"],
+          [ROOT]: 1,
+        },
+        1: "before",
+        [STATIC]: ["", "<p>", "</p>"],
+        [COMPONENTS]: {
+          1: { 0: "old", [STATIC]: ['<div id="card">', "</div>"], [ROOT]: 1 },
+        },
+      });
+      rendered.toString();
+
+      // A full diff that updates an unrelated slot AND a LiveComponent inside
+      // an unchanged r:1 wrapper must still emit the changed component.
+      rendered.mergeDiff({
+        1: "after",
+        [COMPONENTS]: { 1: { 0: "updated" } },
+      });
+      const out = rendered.toString([1]).buffer;
+      expect(out).not.toContain('id="wrap" data-phx-skip');
+      expect(out).toContain("updated");
+
+      // An unrelated full diff without component changes still skips the wrapper.
+      rendered.mergeDiff({ 1: "again" });
+      expect(rendered.toString([]).buffer).toContain("data-phx-skip");
     });
 
     test("leaves call sites alone unless a buffer asks for them", () => {

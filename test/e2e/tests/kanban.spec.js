@@ -158,3 +158,30 @@ for (const lock of [false, true]) {
     }
   });
 }
+
+test("a card moves into a column while the column changes its wrapper", async ({
+  page,
+}) => {
+  const destroyed = [];
+  page.on("websocket", (ws) =>
+    ws.on("framesent", ({ payload }) => {
+      if (String(payload).includes("cids_")) destroyed.push(payload);
+    }),
+  );
+  await page.goto("/kanban/layout");
+  await syncLV(page);
+  await page.locator("#card button").click();
+  await expect(page.locator("#backlog #card")).toHaveText("1");
+
+  await page.getByRole("button", { name: "move" }).click();
+  await expect(page.locator(".wide > #column")).toBeVisible();
+  await syncLV(page);
+  await expect(page.locator("#column #card")).toHaveText("1");
+
+  // This render fails if the card's CID was pruned.
+  await evalLV(page, "Phoenix.Component.assign(socket, :revision, 1)");
+  await expect(page.locator("#backlog")).toHaveAttribute("data-revision", "1");
+  await page.locator("#card button").click();
+  await expect(page.locator("#column #card")).toHaveText("2");
+  expect(destroyed).toEqual([]);
+});

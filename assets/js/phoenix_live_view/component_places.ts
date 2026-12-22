@@ -7,6 +7,8 @@ import type ViewClone from "./view_clone";
 export default class ComponentPlaces {
   private detached = new Map<number, Element>();
   private index: Map<number, Element> | null = null;
+  // components that are already at their new place
+  private taken = new Set<Element>();
   /** Never-mounted incoming subtrees (e.g. evicted stream rows) to report without mounting. */
   readonly unmounted: Element[] = [];
 
@@ -59,6 +61,7 @@ export default class ComponentPlaces {
     )
       return null;
     this.detached.delete(cid);
+    this.taken.add(existing);
     return existing;
   }
 
@@ -70,6 +73,9 @@ export default class ComponentPlaces {
   detach(el: Element): boolean {
     const cid = this.cidOf(el);
     if (cid !== null) {
+      // The outer morphdom call still wants to remove an element from its old
+      // place if a nested call moved it.
+      if (this.taken.has(el) && this.isPlaced(el)) return true;
       // A later patch in the same diff can take a child without taking its old parent.
       this.detached.set(cid, el);
       if (el.firstElementChild) {
@@ -84,6 +90,10 @@ export default class ComponentPlaces {
       this.outermost(el).forEach((child) => this.detach(child));
     }
     return false;
+  }
+
+  private isPlaced(el: Element): boolean {
+    return this.clone ? this.clone.isAttached(el) : el.isConnected;
   }
 
   discardUnmounted(el: Element) {

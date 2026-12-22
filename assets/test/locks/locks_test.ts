@@ -216,4 +216,13 @@ test.each<[string, Step[]]>([
       view(move("parent", "before", 1)),
     ],
   ],
+  [
+    "a component moves into its parent while the parent changes its wrapper",
+    [
+      lock("inner"),
+      view({ change: "wrap", zone: "other" }),
+      view({ change: "wrap", zone: "after" }, move("parent", "other")),
+      view(move("a", "parent", 2), move("parent", "after", 1)),
+    ],
+  ],
 ])("%s", (_name, steps) => run(steps));

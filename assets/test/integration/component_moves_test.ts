@@ -964,6 +964,85 @@ describe("moving components", () => {
     expect(calls).toEqual(["mounted text", "updated new", "destroyed new"]);
   });
 
+  // morphdom reuses the column inside the added wrapper and patches it in a nested
+  // call. The outer call still has the card on its list of elements to remove.
+  describe.each(["unlocked", "unrelated lock"])(
+    "a card moves into a column that changes its wrapper (%s)",
+    (mode) => {
+      test.each([
+        ["without an ID", "<i>", "</i>"],
+        ["with an ID", '<section id="wrapper">', "</section>"],
+      ])("to a new wrapper %s", async (_label, open, close) => {
+        const calls: string[] = [];
+        (socket as any).hooks = {
+          Hook: {
+            mounted() {
+              calls.push("mounted");
+            },
+            destroyed() {
+              calls.push("destroyed");
+            },
+          },
+        };
+        const push = jest
+          .spyOn(view, "pushWithReply")
+          .mockImplementation((_ref, _event, { cids }: any) =>
+            Promise.resolve({ type: "ok", resp: { cids } }),
+          );
+        view.update(
+          {
+            0: 1,
+            1: { 0: 2, s: ["<i>", "</i>"] },
+            2: "",
+            3: "before",
+            s: [
+              '<button id="button"></button><div id="list">',
+              '</div><div id="old">',
+              '</div><div id="new">',
+              "</div><p>",
+              "</p>",
+            ],
+            c: {
+              1: name("card", 'id="card" phx-hook="Hook"'),
+              2: { 0: "", s: ['<div id="column">', "</div>"], r: 1 },
+            },
+          },
+          [],
+        );
+        const card = root.querySelector("#card");
+        const ref =
+          mode === "unrelated lock"
+            ? view.putRef(
+                [
+                  {
+                    el: root.querySelector("#button"),
+                    lock: true,
+                    loading: true,
+                  },
+                ],
+                "event",
+                "click",
+              )[0]
+            : null;
+
+        view.update(
+          { 0: "", 1: "", 2: { 0: 2, s: [open, close] }, c: { 2: { 0: 1 } } },
+          [],
+        );
+        expect(root.querySelector("#new #column > #card")).toBe(card);
+        if (ref !== null) view.undoRefs(ref, "event");
+        await new Promise((resolve) => setTimeout(resolve));
+
+        // This render fails if the client pruned the card's CID.
+        view.update({ 3: "after" }, []);
+        expect(root.querySelector("p")!.textContent).toBe("after");
+        expect(root.querySelector("#new #column > #card")).toBe(card);
+        expect(calls).toEqual(["mounted"]);
+        expect(push).not.toHaveBeenCalled();
+      });
+    },
+  );
+
   describe("a card with a stream enters a new parent", () => {
     let calls: string[];
     const rows = () =>

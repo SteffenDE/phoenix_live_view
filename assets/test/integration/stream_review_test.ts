@@ -1110,4 +1110,154 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
     expect(by("kid").textContent).toBe("kid");
     expect(calls).toEqual([]);
   });
+
+  test.each(["", "L", "x"] as const)(
+    "moves a keyed sibling into the preceding element without leaving trailing nodes (N1, lock=%s)",
+    (lockId) => {
+      update({
+        0: '<div id="box"></div><p id="k">k</p><u>old</u>',
+        s: ['<button id="x"></button><div id="L">', "</div>"],
+      });
+      const ref = lockId ? hold(lockId) : null;
+      update({ 0: '<div id="box"><p id="k">k</p></div>' });
+      if (ref !== null) ack(ref);
+      expect(by("L").innerHTML).toBe('<div id="box"><p id="k">k</p></div>');
+    },
+  );
+
+  test.each([
+    ["unlocked", "", "source-first"],
+    ["source-lock", "a", "source-first"],
+    ["dest-lock", "b", "source-first"],
+    ["unrelated-lock", "x", "source-first"],
+    ["unlocked", "", "dest-first"],
+    ["source-lock", "a", "dest-first"],
+    ["dest-lock", "b", "dest-first"],
+    ["unrelated-lock", "x", "dest-first"],
+  ] as const)(
+    "sibling component stream transfer preserves nested stream rows and hook (%s, %s)",
+    (_label, lockId, order) => {
+      const hookEvents: string[] = [];
+      (socket as any).hooks = {
+        RowHook: {
+          mounted(this: any) {
+            hookEvents.push(`mount:${this.el.id}`);
+          },
+          destroyed(this: any) {
+            hookEvents.push(`destroy:${this.el.id}`);
+          },
+        },
+      };
+      const makeRow = (refId: string, has: boolean, init: boolean) => ({
+        k: has
+          ? {
+              0: {
+                0: "i",
+                1: init
+                  ? {
+                      k: { 0: { 0: "kid" }, kc: 1 },
+                      stream: ["3", [["kid", -1, null, false]], []],
+                      s: ['<p id="', '">kid</p>'],
+                    }
+                  : {
+                      k: { kc: 0 },
+                      stream: ["3", [], []],
+                      s: ['<p id="', '">kid</p>'],
+                    },
+              },
+              kc: 1,
+            }
+          : { kc: 0 },
+        stream: [
+          refId,
+          has ? [["i", -1, null, false]] : [],
+          !has && !init ? ["i"] : [],
+        ],
+        s: [
+          '<section id="',
+          '" phx-hook="RowHook"><div id="inner" phx-update="stream">',
+          "</div></section>",
+        ],
+      });
+      const col = (id: string, has: boolean) => ({
+        0: makeRow(id, has, true),
+        r: 1,
+        s: [`<div id="${id}" phx-update="stream">`, "</div>"],
+      });
+
+      const cidA = order === "source-first" ? 1 : 2;
+      const cidB = order === "source-first" ? 2 : 1;
+      update({
+        0: 1,
+        1: 2,
+        s: ['<button id="x"></button>', "", ""],
+        c: {
+          [cidA]: col("a", true),
+          [cidB]: col("b", false),
+        },
+      });
+      const original = by("i");
+      const originalKid = by("kid");
+
+      const ref = lockId ? hold(lockId) : null;
+      update({
+        c: {
+          [cidA]: { 0: makeRow("a", false, false) },
+          [cidB]: { 0: makeRow("b", true, false) },
+        },
+      });
+      if (ref !== null) ack(ref);
+
+      expect(by("a").children.length).toBe(0);
+      expect(by("b").querySelector("#i")).toBe(original);
+      expect(by("b").querySelector("#kid")).toBe(originalKid);
+      expect(hookEvents).toEqual(["mount:i"]);
+    },
+  );
+
+  test.each(["", "a", "b", "x"] as const)(
+    "incompatible-tag cross-stream move never exposes duplicate IDs (lock=%s)",
+    (lockId) => {
+      const diff = (inA: boolean, text = "v1") => ({
+        0: {
+          k: inA ? { 0: { 0: "i", 1: text }, kc: 1 } : { kc: 0 },
+          stream: ["0", inA ? [["i", -1, null, false]] : [], []],
+          s: ['<p id="', '">', "</p>"],
+        },
+        1: {
+          k: inA ? { kc: 0 } : { 0: { 0: "i", 1: text }, kc: 1 },
+          stream: ["0", inA ? [] : [["i", -1, null, false]], []],
+          s: ['<div id="', '">', "</div>"],
+        },
+      });
+
+      update({
+        ...diff(true),
+        s: [
+          '<button id="x"></button><div id="a" phx-update="stream">',
+          '</div><div id="b" phx-update="stream">',
+          "</div>",
+        ],
+      });
+
+      const ref = lockId ? hold(lockId) : null;
+      update(diff(false, "v2"));
+
+      // Intermediate DOM must never contain duplicate `#i` elements.
+      expect(document.querySelectorAll("#i").length).toBeLessThanOrEqual(1);
+      if (lockId !== "b") {
+        expect(by("a").querySelector("#i")).toBeNull();
+        expect(by("b").querySelector("div#i")?.textContent).toBe("v2");
+      }
+
+      // A follow-up update while lock is still held targets the new element cleanly.
+      update(diff(false, "v3"));
+      expect(document.querySelectorAll("#i").length).toBeLessThanOrEqual(1);
+
+      if (ref !== null) ack(ref);
+      expect(document.querySelectorAll("#i").length).toBe(1);
+      expect(by("a").innerHTML).toBe("");
+      expect(by("b").querySelector("div#i")?.textContent).toBe("v3");
+    },
+  );
 });
