@@ -1420,10 +1420,29 @@ export default class View {
   }
 
   // Patch the page from the copy, except for locked elements.
+  private patchingFromClone = false;
+
   private patchFromClone(pruneCids = true): boolean {
     // A child LiveView parked behind a parent's lock waits in its copy until
     // the parent reattaches it to the live document.
     if (!this.el.isConnected) return false;
+    if (this.patchingFromClone) {
+      this.clone!.needsPatch = true;
+      return false;
+    }
+    this.patchingFromClone = true;
+    let added = false;
+    try {
+      do {
+        added = this.applyFromClone(pruneCids) || added;
+      } while (this.clone?.needsPatch && this.el.isConnected);
+    } finally {
+      this.patchingFromClone = false;
+    }
+    return added;
+  }
+
+  private applyFromClone(pruneCids: boolean): boolean {
     return this.withRemovalBatch(() => {
       const clone = this.clone!;
       clone.needsPatch = false;
@@ -1434,7 +1453,7 @@ export default class View {
       clone.parked.forEach(
         (el, key) => el.isConnected && clone.deleteParked(key),
       );
-      const isLocked = this.hasLocks();
+      const isLocked = this.hasLocks() || clone.needsPatch;
       const destroyUnusedParked = () => {
         const unused = Array.from(clone.parked).filter(
           ([, el]) => !isLocked || !clone.has(el),
@@ -1466,7 +1485,7 @@ export default class View {
         this.removeUnusedPortals(pruneCids);
         clone.separateParkedComponents();
       }
-      if (!isLocked || !this.hasLocks()) {
+      if ((!isLocked || !this.hasLocks()) && !clone.needsPatch) {
         this.clone = null;
       }
       // Any child LiveView that was parked while its host waited behind a lock

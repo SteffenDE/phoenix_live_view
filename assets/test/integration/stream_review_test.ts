@@ -3030,4 +3030,64 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
     });
     expect(by("b").textContent).toBe("1");
   });
+
+  test("removing a child LiveView that locked a parent element does not crash or freeze the parent", () => {
+    const tpl = ['<div id="page">', "</div>", "", ""];
+    update({
+      0: "v0",
+      1: '<div id="child-xl" data-phx-parent-id="root" data-phx-session="s" data-phx-static=""></div>',
+      2: '<span id="tail">bye</span>',
+      s: tpl,
+    });
+    const child = view.getChildById("child-xl");
+    stubChannel(child);
+    child.isConnected = () => true;
+    child.onJoin({
+      rendered: { s: ["<b>child</b>"] },
+      liveview_version: socket.version(),
+    });
+
+    // Child locks sibling #page on the parent, then parent removes child and #tail in one diff.
+    child.putRef(
+      [{ el: by("page"), lock: true, loading: true }],
+      "save",
+      "click",
+    );
+    expect(() => update({ 0: "v1", 1: "", 2: "" })).not.toThrow();
+    expect(child.isDestroyed()).toBe(true);
+    expect(document.getElementById("tail")).toBeNull();
+    expect(by("page").textContent).toBe("v1");
+    expect(view.clone).toBeNull();
+
+    // Same on rejoin: parent must not throw or stay stuck in joinPending.
+    update({
+      1: '<div id="child-xl2" data-phx-parent-id="root" data-phx-session="s" data-phx-static=""></div>',
+      2: '<span id="tail2">bye</span>',
+    });
+    const child2 = view.getChildById("child-xl2");
+    stubChannel(child2);
+    child2.isConnected = () => true;
+    child2.onJoin({
+      rendered: { s: ["<b>c2</b>"] },
+      liveview_version: socket.version(),
+    });
+    child2.putRef(
+      [{ el: by("page"), lock: true, loading: true }],
+      "save",
+      "click",
+    );
+    expect(() =>
+      view.onJoin({
+        rendered: {
+          0: "rejoined",
+          1: "",
+          2: "",
+          s: tpl,
+        },
+        liveview_version: socket.version(),
+      }),
+    ).not.toThrow();
+    expect(view.isJoinPending()).toBe(false);
+    expect(by("page").textContent).toBe("rejoined");
+  });
 });

@@ -1479,6 +1479,7 @@ export default class DOMPatch {
               } else if (!this.maybePendingRemove(child)) {
                 if (!this.clone) {
                   DOMPatch.rescuePortals(child, this.liveSocket, this.view);
+                  DOMPatch.destroyChildViews(child, this.liveSocket);
                 }
                 child.remove();
                 this.onNodeDiscarded(child);
