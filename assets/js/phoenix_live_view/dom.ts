@@ -572,8 +572,11 @@ const DOM = {
       return null;
     }
     if (portalOrViewEl.hasAttribute(PHX_TELEPORTED_REF)) {
-      // PHX_TELEPORTED_REF is set to the id of the view that owns the portal element
-      return this.byId(portalOrViewEl.getAttribute(PHX_TELEPORTED_REF));
+      // PHX_TELEPORTED_REF is set to the id of the view that owns the portal
+      // element. Avoid `DOM.byId` so a portal whose owning child LiveView is
+      // temporarily parked off-DOM does not emit an element-not-found error.
+      const refId = portalOrViewEl.getAttribute(PHX_TELEPORTED_REF);
+      return refId ? document.getElementById(refId) : null;
     } else if (portalOrViewEl.hasAttribute(PHX_SESSION)) {
       return portalOrViewEl;
     }

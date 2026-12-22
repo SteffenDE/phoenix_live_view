@@ -207,6 +207,7 @@ export default class ClonePatch {
     let next: Node | null = null;
     let frag: DocumentFragment | null = null;
     let fragAnchor: Node | null = null;
+    let fragIsItem: boolean | null = null;
     const flushFrag = () => {
       if (!frag) return;
       const firstInserted = frag.firstChild;
@@ -214,6 +215,7 @@ export default class ClonePatch {
       if (firstInserted) next = firstInserted;
       frag = null;
       fragAnchor = null;
+      fragIsItem = null;
     };
 
     for (let i = children.length - 1; i >= 0; i--) {
@@ -233,11 +235,16 @@ export default class ClonePatch {
       if (!child.parentNode) {
         // Batch consecutive newly created stream items into a single
         // DocumentFragment insertion (avoids O(N) individual layout hits
-        // when unlocking thousands of deferred inserts).
+        // when unlocking thousands of deferred inserts). Flush when switching
+        // between stream items and non-stream children so anchors stay exact.
+        const isItem = !!(child as Element).hasAttribute?.(PHX_STREAM_REF);
+        if (frag && fragIsItem !== isItem) {
+          flushFrag();
+        }
         if (!frag) {
-          const isItem = (child as Element).hasAttribute?.(PHX_STREAM_REF);
           frag = onPage.ownerDocument.createDocumentFragment();
           fragAnchor = next || (isItem ? getFirstOther() : null);
+          fragIsItem = isItem;
         }
         frag.insertBefore(child, frag.firstChild);
         continue;
@@ -310,6 +317,7 @@ export default class ClonePatch {
       if (
         stale &&
         stale.localName !== node.localName &&
+        !stale.hasAttribute(PHX_TELEPORTED_REF) &&
         this.view.ownsElement(stale) &&
         !DOM.isLocked(stale) &&
         !DOM.isFading(stale, this.view.id)

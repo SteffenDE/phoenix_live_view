@@ -170,6 +170,7 @@ export default class ViewClone {
   }
 
   startPatch() {
+    this.portalRootsCache = null;
     this.liveMagicIndex = null;
   }
 
@@ -302,6 +303,12 @@ export default class ViewClone {
     return false;
   }
 
+  private ownsDetachedOrLive(el: Element): boolean {
+    // A detached parked wrapper has no enclosing view (`closestViewEl` is
+    // null). Still skip internals of nested LiveViews, which have their own.
+    return this.view.ownsElement(el) || !DOM.closestViewEl(el);
+  }
+
   /**
    * Park keyed descendants of `el` that are still in the copy without parking
    * `el` itself (e.g. when a portal wrapper is replaced by a new tag with the
@@ -313,9 +320,7 @@ export default class ViewClone {
     DOM.all(el, `[id], [${PHX_MAGIC_ID}]`, (child) => {
       if (
         el.contains(child) &&
-        // A detached parked wrapper has no enclosing view (`closestViewEl` is
-        // null). Still skip internals of nested LiveViews, which have their own.
-        (this.view.ownsElement(child) || !DOM.closestViewEl(child)) &&
+        this.ownsDetachedOrLive(child) &&
         !DOM.isFading(child, this.view.id) &&
         this.has(child)
       ) {
@@ -351,6 +356,7 @@ export default class ViewClone {
       for (const root of this.parked.values()) {
         if (!root.firstElementChild) continue;
         for (const child of DOM.all(root, `[id], [${PHX_MAGIC_ID}]`)) {
+          if (!this.ownsDetachedOrLive(child)) continue;
           const k = this.keyOf(child);
           if (k && !this.parkedIndex.has(k)) this.parkedIndex.set(k, child);
         }
@@ -431,7 +437,7 @@ export default class ViewClone {
       !existing ||
       existing.localName !== el.localName ||
       DOM.isFading(existing, this.view.id) ||
-      (existing.isConnected && !this.view.ownsElement(existing))
+      !this.ownsDetachedOrLive(existing)
     ) {
       return null;
     }

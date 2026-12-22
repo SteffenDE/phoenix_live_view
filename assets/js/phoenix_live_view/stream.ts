@@ -218,9 +218,15 @@ export function simulateStream(
     }
     if (op.deleteIds.length > 0) {
       const del = new Set(op.deleteIds);
+      let prevIds = prevIdsByOp.get(op);
       const kept: string[] = [];
       for (const id of ids) {
         if (del.has(id)) {
+          if (!prevIds) {
+            prevIds = new Set<string>();
+            prevIdsByOp.set(op, prevIds);
+          }
+          prevIds.add(id);
           idSet.delete(id);
           touched.delete(id);
           refById.delete(id);

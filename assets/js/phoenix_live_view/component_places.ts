@@ -121,9 +121,22 @@ export default class ComponentPlaces {
   }
 
   private hasChanged(el: Element): boolean {
-    return [el, ...DOM.all(el, this.selector)].some((el) =>
-      this.changedCIDs.has(this.cidOf(el)!),
-    );
+    const check = (root: Element | DocumentFragment): boolean => {
+      if (root instanceof Element && this.changedCIDs.has(this.cidOf(root)!)) {
+        return true;
+      }
+      if (!root.firstElementChild) return false;
+      for (const child of DOM.all(root, this.selector)) {
+        if (this.changedCIDs.has(this.cidOf(child)!)) return true;
+      }
+      for (const tpl of DOM.all(root, "template")) {
+        if (tpl instanceof HTMLTemplateElement && check(tpl.content)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    return check(el);
   }
 
   private outermost(el: Element): Element[] {

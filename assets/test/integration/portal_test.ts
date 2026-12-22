@@ -743,5 +743,169 @@ describe("Portal handling", () => {
         "updated:<span>Hello</span>",
       ]);
     });
+
+    test.each([false, true])(
+      "applies a stream reset when a portal replaces the stream container tag (locked=%p)",
+      (withLock) => {
+        const list = (tag: string, id: string, reset = false) => ({
+          0: {
+            k: { 0: { 0: id }, kc: 1 },
+            stream: reset
+              ? ["0", [[id, -1, null, false]], [], true]
+              : ["0", [[id, -1, null, false]], []],
+            s: ['<li id="', '">row</li>'],
+          },
+          s: [`<${tag} id="rows" phx-update="stream">`, `</${tag}>`],
+        });
+        update({
+          0: list("ul", "x"),
+          s: [
+            '<button id="btn"></button><template id="tp" data-phx-portal="body"><div id="wrap">',
+            "</div></template>",
+          ],
+        });
+        expect(document.querySelector("ul#rows #x")).not.toBeNull();
+
+        const ref = withLock
+          ? view.putRef(
+              [
+                {
+                  el: document.getElementById("btn")!,
+                  lock: true,
+                  loading: true,
+                },
+              ],
+              "event",
+              "click",
+            )[0]
+          : null;
+        update({ 0: list("ol", "y", true) });
+        if (ref !== null) view.undoRefs(ref, "event");
+
+        expect(document.querySelector("ul#rows")).toBeNull();
+        expect(document.querySelector("ol#rows #y")).not.toBeNull();
+        document.getElementById("wrap")?.remove();
+      },
+    );
+
+    test("rescues portal wrapper and hook when its stream row target is deleted and reinserted", () => {
+      const streamRow = (present: boolean, del = false) => ({
+        k: present ? { 0: { 0: "row-target" }, kc: 1 } : { kc: 0 },
+        stream: [
+          "0",
+          present ? [["row-target", -1, null, false]] : [],
+          del ? ["row-target"] : [],
+        ],
+        s: ['<div id="', '"></div>'],
+      });
+      update({
+        0: streamRow(true),
+        1: portal(
+          {
+            0: "hi",
+            s: ['<span id="p-hook" phx-hook="Hook">', "</span>"],
+            r: 1,
+          },
+          "tp",
+          "#row-target",
+        ),
+        s: ['<section id="rows" phx-update="stream">', "</section>", ""],
+      });
+      const hookSpan = document.getElementById("p-hook")!;
+      expect(calls).toEqual(["mounted p-hook"]);
+
+      // Delete the stream row target while the portal source stays alive.
+      update({ 0: streamRow(false, true) });
+      expect(document.getElementById("row-target")).toBeNull();
+      expect(calls).toEqual(["mounted p-hook"]);
+
+      // Reinsert the target row: portal reattaches with live hook still active.
+      update({ 0: streamRow(true) });
+      expect(document.querySelector("#row-target #p-hook")).toBe(hookSpan);
+      expect(view.getHook(hookSpan)).toBeDefined();
+      expect(calls).toEqual(["mounted p-hook"]);
+    });
+
+    test("does not skip an unchanged outer LiveComponent wrapping a portal with a changed inner LiveComponent", () => {
+      update({
+        0: "v1",
+        1: 1,
+        s: ["<header>", '</header><div id="portal-target"></div>', ""],
+        c: {
+          1: {
+            0: portal(2),
+            r: 1,
+            s: ['<section id="outer">', "</section>"],
+          },
+          2: { 0: "inner1", r: 1, s: ['<p id="inner">', "</p>"] },
+        },
+      });
+      expect(document.querySelector("#portal-target #inner")?.textContent).toBe(
+        "inner1",
+      );
+
+      update({ 0: "v2", c: { 2: { 0: "inner2" } } });
+      expect(document.querySelector("#portal-target #inner")?.textContent).toBe(
+        "inner2",
+      );
+    });
+
+    test("invalidates stale portalRootsCache when an ancestor of a portal template is discarded", () => {
+      update({
+        0: '<div id="modal-wrap"><template id="tp" data-phx-portal="#portal-target"><div id="wrap"><div id="ed" phx-hook="Hook">v1</div></div></template></div>',
+        1: "",
+        s: [
+          '<button id="x"></button><div id="portal-target"></div><section id="src">',
+          '</section><section id="dst">',
+          "</section>",
+        ],
+      });
+      const ed = document.getElementById("ed")!;
+      expect(calls).toEqual(["mounted ed"]);
+
+      const [ref] = view.putRef(
+        [{ el: document.getElementById("x")!, lock: true, loading: true }],
+        "event",
+        "click",
+      );
+      // Warm portalRootsCache with a no-op lookup before discarding #modal-wrap.
+      update({
+        0: '<div id="modal-wrap"><template id="tp" data-phx-portal="#portal-target"><div id="wrap"><div id="ed" phx-hook="Hook">v1b</div></div></template></div>',
+      });
+      view.clone.byId("missing-id");
+      // Close portal by removing #modal-wrap and move #ed into #dst.
+      update({ 0: "", 1: '<div id="ed" phx-hook="Hook">v2</div>' });
+      view.undoRefs(ref, "event");
+
+      expect(document.querySelector("#dst #ed")).toBe(ed);
+      expect(ed.textContent).toBe("v2");
+      expect(calls).toEqual(["mounted ed"]);
+    });
+
+    test("tag-changing a connected portal wrapper under a lock replaces in place and destroys old hook once", () => {
+      update({
+        0: '<template id="tp" data-phx-portal="#portal-target"><div id="p-root" phx-hook="Hook">v1</div></template>',
+        s: [
+          '<button id="x"></button><div id="portal-target"><span id="after"></span></div>',
+          "",
+        ],
+      });
+      const [ref] = view.putRef(
+        [{ el: document.getElementById("x")!, lock: true, loading: true }],
+        "event",
+        "click",
+      );
+      update({
+        0: '<template id="tp" data-phx-portal="#portal-target"><section id="p-root" phx-hook="Hook">v2</section></template>',
+      });
+      view.undoRefs(ref, "event");
+
+      expect(document.querySelector("section#p-root")?.textContent).toBe("v2");
+      expect(calls).toEqual([
+        "mounted p-root",
+        "mounted p-root",
+        "destroyed p-root",
+      ]);
+    });
   });
 });

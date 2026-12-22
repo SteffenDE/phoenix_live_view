@@ -188,10 +188,11 @@ export default class DOMPatch {
         (!skipFading || !isRemovingOrFading(el));
       const byId = document.getElementById(id);
       if (byId && isEligible(byId)) return byId;
-      // Fall back to searching within this view's root and its portal wrappers
-      // (both connected and detached) so duplicate IDs in another view, a
-      // fading container being replaced by another tag, or a temporarily
-      // detached portal still resolve to the right container.
+      // Only fall back to scanning `view.el` / connected portal wrappers when
+      // `document.getElementById(id)` actually hit an ineligible element (e.g.
+      // duplicate ID in another LiveView or a fading container being replaced
+      // by another tag). When `byId === null`, a connected `view.el` cannot
+      // contain `id`, so check only off-DOM roots (detached portals / parked view).
       const selector = `[id="${CSS.escape(id)}"]`;
       const searchRoot = (root: Element): Element | null => {
         if (root.id === id && isEligible(root)) return root;
@@ -201,9 +202,14 @@ export default class DOMPatch {
         }
         return null;
       };
-      const inView = searchRoot(view.el);
-      if (inView) return inView;
-      for (const wrapper of view.allPortalWrappers()) {
+      if (byId || !view.el.isConnected) {
+        const inView = searchRoot(view.el);
+        if (inView) return inView;
+      }
+      const portalRoots = byId
+        ? view.allPortalWrappers()
+        : view.detachedPortalWrappers();
+      for (const wrapper of portalRoots) {
         const found = searchRoot(wrapper);
         if (found) return found;
       }
@@ -285,9 +291,10 @@ export default class DOMPatch {
 
     const takeStreamRestorable = (
       el: Element,
-      containerEl: Element,
+      targetEl: Element,
+      containerEl: Element = targetEl,
     ): Element | null => {
-      const fromPlaces = this.places?.take(el, containerEl) ?? null;
+      const fromPlaces = this.places?.take(el, targetEl) ?? null;
       if (fromPlaces) return fromPlaces;
       const magic = el.getAttribute(PHX_MAGIC_ID);
       if (streamRestorables.size > 0) {
@@ -314,7 +321,8 @@ export default class DOMPatch {
         const existing = findScopedById(el.id);
         if (
           existing &&
-          !containerEl.contains(existing) &&
+          !targetEl.contains(existing) &&
+          (!containerEl.contains(existing) || isRemovingOrFading(existing)) &&
           !isAlreadyFading(existing)
         )
           return existing;
@@ -328,7 +336,7 @@ export default class DOMPatch {
           : DOM.findComponent(view.id, parseInt(cid, 10));
         if (
           existing &&
-          !containerEl.contains(existing) &&
+          !targetEl.contains(existing) &&
           !isAlreadyFading(existing)
         )
           return existing;
@@ -356,7 +364,7 @@ export default class DOMPatch {
           return this.teleport(el, morph, allowMissing);
         });
       } else if (!isFromClone && el instanceof HTMLTemplateElement) {
-        this.view.noteIgnoredContent(el, el);
+        this.view.noteIgnoredContent(el, el, isJoinPatch);
       }
       if (clone) return;
 
@@ -402,6 +410,7 @@ export default class DOMPatch {
 
     const restoreStreamDescendants = (
       el: Element,
+      targetRow: Element,
       containerEl: Element,
       doMorph: (target: Element, source: Node, withChildren?: boolean) => void,
     ) => {
@@ -411,7 +420,11 @@ export default class DOMPatch {
         const current = child;
         const next = current.nextElementSibling;
         if (hasStaged || current.id || current.hasAttribute(PHX_COMPONENT)) {
-          const restored = takeStreamRestorable(current, containerEl);
+          const restored = takeStreamRestorable(
+            current,
+            targetRow,
+            containerEl,
+          );
           if (restored && restored.nodeName === current.nodeName) {
             cancelPendingRemove(restored);
             current.replaceWith(restored);
@@ -422,7 +435,7 @@ export default class DOMPatch {
           }
         }
         if (current.firstElementChild) {
-          restoreStreamDescendants(current, containerEl, doMorph);
+          restoreStreamDescendants(current, targetRow, containerEl, doMorph);
         }
         child = next;
       }
@@ -585,7 +598,12 @@ export default class DOMPatch {
             return false;
           }
 
-          if (DOM.isPortalTemplate(el) && clone) {
+          if (
+            clone &&
+            (DOM.isPortalTemplate(el) ||
+              (el.firstElementChild !== null &&
+                el.getElementsByTagName("template").length > 0))
+          ) {
             clone.invalidatePortals();
           }
 
@@ -657,7 +675,8 @@ export default class DOMPatch {
             const isIgnored = DOM.isIgnored(fromEl, phxUpdate);
             if (isIgnored) {
               ignoredContainers.add(fromEl);
-              if (!isFromClone) this.view.noteIgnoredContent(fromEl, toEl);
+              if (!isFromClone)
+                this.view.noteIgnoredContent(fromEl, toEl, isJoinPatch);
             }
             this.trackBeforeUpdated(fromEl, toEl);
             DOM.mergeAttrs(fromEl, toEl, {
@@ -712,7 +731,7 @@ export default class DOMPatch {
           }
 
           if (!isFromClone && toEl instanceof HTMLTemplateElement) {
-            this.view.noteIgnoredContent(fromEl, toEl);
+            this.view.noteIgnoredContent(fromEl, toEl, isJoinPatch);
           }
 
           // skip patching focused inputs unless explicitly opted in or focus is
@@ -820,6 +839,9 @@ export default class DOMPatch {
         if (!finalSet.has(id)) {
           containerChanged = true;
           if (!this.maybePendingRemove(child)) {
+            if (!this.clone) {
+              DOMPatch.rescuePortals(child, this.liveSocket, this.view);
+            }
             const detachedSelf = this.places?.detach(child) ?? false;
             if (!detachedSelf) {
               child.remove();
@@ -903,7 +925,7 @@ export default class DOMPatch {
               phxViewportTop,
               phxViewportBottom,
             );
-            restoreStreamDescendants(itemEl, liveContainer, morph);
+            restoreStreamDescendants(itemEl, itemEl, liveContainer, morph);
             // If an existing row with the same identity still sits in another
             // container (e.g. a filtered row switching containers while also
             // changing its tag from <li> to <div>), discard the old element so
@@ -911,6 +933,13 @@ export default class DOMPatch {
             if (restorable && restorable.parentElement) {
               clone?.markVisited(restorable.parentElement);
               if (!this.maybePendingRemove(restorable)) {
+                if (!this.clone) {
+                  DOMPatch.rescuePortals(
+                    restorable,
+                    this.liveSocket,
+                    this.view,
+                  );
+                }
                 const detachedSelf = this.places?.detach(restorable) ?? false;
                 if (!detachedSelf) {
                   restorable.remove();
@@ -1003,22 +1032,45 @@ export default class DOMPatch {
       if (isJoinPatch) {
         const nonStreamIds = new Set<string>();
         if (source instanceof Element) {
-          DOM.all(source, `[${phxUpdate}="${PHX_STREAM}"]`, (s) => {
-            for (let c = s.firstElementChild; c; c = c.nextElementSibling) {
-              if (c.id) nonStreamIds.add(c.id);
-            }
+          DOM.portalRoots(source).forEach((root) => {
+            DOM.all(root, `[${phxUpdate}="${PHX_STREAM}"]`, (s) => {
+              for (let c = s.firstElementChild; c; c = c.nextElementSibling) {
+                if (c.id) nonStreamIds.add(c.id);
+              }
+            });
           });
         }
-        DOM.all(this.container, `[${phxUpdate}=${PHX_STREAM}]`)
-          .filter((el) => this.view.ownsElement(el))
+        const joinRoots = this.clone
+          ? this.clone.roots()
+          : [this.container, ...this.view.allPortalWrappers()];
+        const joinStreams = joinRoots.flatMap((root) => {
+          const matches = DOM.all(root, `[${phxUpdate}=${PHX_STREAM}]`);
+          if (
+            root instanceof Element &&
+            root.getAttribute(phxUpdate) === PHX_STREAM
+          ) {
+            matches.unshift(root);
+          }
+          return matches;
+        });
+        joinStreams
+          .filter((el) =>
+            this.clone ? true : !el.isConnected || this.view.ownsElement(el),
+          )
           .forEach((el) => {
             Array.from(el.children).forEach((child) => {
               if (child.id && nonStreamIds.has(child.id)) return;
               if (child.id && this.streamInserts[child.id]) {
+                if (!this.clone) {
+                  DOMPatch.rescuePortals(child, this.liveSocket, this.view);
+                }
                 child.remove();
                 indexStreamRestorable(child);
                 deferredStreamDiscards.push(child);
               } else if (!this.maybePendingRemove(child)) {
+                if (!this.clone) {
+                  DOMPatch.rescuePortals(child, this.liveSocket, this.view);
+                }
                 child.remove();
                 this.onNodeDiscarded(child);
               }
@@ -1049,27 +1101,17 @@ export default class DOMPatch {
       if (parent && targetContainer.parentNode !== parent)
         clone?.markVisited(parent);
 
-      // Drain incoming stream ops, deferred post-restore morphs, and portals
-      // in a fixed-point loop so portals targeting newly inserted stream rows
-      // and nested streams inside newly teleported portals settle together.
-      // Normal trees settle in 1-3 passes; 8 bounds pathological nesting cycles.
+      // Drain portals, incoming stream ops, and deferred post-restore morphs
+      // in a fixed-point loop. Run ready portals first (deferring any portal
+      // whose target is not yet in the DOM while streams/post-morphs remain)
+      // so a portal replacing a stream container (e.g. <ul> -> <ol>) morphs
+      // before stream ops target it, while portals targeting newly inserted
+      // stream rows still succeed on the next pass.
       let pass = 0;
       let progressed = true;
       while (progressed && pass < 8) {
         progressed = false;
         pass++;
-        for (const [containerId, ops] of Array.from(incomingStreams)) {
-          const liveContainer = findScopedById(containerId, true);
-          if (!liveContainer) continue;
-          incomingStreams.delete(containerId);
-          applyStream(liveContainer, ops);
-          progressed = true;
-        }
-        if (afterMorph.length > 0) {
-          const pendingAfter = afterMorph.splice(0);
-          pendingAfter.forEach((fn) => fn());
-          progressed = true;
-        }
         if (portalCallbacks.length > 0) {
           const copy = portalCallbacks.slice();
           portalCallbacks = [];
@@ -1085,6 +1127,18 @@ export default class DOMPatch {
           if (deferredPortals.length > 0) {
             portalCallbacks.unshift(...deferredPortals);
           }
+        }
+        for (const [containerId, ops] of Array.from(incomingStreams)) {
+          const liveContainer = findScopedById(containerId, true);
+          if (!liveContainer) continue;
+          incomingStreams.delete(containerId);
+          applyStream(liveContainer, ops);
+          progressed = true;
+        }
+        if (afterMorph.length > 0) {
+          const pendingAfter = afterMorph.splice(0);
+          pendingAfter.forEach((fn) => fn());
+          progressed = true;
         }
       }
       // Any portal still waiting once all streams and post-morphs have settled

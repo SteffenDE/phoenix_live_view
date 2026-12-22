@@ -31,6 +31,7 @@ import {
   PHX_RELOAD_STATUS,
   PHX_RUNTIME_HOOK,
   PHX_DROP_TARGET_ACTIVE_CLASS,
+  PHX_TELEPORTED_REF,
   PHX_TELEPORTED_SRC,
 } from "./constants";
 
@@ -1084,12 +1085,18 @@ export default class LiveSocket {
       // in which case we DO NOT want to fallback to the main element
       view = DOM.private(viewEl, "view");
     } else {
-      if (!childEl.isConnected) {
-        // if the element is not part of the DOM any more
-        // there's no owner and we should not do fall back
-        return null;
+      const portalEl = childEl.closest(`[${PHX_TELEPORTED_REF}]`);
+      if (portalEl) {
+        const refId = portalEl.getAttribute(PHX_TELEPORTED_REF);
+        view = refId ? this.views().find((v) => v.id === refId) : undefined;
+      } else {
+        if (!childEl.isConnected) {
+          // if the element is not part of the DOM any more
+          // there's no owner and we should not do fall back
+          return null;
+        }
+        view = this.main!;
       }
-      view = this.main!;
     }
     return view && callback ? callback(view) : view;
   }
@@ -1503,8 +1510,14 @@ export default class LiveSocket {
   dispatchClickAway(e, clickStartedAt) {
     const phxClickAway = this.binding("click-away");
     const portal = clickStartedAt.closest(`[${PHX_TELEPORTED_SRC}]`);
-    const portalStartedAt =
-      portal && DOM.byId(portal.getAttribute(PHX_TELEPORTED_SRC));
+    const portalSrcId = portal?.getAttribute(PHX_TELEPORTED_SRC);
+    const portalStartedAt = portalSrcId
+      ? document.getElementById(portalSrcId) ||
+        this.views()
+          .map((v) => v.findPortalSource(portalSrcId))
+          .find(Boolean) ||
+        null
+      : null;
     DOM.all(document, `[${phxClickAway}]`, (el) => {
       let startedAt = clickStartedAt;
       if (portal && !portal.contains(el)) {

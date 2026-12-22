@@ -149,6 +149,9 @@ export default class View {
   // runs once on the settled DOM instead of on intermediate states.
   private pendingRemovalCIDs: Set<number> | null = null;
   private pendingDiffCIDs: Set<number> | null = null;
+  // Deferred join patch for a child LiveView whose host element is temporarily
+  // parked off-DOM behind a parent lock when `onJoin` arrives.
+  private pendingParkedJoin: (() => void) | null = null;
 
   constructor(
     el: Element,
@@ -288,6 +291,8 @@ export default class View {
 
   destroy(callback = function () {}) {
     this.clearDestroyReports();
+    this.clone = null;
+    this.pendingParkedJoin = null;
     JS.dropFocus(this);
     this.destroyAllChildren();
     this.destroyPortalElements();
@@ -659,6 +664,16 @@ export default class View {
   }
 
   applyJoinPatch(live_patch, html, streams, events) {
+    if (this.isDestroyed()) return;
+    // A child LiveView whose host was parked off-DOM behind a parent lock when
+    // its join reply arrived cannot attach to document yet; defer the join
+    // patch until the parent reconnects `this.el` (flushed before child diffs).
+    if (this.parent && !document.getElementById(this.id)) {
+      this.pendingParkedJoin = () =>
+        this.applyJoinPatch(live_patch, html, streams, events);
+      return;
+    }
+    this.pendingParkedJoin = null;
     // in case of rejoins, we need to manually perform all
     // pending ops
     if (this.joinCount > 1) {
@@ -668,12 +683,30 @@ export default class View {
       }
     }
     this.attachTrueDocEl();
-    const patch = new DOMPatch(this, this.el, html, streams, null);
-    patch.markPrunableContentForRemoval();
-    this.performPatch(patch, false, true);
-    this.removeUnusedPortals(false);
-    if (patch.unmountedDiscarded.length > 0) {
-      patch.unmountedDiscarded.forEach((el) => {
+    let unmountedDiscarded: Element[];
+    if (this.hasLocks()) {
+      // Preserve locked elements (e.g. an in-flight phx-change during initial
+      // join with a pending child view or during rejoin form recovery) by
+      // applying the join HTML to a ViewClone and replaying unlocked parts.
+      const clone = (this.clone ??= new ViewClone(this));
+      clone.startUpdate();
+      const patch = new DOMPatch(this, clone.el, html, streams, null, {
+        clone,
+      });
+      patch.markPrunableContentForRemoval();
+      patch.perform(true);
+      clone.pruneVisited();
+      unmountedDiscarded = patch.unmountedDiscarded;
+      this.patchFromClone(false);
+    } else {
+      const patch = new DOMPatch(this, this.el, html, streams, null);
+      patch.markPrunableContentForRemoval();
+      this.performPatch(patch, false, true);
+      this.removeUnusedPortals(false);
+      unmountedDiscarded = patch.unmountedDiscarded;
+    }
+    if (unmountedDiscarded.length > 0) {
+      unmountedDiscarded.forEach((el) => {
         DOM.all(el, `${PHX_VIEW_SELECTOR}`, (childEl) => {
           const child = this.getChildById(childEl.id);
           if (child && !child.el.isConnected) child.destroy();
@@ -682,7 +715,7 @@ export default class View {
       });
       this.withRemovalBatch(() => {
         this.maybePushComponentsDestroyed(
-          this.componentIDsIn(patch.unmountedDiscarded, true),
+          this.componentIDsIn(unmountedDiscarded, true),
         );
       });
     }
@@ -1183,6 +1216,10 @@ export default class View {
       DOM.all(document, selector).some(
         (el) => el !== this.el && this.ownsElement(el),
       ) ||
+      (!this.el.isConnected &&
+        this.elementsInRoots([this.el], selector).some(
+          (el) => el !== this.el && this.ownsElement(el),
+        )) ||
       this.parkedElements(selector).length > 0 ||
       this.detachedPortalElements(selector).length > 0
     );
@@ -1296,7 +1333,7 @@ export default class View {
   }
 
   // Patch the page from the copy, except for locked elements.
-  private patchFromClone(): boolean {
+  private patchFromClone(pruneCids = true): boolean {
     // A child LiveView parked behind a parent's lock waits in its copy until
     // the parent reattaches it to the live document.
     if (!this.el.isConnected) return false;
@@ -1306,7 +1343,7 @@ export default class View {
       const patch = new DOMPatch(this, this.el, clone.el, new Set(), null, {
         isFromClone: true,
       });
-      const phxChildrenAdded = this.performPatch(patch, true);
+      const phxChildrenAdded = this.performPatch(patch, pruneCids);
       const isLocked = this.hasLocks();
       clone.parked.forEach(
         (el, key) => el.isConnected && clone.deleteParked(key),
@@ -1328,7 +1365,7 @@ export default class View {
         });
         this.destroyElements(
           [...unused.map(([, el]) => el), ...displaced],
-          true,
+          pruneCids,
         );
         return true;
       };
@@ -1336,18 +1373,18 @@ export default class View {
       // elements: the first pass extracts surviving descendants from directly
       // dropped portals, and any subsequent pass cleans up portals whose
       // template lived inside a destroyed parked element.
-      this.removeUnusedPortals(true);
+      this.removeUnusedPortals(pruneCids);
       clone.separateParkedComponents();
       while (destroyUnusedParked()) {
-        this.removeUnusedPortals(true);
+        this.removeUnusedPortals(pruneCids);
         clone.separateParkedComponents();
       }
       if (!isLocked) {
         this.clone = null;
       }
       // Any child LiveView that was parked while its host waited behind a lock
-      // is now back in the document; flush its deferred copy top-down so hooks
-      // mount on connected DOM and newly added nested LiveViews join.
+      // is now back in the document; flush its deferred join/copy top-down so
+      // hooks mount on connected DOM and newly added nested LiveViews join.
       this.flushConnectedChildren();
       return phxChildrenAdded;
     });
@@ -1355,6 +1392,11 @@ export default class View {
 
   private flushConnectedChildren() {
     this.eachChild((child) => {
+      if (child.pendingParkedJoin && child.el.isConnected) {
+        const runJoin = child.pendingParkedJoin;
+        child.pendingParkedJoin = null;
+        runJoin();
+      }
       if (child.clone?.needsPatch && child.el.isConnected) {
         if (child.patchFromClone()) child.joinNewChildren();
       } else {
@@ -1447,6 +1489,10 @@ export default class View {
         ...DOM.all(document, selector),
         ...this.parkedElements(selector),
         ...this.detachedPortalElements(selector),
+        ...(!this.el.isConnected
+          ? this.elementsInRoots([this.el], selector)
+          : []),
+        ...(this.clone ? this.clone.all(selector) : []),
       ]) {
         if (tpl.id) templates.set(tpl.id, tpl);
       }
@@ -1882,6 +1928,7 @@ export default class View {
 
   onClose(reason) {
     this.clearDestroyReports();
+    this.pendingParkedJoin = null;
     if (this.isDestroyed()) {
       return;
     }
@@ -2301,9 +2348,10 @@ export default class View {
             return this.ownsElement(el) && this.componentID(el);
           }
           // Teleported, search for the closest live component starting
-          // at the portal source.
+          // at the portal source (including off-DOM parked/detached sources).
           if (el.hasAttribute(PHX_TELEPORTED_SRC)) {
-            const portalParent = DOM.byId(el.getAttribute(PHX_TELEPORTED_SRC));
+            const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
+            const portalParent = srcId ? this.findPortalSource(srcId) : null;
             return this.closestComponentID(portalParent);
           }
         },
@@ -3300,18 +3348,20 @@ export default class View {
   }
 
   // The page includes teleported content. Also include detached portal
-  // wrappers (whose target is temporarily absent) and a detached child view
-  // that may have received no updates yet.
+  // wrappers (whose target is temporarily absent) and a detached child view's
+  // own live DOM (even while `this.clone` exists for an internal lock).
   private placements(selector: string): Element[] {
     const els = DOM.all(document, selector);
     const detachedPortals = this.detachedPortalElements(selector);
     if (detachedPortals.length > 0) els.push(...detachedPortals);
+    if (!this.el.isConnected)
+      els.push(...this.elementsInRoots([this.el], selector));
     if (this.clone)
       return els.concat(
         this.clone.all(selector),
         this.parkedElements(selector),
       );
-    return this.el.isConnected ? els : els.concat(DOM.all(this.el, selector));
+    return els;
   }
 
   private collectPresentCIDs(): Set<number> {
@@ -3365,15 +3415,13 @@ export default class View {
 
   // A component can wait in the copy until a lock is released, sit inside a
   // detached portal wrapper whose target is temporarily missing, or sit inside
-  // a parked child LiveView before its first diff creates a copy.
+  // a parked child LiveView's live DOM (with or without its own copy).
   private hasComponent(cid: number): boolean {
     const selector = this.componentSelector(cid);
     return !!(
       DOM.findComponent(this.id, cid) ||
       this.clone?.findComponent(cid) ||
-      (!this.clone &&
-        !this.el.isConnected &&
-        DOM.findComponent(this.id, cid, this.el)) ||
+      (!this.el.isConnected && DOM.findComponent(this.id, cid, this.el)) ||
       this.parkedElements(selector).length ||
       this.detachedPortalElements(selector).length
     );
@@ -3429,7 +3477,7 @@ export default class View {
   // removed. Store only the roots of the hidden component graph and follow
   // current descendants via `Rendered` so a `send_update` that drops a child
   // under a hidden parent releases that child cleanly.
-  noteIgnoredContent(fromEl: Element, toEl: Element) {
+  noteIgnoredContent(fromEl: Element, toEl: Element, isJoinPatch = false) {
     const cids = new Set<number>();
     const scan = (root: Element | DocumentFragment) => {
       if (!root.firstElementChild) return;
@@ -3453,9 +3501,10 @@ export default class View {
         this.pendingRemovalCIDs.add(cid);
       } else if (
         this.rendered?.get()[COMPONENTS]?.[cid] &&
-        !this.hasComponent(cid)
+        (isJoinPatch || !this.hasComponent(cid))
       ) {
-        // Joins run outside a removal batch.
+        // Joins run outside a removal batch, and during a rejoin an old
+        // placement may still be in the DOM while the join morph is running.
         this.rendered.resetRender(cid);
         this.unmountedAlive.add(cid);
       }
@@ -3658,10 +3707,30 @@ export default class View {
 
   ownsElement(el) {
     let parentViewEl = DOM.closestViewEl(el);
+    if (!parentViewEl && el.closest) {
+      const portalEl = el.closest(`[${PHX_TELEPORTED_REF}]`);
+      if (portalEl) {
+        return portalEl.getAttribute(PHX_TELEPORTED_REF) === this.id;
+      }
+    }
     return (
       el.getAttribute(PHX_PARENT_ID) === this.id ||
       (parentViewEl && parentViewEl.id === this.id) ||
       (!parentViewEl && this.isDead)
+    );
+  }
+
+  findPortalSource(id: string): Element | null {
+    const direct = document.getElementById(id);
+    if (direct) return direct;
+    const selector = `[id="${CSS.escape(id)}"]`;
+    return (
+      this.parkedElements(selector)[0] ||
+      this.detachedPortalElements(selector)[0] ||
+      (!this.el.isConnected
+        ? this.elementsInRoots([this.el], selector)[0]
+        : null) ||
+      null
     );
   }
 

@@ -1557,4 +1557,216 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
     ).toThrow("boom");
     expect(undone).toBe(true);
   });
+
+  test("delete + update_only:true repositions an existing row while keeping an absent row absent", () => {
+    update({
+      0: {
+        k: { 0: { 0: "x" }, 1: { 0: "y" }, kc: 2 },
+        stream: [
+          "s",
+          [
+            ["y", -1, null, false],
+            ["x", -1, null, false],
+          ],
+          [],
+        ],
+        s: ['<li id="', '">row</li>'],
+      },
+      s: ['<ul id="lst" phx-update="stream">', "</ul>"],
+    });
+    expect(ids("lst")).toEqual(["x", "y"]);
+
+    // Reposition existing x with update_only: true, and skip absent z with update_only: true.
+    update({
+      0: {
+        k: { 0: { 0: "x" }, 1: { 0: "z" }, kc: 2 },
+        stream: [
+          "s",
+          [
+            ["z", -1, null, true],
+            ["x", -1, null, true],
+          ],
+          ["x", "z"],
+        ],
+      },
+    });
+    expect(ids("lst")).toEqual(["y", "x"]);
+  });
+
+  test("bulk stream appends without locks perform zero view querySelectorAll scans", () => {
+    const batch = (from: number, count: number) => {
+      const k: Record<string, any> = { kc: count };
+      const inserts: any[] = [];
+      for (let i = 0; i < count; i++) {
+        const id = `row-${from + i}`;
+        k[i] = { 0: id };
+        inserts.unshift([id, -1, null, false]);
+      }
+      return { k, stream: ["0", inserts, []], s: ['<li id="', '">ok</li>'] };
+    };
+
+    update({
+      0: batch(0, 20),
+      s: ['<ul id="lst" phx-update="stream">', "</ul>"],
+    });
+    const spy = jest.spyOn(view.el, "querySelectorAll");
+    update({ 0: batch(20, 40) });
+    const idScans = spy.mock.calls.filter(([sel]) =>
+      String(sel).includes('[id="'),
+    );
+    spy.mockRestore();
+    expect(idScans.length).toBe(0);
+    expect(by("lst").children.length).toBe(60);
+  });
+
+  test("moves a LiveComponent from an existing or phx-remove row into a newly appended row of the same stream", () => {
+    const hookCalls: string[] = [];
+    (socket as any).hooks = {
+      EdHook: {
+        mounted() {
+          hookCalls.push("mounted");
+        },
+        destroyed() {
+          hookCalls.push("destroyed");
+        },
+      },
+    };
+    const rowDiff = (
+      items: Array<[string, number | string]>,
+      deletes: string[] = [],
+    ) => ({
+      k: {
+        ...items.map(([id, content]) => ({ 0: id, 1: content })),
+        kc: items.length,
+      },
+      stream: [
+        "0",
+        items.map(([id]) => [id, -1, null, false]).reverse(),
+        deletes,
+      ],
+      s: ['<li id="', '">', "</li>"],
+    });
+
+    update({
+      0: rowDiff([["items-1", 1]]),
+      s: ['<ul id="items" phx-update="stream">', "</ul>"],
+      c: {
+        1: {
+          0: "editor",
+          r: 1,
+          s: ['<div id="ed" phx-hook="EdHook">', "</div>"],
+        },
+      },
+    });
+    const ed = by("ed");
+    expect(hookCalls).toEqual(["mounted"]);
+
+    // Move CID 1 from surviving items-1 into newly appended items-2.
+    update({
+      0: rowDiff([
+        ["items-1", ""],
+        ["items-2", 1],
+      ]),
+    });
+    expect(by("items-2").querySelector("#ed")).toBe(ed);
+    expect(ed.hasAttribute("data-phx-skip")).toBe(false);
+    expect(ed.textContent).toBe("editor");
+    expect(hookCalls).toEqual(["mounted"]);
+  });
+
+  test("applyJoinPatch preserves locked inputs during rejoin or pending child join", () => {
+    update({
+      0: "dead",
+      s: [
+        '<form id="f" phx-change="validate"><input id="a" name="a" value=""><p id="msg">',
+        "</p></form>",
+      ],
+    });
+    const input = by("a") as HTMLInputElement;
+    input.value = "typed-a";
+    const [ref] = view.putRef(
+      [{ el: by("f"), lock: true, loading: true }],
+      "validate",
+      "change",
+    );
+
+    // Join patch arrives while the form is still locked.
+    view.applyJoinPatch(
+      null,
+      '<div><form id="f" phx-change="validate"><input id="a" name="a" value=""><p id="msg">joined</p></form></div>',
+      new Set(),
+      [],
+    );
+    expect(input.value).toBe("typed-a");
+    expect(by("msg").textContent).toBe("dead");
+
+    view.undoRefs(ref, "validate");
+    expect(by("msg").textContent).toBe("joined");
+  });
+
+  test("defers a child LiveView join patch while the child host is parked behind a parent lock", () => {
+    update({
+      0: '<div id="child" data-phx-session="s" data-phx-static="" data-phx-parent-id="root" data-phx-root-id="root"></div>',
+      1: "",
+      s: ['<section id="out">', '</section><section id="box">', "</section>"],
+    });
+    const child = view.getChildById("child");
+    expect(child).toBeDefined();
+    stubChannel(child);
+
+    // Park #child inside locked #box.
+    const ref = hold("box");
+    update({
+      0: "",
+      1: '<div id="child" data-phx-session="s" data-phx-static="" data-phx-parent-id="root" data-phx-root-id="root"></div>',
+    });
+    expect(child.el.isConnected).toBe(false);
+
+    // Child join arrives while parked: must not throw, and must apply on unlock.
+    expect(() =>
+      child.onJoin({
+        rendered: { s: ["<p>joined</p>"] },
+        liveview_version: socket.version(),
+      }),
+    ).not.toThrow();
+
+    ack(ref);
+    expect(by("box").querySelector("#child p")?.textContent).toBe("joined");
+  });
+
+  test("parent ViewClone does not steal an element with matching ID from a parked nested LiveView", () => {
+    update({
+      0: '<div id="wrap"><div id="child" data-phx-session="s" data-phx-static="" data-phx-parent-id="root" data-phx-root-id="root"></div></div>',
+      1: "",
+      2: "",
+      s: [
+        '<section id="src">',
+        '</section><section id="locked">',
+        '</section><section id="main">',
+        "</section>",
+      ],
+    });
+    const child = view.getChildById("child");
+    stubChannel(child);
+    child.onJoin({
+      rendered: { s: ['<div id="badge">Child Badge</div>'] },
+      liveview_version: socket.version(),
+    });
+    const childBadge = child.el.querySelector("#badge");
+
+    const ref = hold("locked");
+    // Park #wrap (containing #child) behind #locked and render parent's own #badge.
+    update({
+      0: "",
+      1: '<div id="wrap"><div id="child" data-phx-session="s" data-phx-static="" data-phx-parent-id="root" data-phx-root-id="root"></div></div>',
+      2: '<div id="badge">Parent Badge</div>',
+    });
+    ack(ref);
+
+    expect(child.el.querySelector("#badge")).toBe(childBadge);
+    expect(childBadge.textContent).toBe("Child Badge");
+    expect(by("main").querySelector("#badge")?.textContent).toBe(
+      "Parent Badge",
+    );
+  });
 });
