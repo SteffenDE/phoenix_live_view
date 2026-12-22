@@ -96,7 +96,9 @@ export default class ComponentPlaces {
   }
 
   private isPlaced(el: Element): boolean {
-    return this.clone ? this.clone.isAttached(el) : el.isConnected;
+    return this.clone
+      ? this.clone.isAttached(el)
+      : Boolean(el.parentElement || el.isConnected);
   }
 
   discardUnmounted(el: Element) {

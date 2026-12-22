@@ -1010,5 +1010,120 @@ describe("Portal handling", () => {
       update({ 1: "c" });
       expect(document.getElementById("p-btn")?.textContent).toBe("c");
     });
+
+    test("moves unchanged LiveComponent into portal and retargets unchanged function component portal (PHX_SKIP)", () => {
+      update({
+        0: 1,
+        1: "",
+        2: "#portal-target",
+        3: { 0: "Float", r: 1, s: ['<div id="floating">', "</div>"] },
+        s: [
+          '<div id="portal-target"></div><div id="portal-target-2"></div><div id="inline">',
+          "</div>",
+          '<template id="pf" data-phx-portal="',
+          '">',
+          "</template>",
+        ],
+        c: {
+          1: {
+            0: "Modal Body",
+            r: 1,
+            s: ['<div id="modal-comp" phx-hook="Hook">', "</div>"],
+          },
+        },
+      });
+      const modalComp = document.getElementById("modal-comp")!;
+      const floating = document.getElementById("floating")!;
+      expect(calls).toEqual(["mounted modal-comp"]);
+
+      // Move unchanged CID 1 into a new portal and retarget unchanged function component portal.
+      update({
+        0: "",
+        1: {
+          0: 1,
+          s: [
+            '<template id="pm" data-phx-portal="#portal-target">',
+            "</template>",
+          ],
+        },
+        2: "#portal-target-2",
+      });
+
+      expect(document.querySelector("#portal-target #modal-comp")).toBe(
+        modalComp,
+      );
+      expect(modalComp.textContent).toBe("Modal Body");
+      expect(document.querySelector("#portal-target-2 #floating")).toBe(
+        floating,
+      );
+      expect(calls).toEqual(["mounted modal-comp"]);
+    });
+
+    test.each([false, true])(
+      "changing portal content root ID retires the old wrapper, hook, and CID (locked=%p)",
+      (withLock) => {
+        const pushes: Array<[string, any]> = [];
+        (view as any).channel.push = (event: string, payload: any) => {
+          pushes.push([event, payload]);
+          return {
+            receive: () => ({ receive: () => ({ receive: () => {} }) }),
+          };
+        };
+
+        update({
+          0: '<div id="portal-target"></div>',
+          1: 1,
+          s: [
+            '<button id="btn"></button>',
+            '<template id="active-modal" data-phx-portal="#portal-target">',
+            "</template>",
+          ],
+          c: {
+            1: {
+              0: "Item 1",
+              r: 1,
+              s: ['<div id="modal-1" phx-hook="Hook">', "</div>"],
+            },
+          },
+        });
+        expect(document.getElementById("modal-1")?.textContent).toBe("Item 1");
+
+        const ref = withLock
+          ? view.putRef(
+              [
+                {
+                  el: document.getElementById("btn")!,
+                  lock: true,
+                  loading: true,
+                },
+              ],
+              "click",
+              "click",
+            )[0]
+          : null;
+
+        update({
+          0: '<section id="portal-target"></section>',
+          1: 2,
+          c: {
+            2: {
+              0: "Item 2",
+              r: 1,
+              s: ['<div id="modal-2" phx-hook="Hook">', "</div>"],
+            },
+          },
+        });
+        if (ref !== null) view.undoRefs(ref, "click");
+
+        expect(document.getElementById("modal-2")?.textContent).toBe("Item 2");
+        expect(document.getElementById("modal-1")).toBeNull();
+        expect(calls).toContain("destroyed modal-1");
+        expect(
+          pushes.some(
+            ([ev, p]) => ev === "cids_will_destroy" && p.cids.includes(1),
+          ),
+        ).toBe(true);
+      },
+    );
   });
 });

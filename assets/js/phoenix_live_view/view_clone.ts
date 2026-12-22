@@ -39,6 +39,7 @@ export default class ViewClone {
   private portalRootsCache: DocumentFragment[] | null = null;
   private parkedIndex: Map<string, Element> | null = null;
   private liveMagicIndex: Map<string, Element> | null = null;
+  private liveComponentIndex: Map<string, Element> | null = null;
   private displacedParked: Element[] = [];
 
   constructor(private view: View) {
@@ -167,11 +168,13 @@ export default class ViewClone {
     this.portalRootsCache = null;
     this.parkedIndex = null;
     this.liveMagicIndex = null;
+    this.liveComponentIndex = null;
   }
 
   startPatch() {
     this.portalRootsCache = null;
     this.liveMagicIndex = null;
+    this.liveComponentIndex = null;
   }
 
   invalidatePortals() {
@@ -454,6 +457,35 @@ export default class ViewClone {
     return existing;
   }
 
+  private findLiveComponent(cid: string): Element | null {
+    if (!this.liveComponentIndex) {
+      this.liveComponentIndex = new Map();
+      const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
+      const indexRoot = (root: Element) => {
+        if (root.matches(selector) && !DOM.isFading(root, this.view.id)) {
+          const k = root.getAttribute(PHX_COMPONENT)!;
+          if (!this.liveComponentIndex!.has(k)) {
+            this.liveComponentIndex!.set(k, root);
+          }
+        }
+        if (root.firstElementChild) {
+          for (const child of DOM.all(root, selector)) {
+            if (DOM.isFading(child, this.view.id)) continue;
+            const k = child.getAttribute(PHX_COMPONENT)!;
+            if (!this.liveComponentIndex!.has(k)) {
+              this.liveComponentIndex!.set(k, child);
+            }
+          }
+        }
+      };
+      indexRoot(this.view.el);
+      for (const wrapper of this.view.allPortalWrappers()) {
+        indexRoot(wrapper);
+      }
+    }
+    return this.liveComponentIndex.get(cid) || null;
+  }
+
   /**
    * Finds a live page element with the same identity as `node` (by `id`,
    * `PHX_MAGIC_ID`, or view-owned `PHX_COMPONENT`) that switched HTML tags.
@@ -475,7 +507,7 @@ export default class ViewClone {
     if (!stale) {
       const cid = node.getAttribute(PHX_COMPONENT);
       if (cid && node.getAttribute(PHX_VIEW_REF) === this.view.id) {
-        stale = DOM.findComponent(this.view.id, cid);
+        stale = this.findLiveComponent(cid);
       }
     }
     return stale;

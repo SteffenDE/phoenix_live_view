@@ -27,6 +27,7 @@ import {
   PHX_REF_LOCK,
   PHX_ROOT_ID,
   PHX_SESSION,
+  PHX_SKIP,
   PHX_STATIC,
   PHX_STICKY,
   PHX_TRACK_STATIC,
@@ -291,11 +292,23 @@ export default class View {
 
   destroy(callback = function () {}) {
     this.clearDestroyReports();
+    DOM.clearViewFading(this.id);
+    // Retire any sticky LiveViews stranded inside parked elements or portals
+    // owned by this view unless an active `replaceMain` navigation preserved them.
+    const strandedStickies = [
+      ...this.parkedStickyElements(),
+      ...this.elementsInRoots(this.allPortalWrappers(), `[${PHX_STICKY}]`),
+    ];
     this.clone = null;
     this.pendingParkedJoin = null;
     JS.dropFocus(this);
     this.destroyAllChildren();
     this.destroyPortalElements();
+    strandedStickies.forEach((el) => {
+      if (!this.liveSocket.isPreservingSticky(el)) {
+        this.liveSocket.destroyViewByEl(el);
+      }
+    });
     this.destroyed = true;
     this.activeUploaders.forEach((uploader) => uploader.cancel());
     this.activeUploaders.clear();
@@ -710,11 +723,22 @@ export default class View {
       unmountedDiscarded = patch.unmountedDiscarded;
     }
     if (unmountedDiscarded.length > 0) {
+      const destroyDetachedChild = (childEl: Element) => {
+        const child = this.getChildById(childEl.id);
+        if (
+          child &&
+          !child.el.isConnected &&
+          !document.getElementById(child.id) &&
+          !this.clone?.parked.has(child.id)
+        ) {
+          child.destroy();
+        }
+      };
       unmountedDiscarded.forEach((el) => {
-        DOM.all(el, `${PHX_VIEW_SELECTOR}`, (childEl) => {
-          const child = this.getChildById(childEl.id);
-          if (child && !child.el.isConnected) child.destroy();
-        });
+        if (el.matches(PHX_VIEW_SELECTOR)) {
+          destroyDetachedChild(el);
+        }
+        DOM.all(el, `${PHX_VIEW_SELECTOR}`, destroyDetachedChild);
         DOMPatch.destroyChildViews(el, this.liveSocket);
       });
       this.withRemovalBatch(() => {
@@ -741,13 +765,13 @@ export default class View {
     this.stopCallback();
   }
 
-  triggerBeforeUpdateHook(fromEl, toEl) {
+  triggerBeforeUpdateHook(fromEl, toEl, force = false) {
     this.liveSocket.triggerDOM("onBeforeElUpdated", [fromEl, toEl]);
     const hook = this.getHook(fromEl);
     const isIgnored = hook && DOM.isIgnored(fromEl, this.binding(PHX_UPDATE));
     if (
       hook &&
-      !fromEl.isEqualNode(toEl) &&
+      (force || !fromEl.isEqualNode(toEl)) &&
       !(isIgnored && isEqualObj(fromEl.dataset, toEl.dataset))
     ) {
       hook.__beforeUpdate(toEl);
@@ -802,8 +826,8 @@ export default class View {
     const hookAttr = this.binding(PHX_HOOK);
     const privateHookAttr = `data-phx-${PHX_HOOK}`;
 
-    patch.beforeUpdated((fromEl, toEl) => {
-      const hook = this.triggerBeforeUpdateHook(fromEl, toEl);
+    patch.beforeUpdated((fromEl, toEl, force) => {
+      const hook = this.triggerBeforeUpdateHook(fromEl, toEl, force);
       if (hook) {
         if (
           fromEl.hasAttribute(hookAttr) &&
@@ -864,6 +888,7 @@ export default class View {
     const destroyedCIDs = new Set<number>();
     const compSelector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
     const hookSelector = `[${this.binding(PHX_HOOK)}], [data-phx-hook]`;
+    const ignoreSelector = `[${this.binding(PHX_UPDATE)}="ignore"],[data-phx-update="ignore"],template`;
     elements.forEach((parent) => {
       const components = parent.firstElementChild
         ? DOM.all(parent, compSelector)
@@ -877,6 +902,24 @@ export default class View {
           destroyedCIDs.add(cid as number);
         }
       });
+      if (this.skippedComponents) {
+        const ignoredEls = parent.firstElementChild
+          ? DOM.all(parent, ignoreSelector)
+          : [];
+        ignoredEls.concat(parent).forEach((el) => {
+          const stored: number[] | undefined = DOM.private(el, "ignoredCIDs");
+          if (stored) stored.forEach((cid) => destroyedCIDs.add(cid));
+          const byRow: Map<string, number[]> | undefined = DOM.private(
+            el,
+            "ignoredStreamCIDs",
+          );
+          if (byRow) {
+            for (const cids of byRow.values()) {
+              cids.forEach((cid) => destroyedCIDs.add(cid));
+            }
+          }
+        });
+      }
       hooks.concat(parent).forEach((hookEl) => {
         const hook = this.getHook(hookEl);
         hook && this.destroyHook(hook);
@@ -1524,7 +1567,17 @@ export default class View {
         const templateId =
           el.getAttribute(PHX_TELEPORTED_SRC) || entry?.templateId;
         const source = templateId ? templates.get(templateId) : null;
-        if (!source) {
+        const sourceRootId =
+          source instanceof HTMLTemplateElement
+            ? source.content.firstElementChild?.id
+            : null;
+        const supersededByNewId = Boolean(
+          source &&
+          sourceRootId &&
+          sourceRootId !== id &&
+          !this.clone?.visited.has(source),
+        );
+        if (!source || supersededByNewId) {
           changed = true;
           el.remove();
           this.dropPortalElementId(id);
@@ -3515,8 +3568,19 @@ export default class View {
         if (template instanceof HTMLTemplateElement) scan(template.content);
       }
     };
-    scan(toEl instanceof HTMLTemplateElement ? toEl.content : toEl);
+    const root = toEl instanceof HTMLTemplateElement ? toEl.content : toEl;
+    scan(root);
     if (!cids.size) {
+      // An unchanged function component (r: 1) inside `phx-update="ignore"`
+      // renders as a `data-phx-skip` placeholder without its nested component
+      // markup; preserve previously anchored CIDs instead of wiping them.
+      if (root.firstElementChild && root.querySelector(`[${PHX_SKIP}]`)) {
+        const prev: number[] | undefined = DOM.private(fromEl, "ignoredCIDs");
+        if (prev && prev.length > 0 && this.pendingRemovalCIDs) {
+          for (const cid of prev) this.pendingRemovalCIDs.add(cid);
+        }
+        return;
+      }
       DOM.deletePrivate(fromEl, "ignoredCIDs");
       return;
     }
@@ -3525,6 +3589,59 @@ export default class View {
     const anchors = Array.from(cids).filter((cid) => !nested?.has(cid));
     this.skippedComponents = true;
     DOM.putPrivate(fromEl, "ignoredCIDs", anchors);
+    this.trackIgnoredCIDs(cids, isJoinPatch);
+  }
+
+  addIgnoredStreamRow(
+    ignoredEl: Element,
+    rowId: string,
+    itemEl: Element,
+    isJoinPatch = false,
+  ) {
+    const cids = new Set<number>();
+    const scan = (root: Element | DocumentFragment) => {
+      if (
+        root instanceof Element &&
+        root.getAttribute(PHX_VIEW_REF) === this.id
+      ) {
+        this.collectCIDs([root], cids);
+      }
+      if (!root.firstElementChild) return;
+      this.collectCIDs(DOM.all(root, this.componentSelector()), cids);
+      for (const template of DOM.all(root, "template")) {
+        if (template instanceof HTMLTemplateElement) scan(template.content);
+      }
+    };
+    scan(itemEl);
+    if (!cids.size) return;
+    let byRow: Map<string, number[]> | undefined = DOM.private(
+      ignoredEl,
+      "ignoredStreamCIDs",
+    );
+    if (!byRow) {
+      byRow = new Map();
+      DOM.putPrivate(ignoredEl, "ignoredStreamCIDs", byRow);
+    }
+    byRow.set(rowId, Array.from(cids));
+    this.skippedComponents = true;
+    this.trackIgnoredCIDs(cids, isJoinPatch);
+  }
+
+  removeIgnoredStreamRow(ignoredEl: Element, rowId: string) {
+    const byRow: Map<string, number[]> | undefined = DOM.private(
+      ignoredEl,
+      "ignoredStreamCIDs",
+    );
+    if (!byRow) return;
+    const prev = byRow.get(rowId);
+    if (!prev) return;
+    byRow.delete(rowId);
+    if (this.pendingRemovalCIDs) {
+      for (const cid of prev) this.pendingRemovalCIDs.add(cid);
+    }
+  }
+
+  private trackIgnoredCIDs(cids: Iterable<number>, isJoinPatch: boolean) {
     for (const cid of cids) {
       if (this.pendingRemovalCIDs) {
         this.pendingRemovalCIDs.add(cid);
@@ -3545,9 +3662,20 @@ export default class View {
     if (!this.skippedComponents) return cids;
     const selector = `[${this.binding(PHX_UPDATE)}="ignore"],[data-phx-update="ignore"],template`;
     for (const el of this.placements(selector)) {
+      if (el.isConnected && !this.ownsElement(el)) continue;
       const stored: number[] | undefined = DOM.private(el, "ignoredCIDs");
-      if (!stored || (el.isConnected && !this.ownsElement(el))) continue;
-      for (const cid of stored) cids.add(cid);
+      if (stored) {
+        for (const cid of stored) cids.add(cid);
+      }
+      const byRow: Map<string, number[]> | undefined = DOM.private(
+        el,
+        "ignoredStreamCIDs",
+      );
+      if (byRow) {
+        for (const rowCids of byRow.values()) {
+          for (const cid of rowCids) cids.add(cid);
+        }
+      }
     }
     return cids;
   }
@@ -3789,6 +3917,13 @@ export default class View {
 
   getPortalEntry(id: string) {
     return this.portalWrappers.get(id);
+  }
+
+  getPortalEntryByTemplate(templateId: string) {
+    for (const entry of this.portalWrappers.values()) {
+      if (entry.templateId === templateId) return entry;
+    }
+    return undefined;
   }
 
   hasDetachedPortals(): boolean {

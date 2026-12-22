@@ -37,6 +37,9 @@ export type FormInputLike = HTMLElement & {
 
 export type QueryableNode = Element | Document | DocumentFragment;
 
+const fadingCounts = new Map<string, number>();
+let fadingKeySeq = 0;
+
 const DOM = {
   byId(id) {
     return (
@@ -318,6 +321,15 @@ const DOM = {
     const cids = this.private(source, "ignoredCIDs");
     if (cids) this.putPrivate(target, "ignoredCIDs", cids);
     else this.deletePrivate(target, "ignoredCIDs");
+    const byRow: Map<string, number[]> | undefined = this.private(
+      source,
+      "ignoredStreamCIDs",
+    );
+    if (byRow && byRow.size > 0) {
+      this.putPrivate(target, "ignoredStreamCIDs", new Map(byRow));
+    } else {
+      this.deletePrivate(target, "ignoredStreamCIDs");
+    }
   },
 
   copyPrivates(target, source) {
@@ -902,7 +914,37 @@ const DOM = {
     return el.getAttribute?.(PHX_REF_LOCK) != null;
   },
 
+  markFading(el: Element, viewId: string) {
+    if (this.private(el, "fading") !== viewId) {
+      this.putPrivate(el, "fading", viewId);
+      fadingCounts.set(viewId, (fadingCounts.get(viewId) || 0) + 1);
+    }
+  },
+
+  unmarkFading(el: Element, viewId: string) {
+    if (this.private(el, "fading") === viewId) {
+      this.deletePrivate(el, "fading");
+      const next = (fadingCounts.get(viewId) || 0) - 1;
+      if (next > 0) fadingCounts.set(viewId, next);
+      else fadingCounts.delete(viewId);
+    }
+  },
+
+  clearViewFading(viewId: string) {
+    fadingCounts.delete(viewId);
+  },
+
+  fadingKey(el: Element): string {
+    let key = this.private(el, "fadingKey");
+    if (!key) {
+      key = `\0fading-${++fadingKeySeq}`;
+      this.putPrivate(el, "fadingKey", key);
+    }
+    return key;
+  },
+
   isFading(el: Element, viewId: string): boolean {
+    if (!fadingCounts.has(viewId)) return false;
     for (let cur: Element | null = el; cur; cur = cur.parentElement) {
       if (this.private(cur, "fading") === viewId) return true;
     }

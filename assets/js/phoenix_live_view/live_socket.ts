@@ -25,6 +25,7 @@ import {
   PHX_THROTTLE,
   PHX_TRACK_UPLOADS,
   PHX_SESSION,
+  PHX_STICKY,
   RELOAD_JITTER_MIN,
   RELOAD_JITTER_MAX,
   PHX_REF_SRC,
@@ -274,6 +275,7 @@ export default class LiveSocket {
   /** @internal */
   main: View | null;
   private outgoingMainEl: Element | null;
+  private preservedStickies: Set<Element> | null;
   private clickStartedAtTarget: EventTarget | null;
   private linkRef: number;
   private roots: Record<string, View>;
@@ -375,6 +377,7 @@ export default class LiveSocket {
     this.silenced = false;
     this.main = null;
     this.outgoingMainEl = null;
+    this.preservedStickies = null;
     this.clickStartedAtTarget = null;
     this.linkRef = 1;
     this.roots = {};
@@ -969,9 +972,23 @@ export default class LiveSocket {
       : this.currentLocation.href;
     this.outgoingMainEl = this.outgoingMainEl || this.main!.el;
 
-    const parkedStickies = this.main.parkedStickyElements();
+    // Preserve all active sticky LiveView elements across navigation, including
+    // those parked behind locks (on main or nested children), inside detached
+    // portals, or already held from a superseded in-flight `replaceMain`.
+    const stickyRoots = Object.values(this.roots)
+      .filter((root) => !root.isDestroyed() && DOM.isPhxSticky(root.el))
+      .map((root) => root.el);
+    const parkedStickies = this.views().flatMap((view) =>
+      view
+        .parkedStickyElements()
+        .concat(view.detachedPortalElements(`[${PHX_STICKY}]`)),
+    );
     const stickies = Array.from(
-      new Set([...(DOM.findPhxSticky(document) || []), ...parkedStickies]),
+      new Set([
+        ...(DOM.findPhxSticky(document) || []),
+        ...stickyRoots,
+        ...parkedStickies,
+      ]),
     );
     const removeEls = this.phxRemoveElementsForNavigation(
       this.outgoingMainEl!,
@@ -981,7 +998,12 @@ export default class LiveSocket {
     const newMainEl = DOM.cloneNode(this.outgoingMainEl, "");
     const oldMainView = this.main;
     oldMainView.showLoader(this.loaderTimeout);
-    oldMainView.destroy();
+    this.preservedStickies = new Set(stickies);
+    try {
+      oldMainView.destroy();
+    } finally {
+      this.preservedStickies = null;
+    }
 
     this.main = this.newRootView(newMainEl, flash, liveReferer);
     this.main.setRedirect(href);
@@ -1062,6 +1084,11 @@ export default class LiveSocket {
     const view = new View(el, this, null, flash, liveReferer);
     this.roots[view.id] = view;
     return view;
+  }
+
+  /** @internal */
+  isPreservingSticky(el: Element): boolean {
+    return !!this.preservedStickies?.has(el);
   }
 
   /** @internal */

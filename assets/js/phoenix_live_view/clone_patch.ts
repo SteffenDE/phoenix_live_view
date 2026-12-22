@@ -300,7 +300,17 @@ export default class ClonePatch {
       return Array.from(node.childNodes, (child) => this.place(child));
     return Array.from(target.childNodes, (child) => {
       const source = this.sources.get(child);
-      if (source) return this.place(source);
+      if (source) {
+        const placed = this.place(source);
+        if (
+          source.nodeType === Node.TEXT_NODE &&
+          child.nodeValue !== source.nodeValue &&
+          placed.nodeValue !== child.nodeValue
+        ) {
+          placed.nodeValue = child.nodeValue;
+        }
+        return placed;
+      }
       this.added.push(child);
       return child;
     });
@@ -442,6 +452,9 @@ export default class ClonePatch {
         );
       }
     }
+    const prevForTemplate = template.id
+      ? this.view.getPortalEntryByTemplate(template.id)
+      : undefined;
     const previous = document.getElementById(content.id) || entry?.wrapper;
     // targetOf caches this element. A form field or hooked portal root needs
     // its children so morphdom/beforeUpdate sees the incoming subtree.
@@ -453,18 +466,32 @@ export default class ClonePatch {
     target.setAttribute(PHX_TELEPORTED_REF, this.view.id);
     target.setAttribute(PHX_TELEPORTED_SRC, template.id);
     const el = this.place(content) as Element;
-    // A changed wrapper tag leaves the old wrapper outside the patched
-    // tree. Park any surviving descendants (e.g. components moving to a
-    // locked destination) before discarding the replaced wrapper.
-    if (
+    // A changed wrapper tag or changed root ID leaves the old wrapper outside
+    // the patched tree. Park any surviving descendants (e.g. components moving
+    // to a locked destination) before discarding the replaced wrapper.
+    const replaced =
       previous &&
       previous !== el &&
       previous.getAttribute(PHX_TELEPORTED_SRC) === template.id
-    ) {
-      DOMPatch.rescuePortals(previous, this.view.liveSocket, this.view);
-      this.clone.parkDescendants(previous);
-      if (previous.isConnected) previous.replaceWith(el);
-      this.notifyDiscarded(previous);
+        ? previous
+        : prevForTemplate && prevForTemplate.wrapper !== el
+          ? prevForTemplate.wrapper
+          : null;
+    if (replaced) {
+      if (replaced.id && replaced.id !== el.id) {
+        this.view.dropPortalElementId(replaced.id);
+      }
+      DOMPatch.rescuePortals(replaced, this.view.liveSocket, this.view);
+      this.clone.parkDescendants(replaced);
+      if (
+        replaced.isConnected &&
+        (!container || container.contains(replaced))
+      ) {
+        replaced.replaceWith(el);
+      } else {
+        replaced.remove();
+      }
+      this.notifyDiscarded(replaced);
     }
     if (container && !container.contains(el)) {
       const wasDetached = !el.isConnected;

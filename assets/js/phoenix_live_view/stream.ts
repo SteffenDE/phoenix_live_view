@@ -28,6 +28,17 @@ export type StreamSimulation = {
   items: Map<string, Element>;
 };
 
+function stripPlainTemplateMarkers(root: Root) {
+  DOM.all(root, "template", (tpl) => {
+    if (!(tpl instanceof HTMLTemplateElement)) return;
+    const content = tpl.content;
+    if (!DOM.isPortalTemplate(tpl)) {
+      DOM.all(content, `[${PHX_STREAM_ID}]`, (marker) => marker.remove());
+    }
+    stripPlainTemplateMarkers(content);
+  });
+}
+
 function allWithPortals(
   root: Root,
   selector: string,
@@ -77,6 +88,8 @@ export function extractStreams(
 ): Map<string, StreamOp[]> {
   const byContainer = new Map<string, StreamOp[]>();
   if (rawStreams.size === 0) return byContainer;
+
+  stripPlainTemplateMarkers(root);
 
   const rawByRef = new Map<string, any>();
   rawStreams.forEach((stream) => rawByRef.set(String(stream[0]), stream));

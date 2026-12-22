@@ -44,7 +44,11 @@ type MorphdomOptions = Parameters<typeof morphdom>[2] & {
   // morphdom's types are outdated
   onBeforeElUpdated: (fromEl: Element, toEl: Element) => boolean | Element;
 };
-type BeforeUpdatedCallback = (fromEl: Element, toEl: Element) => void;
+type BeforeUpdatedCallback = (
+  fromEl: Element,
+  toEl: Element,
+  force?: boolean,
+) => void;
 type AfterAddedCallback = (el: Node) => void;
 type AfterUpdatedCallback = (el: Element) => void;
 type AfterPhxChildAddedCallback = (el: Element) => void;
@@ -238,6 +242,7 @@ export default class DOMPatch {
     const deferredStreamDiscards =
       this.streamTransfer?.deferredStreamDiscards ?? [];
     const ignoredContainers = new Set<Element>();
+    const enteredStreamContainers = new WeakSet<Element>();
 
     const discardUnmountedItem = (itemEl: Element) => {
       if (this.places) {
@@ -262,12 +267,12 @@ export default class DOMPatch {
       }
     };
 
-    const isInsideIgnored = (el: Element): boolean => {
-      if (ignoredContainers.size === 0) return false;
+    const findIgnoredAncestor = (el: Element): Element | null => {
+      if (ignoredContainers.size === 0) return null;
       for (let cur: Element | null = el; cur; cur = cur.parentElement) {
-        if (ignoredContainers.has(cur)) return true;
+        if (ignoredContainers.has(cur)) return cur;
       }
-      return false;
+      return null;
     };
 
     // as the portal target itself could be at the end of the DOM or inserted
@@ -349,6 +354,10 @@ export default class DOMPatch {
       const loc = enclosingStreamRow(existing);
       if (!loc || !loc.row.id) return false;
       const { container: srcContainer, row: srcRow } = loc;
+      // If `srcRow` was queued for `phx-remove` in this diff (marked
+      // `"removing"`, not yet `"fading"`), its keyed children can be reclaimed
+      // into another row or regular DOM before the fade starts.
+      if (DOM.private(srcRow, "removing") === view.id) return true;
       if (activeStream && activeStream.container === srcContainer) {
         if (!activeStream.touched.has(srcRow.id)) return false;
         const incomingRow = activeStream.items.get(srcRow.id);
@@ -556,7 +565,12 @@ export default class DOMPatch {
         if (fromPlaces) return fromPlaces;
         const staged = takeStagedRestorable(el, false);
         if (staged) return staged;
-        if (el.id && (activeStream !== null || incomingStreams.size > 0)) {
+        if (
+          el.id &&
+          (activeStream !== null ||
+            incomingStreams.size > 0 ||
+            this.pendingRemoves.length > 0)
+        ) {
           const existing = findScopedById(el.id);
           if (
             existing &&
@@ -584,11 +598,14 @@ export default class DOMPatch {
         keyedRoot: targetContainer.getAttribute(PHX_COMPONENT) != null,
         getNodeKey: (node) => {
           if (!(node instanceof Element)) return null;
-          if (
-            DOM.isPhxDestroyed(node) ||
-            (node !== targetContainer && DOM.isFading(node, view.id))
-          ) {
+          if (DOM.isPhxDestroyed(node)) {
             return null;
+          }
+          // Give actively fading elements a unique non-matching key instead of
+          // `null`: returning `null` would let morphdom match a fading element
+          // to an unkeyed same-tag sibling and later delete that sibling.
+          if (node !== targetContainer && DOM.isFading(node, view.id)) {
+            return DOM.fadingKey(node);
           }
           // If we have a join patch, then by definition there was no PHX_MAGIC_ID.
           // This is important to reduce the amount of elements morphdom discards.
@@ -613,10 +630,12 @@ export default class DOMPatch {
         onBeforeElChildrenUpdated: (fromEl, toEl) => {
           // Stream items are reconciled by `applyStream` (and in `isFromClone`
           // mode by `ClonePatch.patchStream`); skip walking existing stream
-          // children when `toEl` has no non-stream children.
+          // children when `toEl` has no non-stream children (unless `fromEl`
+          // just switched from a regular list into `phx-update="stream"`).
           if (
             !isFromClone &&
             fromEl.getAttribute(phxUpdate) === PHX_STREAM &&
+            !enteredStreamContainers.has(fromEl) &&
             toEl.children.length === 0
           ) {
             return false;
@@ -691,6 +710,7 @@ export default class DOMPatch {
             !isFromClone &&
             el.parentElement !== null &&
             el.id &&
+            !enteredStreamContainers.has(el.parentElement) &&
             DOM.isPhxUpdate(el.parentElement, phxUpdate, [
               PHX_STREAM,
               "append",
@@ -930,6 +950,13 @@ export default class DOMPatch {
             }
             if (
               !isFromClone &&
+              fromEl.getAttribute(phxUpdate) !== PHX_STREAM &&
+              toEl.getAttribute(phxUpdate) === PHX_STREAM
+            ) {
+              enteredStreamContainers.add(fromEl);
+            }
+            if (
+              !isFromClone &&
               DOM.isPhxUpdate(toEl, phxUpdate, ["append", "prepend"])
             ) {
               appendPrependUpdates.push(
@@ -943,8 +970,23 @@ export default class DOMPatch {
 
             DOM.syncAttrsToProps(toEl);
             DOM.applyStickyOperations(toEl);
-            this.trackBeforeUpdated(fromEl, toEl);
-            return fromEl;
+            const hasStreamOps =
+              !isFromClone &&
+              !clone &&
+              !!fromEl.id &&
+              incomingStreams.has(fromEl.id) &&
+              incomingStreams
+                .get(fromEl.id)!
+                .some(
+                  (op) =>
+                    op.inserts.length > 0 ||
+                    op.deleteIds.length > 0 ||
+                    op.reset,
+                );
+            this.trackBeforeUpdated(fromEl, toEl, hasStreamOps);
+            // Returning `true` (instead of `fromEl`) avoids morphdom's
+            // redundant per-element `indexTree(fromEl)` re-indexing.
+            return true;
           }
         },
       };
@@ -959,7 +1001,26 @@ export default class DOMPatch {
       );
 
     const applyStream = (liveContainer: Element, ops: StreamOp[]) => {
-      if (isInsideIgnored(liveContainer)) {
+      const ignoredAncestor = findIgnoredAncestor(liveContainer);
+      if (ignoredAncestor) {
+        // Anchor CIDs from stream inserts blocked by an existing
+        // `phx-update="ignore"` ancestor so `classifyDeadCIDs` neither
+        // prematurely destroys them nor leaks them when the container leaves.
+        if (!isFromClone) {
+          for (const op of ops) {
+            for (const delId of op.deleteIds) {
+              this.view.removeIgnoredStreamRow(ignoredAncestor, delId);
+            }
+            op.items.forEach((itemEl, rowId) => {
+              this.view.addIgnoredStreamRow(
+                ignoredAncestor,
+                rowId,
+                itemEl,
+                isJoinPatch,
+              );
+            });
+          }
+        }
         // An existing `phx-update="ignore"` ancestor blocks stream inserts and
         // resets into its subtree (preserving ignored content), while explicit
         // `stream_delete` operations still remove matching items.
@@ -1477,8 +1538,8 @@ export default class DOMPatch {
     return template.content.firstElementChild!;
   }
 
-  private trackBeforeUpdated(fromEl: Element, toEl: Element) {
-    this.beforeUpdatedCallbacks.forEach((cb) => cb(fromEl, toEl));
+  private trackBeforeUpdated(fromEl: Element, toEl: Element, force = false) {
+    this.beforeUpdatedCallbacks.forEach((cb) => cb(fromEl, toEl, force));
   }
 
   private trackAfterAdded(el: Node) {
@@ -1572,15 +1633,15 @@ export default class DOMPatch {
     // inside them: because already-fading elements are not reused, a re-insert
     // before the fade ends must render full HTML rather than a `data-phx-skip`
     // shell.
-    pendingRemoves.forEach((el) => DOM.putPrivate(el, "fading", view.id));
+    pendingRemoves.forEach((el) => DOM.markFading(el, view.id));
     view.resetComponentRenders(pendingRemoves);
     const { liveSocket } = view;
     liveSocket.transitionRemoves(pendingRemoves, view, () => {
       const stillRemoving = pendingRemoves.filter(
         (el) => DOM.private(el, "removing") === view.id,
       );
+      pendingRemoves.forEach((el) => DOM.unmarkFading(el, view.id));
       stillRemoving.forEach((el) => {
-        DOM.deletePrivate(el, "fading");
         DOMPatch.rescuePortals(el, liveSocket, view);
         DOMPatch.destroyChildViews(el, liveSocket);
         el.remove();
@@ -1627,9 +1688,22 @@ export default class DOMPatch {
   private patchPortal(template, toTemplate, morph) {
     this.clone?.invalidatePortals();
     const source = toTemplate.content.firstElementChild;
-    if (!source || this.skipCIDSibling(source)) return;
+    if (!source) return;
     let target =
       template === toTemplate ? null : template.content.firstElementChild;
+    if (this.skipCIDSibling(source)) {
+      const taken = this.places?.take(source, template) || null;
+      if (taken) {
+        if (target && target !== taken) {
+          if (!this.places?.detach(target)) {
+            this.onNodeDiscarded(target);
+          }
+        }
+        this.clone?.markVisited(template);
+        template.content.replaceChildren(taken);
+      }
+      return;
+    }
     if (
       !target ||
       target.localName !== source.localName ||
@@ -1640,12 +1714,27 @@ export default class DOMPatch {
         source.namespaceURI,
         source.localName,
       );
-      // Changing only the wrapper must retain children omitted from the
-      // diff, including existing stream items.
-      if (previous?.id === source.id) target.append(...previous.childNodes);
+      // Changing only the wrapper tag (same ID) must retain children omitted
+      // from the diff, including existing stream items.
+      if (previous?.id === source.id) {
+        target.append(...previous.childNodes);
+      } else if (previous) {
+        if (!this.places?.detach(previous)) {
+          this.onNodeDiscarded(previous);
+        }
+      }
       template.content.replaceChildren(target);
     }
     morph(target, source, true);
+  }
+
+  private retirePortalWrapper(prev: Element) {
+    this.view.dropPortalElementId(prev.id);
+    DOMPatch.rescuePortals(prev, this.liveSocket, this.view);
+    if (!this.places?.detach(prev)) {
+      prev.remove();
+      this.onNodeDiscarded(prev);
+    }
   }
 
   private teleport(el, morph, allowMissing = false): boolean {
@@ -1654,11 +1743,46 @@ export default class DOMPatch {
     // phx-portal templates must have a single root element, so we assume this to be
     // the case here
     const toTeleport = el.content.firstElementChild;
-    // the PHX_SKIP optimization can also apply inside of the <template> elements
-    if (this.skipCIDSibling(toTeleport)) {
+    if (!toTeleport) return true;
+    const isSkipped = this.skipCIDSibling(toTeleport);
+    const prevForTemplate = el.id
+      ? this.view.getPortalEntryByTemplate(el.id)
+      : undefined;
+
+    if (isSkipped) {
+      const existing =
+        (toTeleport.id
+          ? document.getElementById(toTeleport.id) ||
+            this.view.getPortalEntry(toTeleport.id)?.wrapper
+          : null) ||
+        this.places?.take(toTeleport, portalContainer || el) ||
+        prevForTemplate?.wrapper ||
+        null;
+      if (!existing) return true;
+      const entry = this.view.getPortalEntry(existing.id);
+      if (!portalContainer && !(entry && entry.target === targetSelector)) {
+        if (allowMissing) return false;
+        throw new Error(
+          "portal target with selector " + targetSelector + " not found",
+        );
+      }
+      if (prevForTemplate && prevForTemplate.wrapper !== existing) {
+        this.retirePortalWrapper(prevForTemplate.wrapper);
+      }
+      if (portalContainer && !portalContainer.contains(existing)) {
+        const wasDetached = !existing.isConnected && !!entry;
+        portalContainer.appendChild(existing);
+        if (wasDetached) {
+          this.view.onPortalReattached(existing);
+        }
+      }
+      existing.setAttribute(PHX_TELEPORTED_REF, this.view.id);
+      existing.setAttribute(PHX_TELEPORTED_SRC, el.id);
+      this.view.pushPortalElement(existing, targetSelector, el.id);
       return true;
     }
-    if (!toTeleport?.id) {
+
+    if (!toTeleport.id) {
       throw new Error(
         "phx-portal template must have a single root element with ID!",
       );
@@ -1670,12 +1794,19 @@ export default class DOMPatch {
         "portal target with selector " + targetSelector + " not found",
       );
     }
-    const existing = document.getElementById(toTeleport.id) || entry?.wrapper;
+    const existing =
+      document.getElementById(toTeleport.id) ||
+      entry?.wrapper ||
+      this.places?.take(toTeleport, portalContainer || el) ||
+      null;
+    if (prevForTemplate && prevForTemplate.wrapper !== existing) {
+      this.retirePortalWrapper(prevForTemplate.wrapper);
+    }
     let portalTarget;
     if (existing) {
       // check if the element needs to be moved to another target
       if (portalContainer && !portalContainer.contains(existing)) {
-        const wasDetached = !existing.isConnected;
+        const wasDetached = !existing.isConnected && !!entry;
         portalContainer.appendChild(existing);
         if (wasDetached) {
           this.view.onPortalReattached(existing);
