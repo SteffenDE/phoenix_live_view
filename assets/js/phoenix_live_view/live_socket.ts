@@ -981,7 +981,7 @@ export default class LiveSocket {
     const parkedStickies = this.views().flatMap((view) =>
       view
         .parkedStickyElements()
-        .concat(view.detachedPortalElements(`[${PHX_STICKY}]`)),
+        .concat(view.portals.detachedElements(`[${PHX_STICKY}]`)),
     );
     const stickies = Array.from(
       new Set([
@@ -1556,7 +1556,7 @@ export default class LiveSocket {
     const portalStartedAt = portalSrcId
       ? document.getElementById(portalSrcId) ||
         this.views()
-          .map((v) => v.findPortalSource(portalSrcId))
+          .map((v) => v.portals.findSource(portalSrcId))
           .find(Boolean) ||
         null
       : null;

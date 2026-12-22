@@ -37,7 +37,7 @@ export default class ComponentPlaces {
         ? this.clone.all(this.selector)
         : [
             ...DOM.all(document, this.selector),
-            ...this.view.detachedPortalElements(this.selector),
+            ...this.view.portals.detachedElements(this.selector),
           ];
       for (const el of components) {
         if (this.isAlreadyFading(el) || this.isInsideIgnored(el)) continue;

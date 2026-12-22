@@ -409,7 +409,7 @@ export default class ViewClone {
         }
       };
       indexRoot(this.view.el);
-      for (const wrapper of this.view.allPortalWrappers()) {
+      for (const wrapper of this.view.portals.allWrappers()) {
         indexRoot(wrapper);
       }
     }
@@ -491,7 +491,7 @@ export default class ViewClone {
         }
       };
       indexRoot(this.view.el);
-      for (const wrapper of this.view.allPortalWrappers()) {
+      for (const wrapper of this.view.portals.allWrappers()) {
         indexRoot(wrapper);
       }
     }
@@ -574,9 +574,9 @@ export default class ViewClone {
       const id = template.content.firstElementChild?.id;
       const teleported =
         (id ? document.getElementById(id) : null) ||
-        (id ? this.view.getPortalEntry(id)?.wrapper : null) ||
+        (id ? this.view.portals.get(id)?.wrapper : null) ||
         (template.id
-          ? this.view.getPortalEntryByTemplate(template.id)?.wrapper
+          ? this.view.portals.getByTemplate(template.id)?.wrapper
           : null);
       if (teleported?.hasAttribute(PHX_TELEPORTED_REF)) {
         const copy = this.clonePortalSubtree(

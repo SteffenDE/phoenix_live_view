@@ -117,7 +117,7 @@ export default class DOMPatch {
     if (targetCID) {
       this.targetContainer = this.clone
         ? this.clone.findComponent(targetCID)!
-        : this.view.findLiveComponent(targetCID) ||
+        : this.view.cids.findLiveComponent(targetCID) ||
           DOM.getComponent(this.view.id, targetCID);
     } else {
       this.targetContainer = container;
@@ -212,8 +212,8 @@ export default class DOMPatch {
         if (inView) return inView;
       }
       const portalRoots = byId
-        ? view.allPortalWrappers()
-        : view.detachedPortalWrappers();
+        ? view.portals.allWrappers()
+        : view.portals.detachedWrappers();
       for (const wrapper of portalRoots) {
         const found = searchRoot(wrapper);
         if (found) return found;
@@ -502,7 +502,7 @@ export default class DOMPatch {
         !isFromClone &&
         (el instanceof HTMLTemplateElement || DOM.isIgnored(el, phxUpdate))
       ) {
-        this.view.noteIgnoredContent(el, el, isJoinPatch);
+        this.view.cids.noteIgnoredContent(el, el, isJoinPatch);
       }
       if (clone) return;
 
@@ -921,7 +921,7 @@ export default class DOMPatch {
             if (isIgnored) {
               ignoredContainers.add(fromEl);
               if (!isFromClone)
-                this.view.noteIgnoredContent(fromEl, toEl, isJoinPatch);
+                this.view.cids.noteIgnoredContent(fromEl, toEl, isJoinPatch);
             }
             this.trackBeforeUpdated(fromEl, toEl);
             DOM.mergeAttrs(fromEl, toEl, {
@@ -976,7 +976,7 @@ export default class DOMPatch {
           }
 
           if (!isFromClone && toEl instanceof HTMLTemplateElement) {
-            this.view.noteIgnoredContent(fromEl, toEl, isJoinPatch);
+            this.view.cids.noteIgnoredContent(fromEl, toEl, isJoinPatch);
           }
 
           // skip patching focused inputs unless explicitly opted in or focus is
@@ -1081,7 +1081,7 @@ export default class DOMPatch {
         // deletes, resets, and limit evictions neither prematurely destroy nor
         // permanently leak LiveComponents.
         if (!isFromClone) {
-          const evictedItems = this.view.updateIgnoredStream(
+          const evictedItems = this.view.cids.updateIgnoredStream(
             ignoredAncestor,
             liveContainer,
             ops,
@@ -1222,7 +1222,7 @@ export default class DOMPatch {
           if (op.reset && op.ref !== "") {
             const roots = clone
               ? clone.roots()
-              : [this.container, ...this.view.allPortalWrappers()];
+              : [this.container, ...this.view.portals.allWrappers()];
             const sel = `[${PHX_STREAM_REF}="${CSS.escape(op.ref)}"]`;
             for (const root of roots) {
               DOM.all(root, sel, (el) => removeMoved(el, op.ref));
@@ -1446,7 +1446,7 @@ export default class DOMPatch {
         }
         const joinRoots = this.clone
           ? this.clone.roots()
-          : [this.container, ...this.view.allPortalWrappers()];
+          : [this.container, ...this.view.portals.allWrappers()];
         const joinStreams = joinRoots.flatMap((root) => {
           const matches = DOM.all(root, `[${phxUpdate}=${PHX_STREAM}]`);
           if (
@@ -1890,20 +1890,20 @@ export default class DOMPatch {
     if (!toTeleport) return true;
     const isSkipped = this.skipCIDSibling(toTeleport);
     const prevForTemplate = el.id
-      ? this.view.getPortalEntryByTemplate(el.id)
+      ? this.view.portals.getByTemplate(el.id)
       : undefined;
 
     if (isSkipped) {
       const existing =
         (toTeleport.id
           ? document.getElementById(toTeleport.id) ||
-            this.view.getPortalEntry(toTeleport.id)?.wrapper
+            this.view.portals.get(toTeleport.id)?.wrapper
           : null) ||
         this.places?.take(toTeleport, portalContainer || el) ||
         prevForTemplate?.wrapper ||
         null;
       if (!existing) return true;
-      const entry = this.view.getPortalEntry(existing.id);
+      const entry = this.view.portals.get(existing.id);
       if (!portalContainer && !(entry && entry.target === targetSelector)) {
         if (allowMissing) return false;
         throw new Error(
@@ -1917,12 +1917,12 @@ export default class DOMPatch {
         const wasDetached = !existing.isConnected && !!entry;
         portalContainer.appendChild(existing);
         if (wasDetached) {
-          this.view.onPortalReattached(existing);
+          this.view.portals.onReattached(existing);
         }
       }
       existing.setAttribute(PHX_TELEPORTED_REF, this.view.id);
       existing.setAttribute(PHX_TELEPORTED_SRC, el.id);
-      this.view.pushPortalElement(existing, targetSelector, el.id);
+      this.view.portals.push(existing, targetSelector, el.id);
       return true;
     }
 
@@ -1931,7 +1931,7 @@ export default class DOMPatch {
         "phx-portal template must have a single root element with ID!",
       );
     }
-    const entry = this.view.getPortalEntry(toTeleport.id);
+    const entry = this.view.portals.get(toTeleport.id);
     if (!portalContainer && !(entry && entry.target === targetSelector)) {
       if (allowMissing) return false;
       throw new Error(
@@ -1985,9 +1985,9 @@ export default class DOMPatch {
     // store a reference to the teleported element in the view
     // to cleanup when the view is destroyed and to re-attach if its target
     // container is replaced or temporarily removed
-    this.view.pushPortalElement(updated, targetSelector, el.id);
+    this.view.portals.push(updated, targetSelector, el.id);
     if (reattached) {
-      this.view.onPortalReattached(updated);
+      this.view.portals.onReattached(updated);
     }
     return true;
   }

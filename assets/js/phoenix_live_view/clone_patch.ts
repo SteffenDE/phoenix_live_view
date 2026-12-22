@@ -103,7 +103,7 @@ export default class ClonePatch {
     if (this.reattachedPortals.length > 0) {
       const reattached = this.reattachedPortals.filter((el) => el.isConnected);
       this.reattachedPortals = [];
-      if (reattached.length > 0) this.view.onPortalsReattached(reattached);
+      if (reattached.length > 0) this.view.portals.onManyReattached(reattached);
     }
   }
 
@@ -485,7 +485,7 @@ export default class ClonePatch {
         "phx-portal template must have a single root element with ID!",
       );
     }
-    const entry = this.view.getPortalEntry(content.id);
+    const entry = this.view.portals.get(content.id);
     if (!container) {
       const targetDeferredInCopy = this.clone.all(selector).length > 0;
       if (targetDeferredInCopy) {
@@ -500,7 +500,7 @@ export default class ClonePatch {
       }
     }
     const prevForTemplate = template.id
-      ? this.view.getPortalEntryByTemplate(template.id)
+      ? this.view.portals.getByTemplate(template.id)
       : undefined;
     const previous = document.getElementById(content.id) || entry?.wrapper;
     // targetOf caches this element. A form field or hooked portal root needs
@@ -548,7 +548,7 @@ export default class ClonePatch {
         this.reattachedPortals.push(el);
       }
     }
-    this.view.pushPortalElement(el, selector, template.id);
+    this.view.portals.push(el, selector, template.id);
     return true;
   }
 
