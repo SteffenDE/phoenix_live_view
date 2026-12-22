@@ -1125,5 +1125,129 @@ describe("Portal handling", () => {
         ).toBe(true);
       },
     );
+
+    test("defers hook/InfiniteScroll mount on detached portals until reattach and skips removed children on reattach", () => {
+      const hookStates: boolean[] = [];
+      (view.liveSocket as any).hooks = {
+        ...((view.liveSocket as any).hooks || {}),
+        CheckConn: {
+          mounted(this: any) {
+            hookStates.push(this.el.isConnected);
+          },
+        },
+      };
+      update({
+        0: '<div id="portal-target"></div>',
+        1: '<div id="kid" data-phx-parent-id="root" data-phx-session="c" data-phx-static=""></div>',
+        s: [
+          "",
+          '<template id="tp" data-phx-portal="#portal-target"><div id="wrap">',
+          "</div></template>",
+        ],
+      });
+      const child = view.getChildById("kid");
+      expect(child).toBeDefined();
+      (child as any).channel.push = () => ({
+        receive: () => ({ receive: () => ({ receive: () => {} }) }),
+      });
+      (child as any).channel.leave = () => ({
+        receive: (_k: string, cb: () => void) => (
+          cb(),
+          { receive: () => ({ receive: () => {} }) }
+        ),
+      });
+
+      // Detach portal by removing target; add phx-viewport-top & hook while detached.
+      update({ 0: "" });
+      child.onJoin({
+        rendered: { s: ['<span id="kid-body">Hi</span>'] },
+        liveview_version: view.liveSocket.version(),
+      });
+      expect(() =>
+        update({
+          1: '<div id="kid" data-phx-parent-id="root" data-phx-session="c" data-phx-static=""></div><div id="sc" phx-viewport-top="top"></div><div id="hk" phx-hook="CheckConn"></div>',
+        }),
+      ).not.toThrow();
+      expect(hookStates).toEqual([]);
+
+      // Reattach target in the same diff that removes #kid: #kid must not flush, #hk mounts connected.
+      update({
+        0: '<div id="portal-target"></div>',
+        1: '<div id="sc" phx-viewport-top="top"></div><div id="hk" phx-hook="CheckConn"></div>',
+      });
+      expect(hookStates).toEqual([true]);
+      expect(child.isDestroyed()).toBe(true);
+      expect(document.getElementById("kid-body")).toBeNull();
+    });
+
+    test("keeps locked portal alive when replaced behind a lock and preserves stream items when moving component out of portal", () => {
+      update({
+        0: '<template id="pl" data-phx-portal="#portal-target"><div id="old-box" phx-hook="Hook">old</div></template>',
+        1: 10,
+        2: 20,
+        c: {
+          1: {
+            0: {
+              k: {
+                0: { 0: "s1", 1: "A" },
+                1: { 0: "s2", 1: "B" },
+                kc: 2,
+              },
+              stream: [
+                "0",
+                [
+                  ["s2", -1, null, false],
+                  ["s1", -1, null, false],
+                ],
+                [],
+              ],
+              s: ['<li id="', '">', "</li>"],
+            },
+            r: 1,
+            s: ['<div id="c1"><ul id="cs" phx-update="stream">', "</ul></div>"],
+          },
+          10: {
+            0: {
+              0: 1,
+              s: [
+                '<template id="pc" data-phx-portal="#portal-target">',
+                "</template>",
+              ],
+            },
+            r: 1,
+            s: ['<div id="c10">', "</div>"],
+          },
+          20: { 0: "", r: 1, s: ['<div id="c20">', "</div>"] },
+        },
+        s: [
+          '<div id="portal-target"></div><div id="locked">',
+          "</div>",
+          "",
+          "",
+        ],
+      });
+      const [ref] = view.putRef(
+        [{ el: document.getElementById("locked")!, lock: true, loading: true }],
+        "hold",
+        "click",
+      );
+
+      // Remove and re-add #pl with a new root ID behind #locked.
+      update({ 0: "" });
+      update({
+        0: '<template id="pl" data-phx-portal="#portal-target"><div id="new-box">new</div></template>',
+      });
+      expect(document.querySelector("#portal-target #old-box")).not.toBeNull();
+
+      // Move CID 1 out of CID 10's portal into CID 20 in a component-only diff.
+      update({ c: { 10: { 0: "" }, 20: { 0: 1 } } });
+      view.undoRefs(ref, "hold");
+
+      expect(document.querySelector("#portal-target #new-box")).not.toBeNull();
+      expect(document.querySelector("#portal-target #old-box")).toBeNull();
+      expect(
+        Array.from(document.querySelectorAll("#c20 #cs li"), (el) => el.id),
+      ).toEqual(["s1", "s2"]);
+    });
   });
 });

@@ -259,19 +259,21 @@ const DOM = {
     // one by the parent, and a second time by itself)
     const parentCids = new Set();
     const childrenCids = new Set();
+    const allSelector = `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`;
 
     cids.forEach((cid) => {
-      roots.forEach((root) =>
-        this.all(
-          root,
-          `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`,
-        ).forEach((parent) => {
-          parentCids.add(cid);
-          this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`)
-            .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!))
-            .forEach((childCID) => childrenCids.add(childCID));
-        }),
-      );
+      const cidSelector = `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`;
+      const allMatches = roots.flatMap((root) => this.all(root, cidSelector));
+      const liveMatches = allMatches.filter((el) => !this.isFading(el, viewId));
+      const matches = liveMatches.length > 0 ? liveMatches : allMatches;
+      matches.forEach((parent) => {
+        parentCids.add(cid);
+        const parentFading = this.isFading(parent, viewId);
+        this.all(parent, allSelector)
+          .filter((el) => parentFading || !this.isFading(el, viewId))
+          .map((el) => parseInt(el.getAttribute(PHX_COMPONENT)!))
+          .forEach((childCID) => childrenCids.add(childCID));
+      });
     });
 
     childrenCids.forEach((childCid) => parentCids.delete(childCid));
@@ -321,14 +323,28 @@ const DOM = {
     const cids = this.private(source, "ignoredCIDs");
     if (cids) this.putPrivate(target, "ignoredCIDs", cids);
     else this.deletePrivate(target, "ignoredCIDs");
-    const byRow: Map<string, number[]> | undefined = this.private(
-      source,
-      "ignoredStreamCIDs",
-    );
-    if (byRow && byRow.size > 0) {
-      this.putPrivate(target, "ignoredStreamCIDs", new Map(byRow));
+    const streams:
+      | Map<
+          string,
+          {
+            ids: string[];
+            refById: Map<string, string>;
+            cidsByRow: Map<string, number[]>;
+          }
+        >
+      | undefined = this.private(source, "ignoredStreams");
+    if (streams && streams.size > 0) {
+      const cloned = new Map();
+      streams.forEach((st, key) => {
+        cloned.set(key, {
+          ids: st.ids.slice(),
+          refById: new Map(st.refById),
+          cidsByRow: new Map(st.cidsByRow),
+        });
+      });
+      this.putPrivate(target, "ignoredStreams", cloned);
     } else {
-      this.deletePrivate(target, "ignoredStreamCIDs");
+      this.deletePrivate(target, "ignoredStreams");
     }
   },
 

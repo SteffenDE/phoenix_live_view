@@ -19,8 +19,9 @@ export type ClonePatchCallbacks = {
   onNodeDiscarded: (node: Node) => void;
 };
 
-// morphdom handles the properties of these elements
-const FORM_FIELDS = ["input", "select", "textarea"];
+// morphdom handles the properties of these elements; `<select>` is reconciled
+// via `patchChildren` + `syncSelect` so streamed/parked `<option>`s stay linked.
+const FORM_FIELDS = ["input", "textarea"];
 
 // Like morphdom, which keeps the namespace of attributes such as xlink:href.
 const syncAttributes = (el: Element, target: Element) => {
@@ -52,6 +53,7 @@ export default class ClonePatch {
   private returning: [node: Node, onPage: Node][] = [];
   private unused: [node: ChildNode, parent: Node][] = [];
   private portals: [template: HTMLTemplateElement, onPage: Element][] = [];
+  private reattachedPortals: Element[] = [];
 
   constructor(
     private view: View,
@@ -98,6 +100,11 @@ export default class ClonePatch {
     this.unused.forEach(([node, parent]) => {
       if (node.parentNode === parent) this.discard(node);
     });
+    if (this.reattachedPortals.length > 0) {
+      const reattached = this.reattachedPortals.filter((el) => el.isConnected);
+      this.reattachedPortals = [];
+      if (reattached.length > 0) this.view.onPortalsReattached(reattached);
+    }
   }
 
   private collectChanges() {
@@ -131,8 +138,15 @@ export default class ClonePatch {
       this.patchField(node, el);
     } else if (!isVisited) {
       this.patchInside(node);
+      if (node.localName === "select") {
+        this.syncSelect(el as HTMLSelectElement);
+      }
     } else {
-      const target = this.targetOf(node, !!this.view.getHook(el));
+      const wasIgnored = DOM.isIgnored(el, this.view.binding("update"));
+      const target = this.targetOf(
+        node,
+        node.localName === "select" || !!this.view.getHook(el),
+      );
       if (this.callbacks.onBeforeElUpdated(el, target) !== false) {
         if (node instanceof HTMLTemplateElement) {
           DOM.copyIgnoredCIDs(el, node);
@@ -140,7 +154,10 @@ export default class ClonePatch {
         syncAttributes(el, target);
         this.callbacks.onElUpdated(el);
         this.patchChildren(node, el, target);
-      } else if (DOM.isIgnored(el, this.view.binding("update"))) {
+        if (node.localName === "select") {
+          this.syncSelect(el as HTMLSelectElement);
+        }
+      } else if (wasIgnored || DOM.isIgnored(el, this.view.binding("update"))) {
         DOM.copyIgnoredCIDs(el, node);
         this.patchInside(node);
       }
@@ -149,24 +166,29 @@ export default class ClonePatch {
 
   private patchField(node: Element, el: Element) {
     const target = this.targetOf(node, true);
-    if (node.localName !== "select") {
-      morphdom(el, target, this.callbacks as Parameters<typeof morphdom>[2]);
-      return;
-    }
+    morphdom(el, target, this.callbacks as Parameters<typeof morphdom>[2]);
+  }
 
-    // Morphdom visits options and optgroups itself. Retry the select if
-    // any of those updates had to wait for a lock.
-    DOM.all(node, "*", (child) => this.clone.visited.delete(child));
-    morphdom(el, target, {
-      ...this.callbacks,
-      onBeforeElUpdated: (from, to) => {
-        if (DOM.isLocked(from)) {
-          this.clone.markVisited(node);
-          return false;
-        }
-        return this.callbacks.onBeforeElUpdated(from, to);
-      },
-    } as Parameters<typeof morphdom>[2]);
+  private syncSelect(select: HTMLSelectElement) {
+    const multiple = select.hasAttribute("multiple");
+    let selectedIndex = -1;
+    let i = 0;
+    for (const opt of Array.from(select.options)) {
+      const locked = DOM.isLocked(opt);
+      const hasSelected = opt.hasAttribute("selected");
+      if (multiple) {
+        if (!locked) opt.selected = hasSelected;
+      } else if (
+        selectedIndex === -1 &&
+        (locked ? opt.selected : hasSelected)
+      ) {
+        selectedIndex = i;
+      }
+      i++;
+    }
+    if (!multiple) {
+      select.selectedIndex = selectedIndex;
+    }
   }
 
   // Nothing was added, moved or removed here.
@@ -179,6 +201,16 @@ export default class ClonePatch {
 
   private patchChildren(node: Element, onPage: Element, target: Element) {
     const children = this.placeChildren(node, target);
+    for (const child of children) {
+      if (
+        child instanceof Element &&
+        child.getAttribute(PHX_TELEPORTED_REF) === this.view.id
+      ) {
+        child.removeAttribute(PHX_TELEPORTED_REF);
+        child.removeAttribute(PHX_TELEPORTED_SRC);
+        if (child.id) this.view.dropPortalElementId(child.id);
+      }
+    }
     if (DOM.isPhxUpdate(onPage, this.view.binding("update"), [PHX_STREAM]))
       return this.patchStream(onPage, children);
     const isUsed = new Set<Node>(children);
@@ -311,9 +343,14 @@ export default class ClonePatch {
         }
         return placed;
       }
-      this.added.push(child);
+      this.pushAddedTree(child);
       return child;
     });
+  }
+
+  private pushAddedTree(node: Node) {
+    this.added.push(node);
+    node.childNodes.forEach((child) => this.pushAddedTree(child));
   }
 
   /** Returns the up-to-date node for the page. */
@@ -461,6 +498,7 @@ export default class ClonePatch {
     const target = this.targetOf(
       content,
       FORM_FIELDS.includes(content.localName) ||
+        content.localName === "select" ||
         !!(previous && this.view.getHook(previous)),
     );
     target.setAttribute(PHX_TELEPORTED_REF, this.view.id);
@@ -497,7 +535,7 @@ export default class ClonePatch {
       const wasDetached = !el.isConnected;
       container.appendChild(el);
       if (wasDetached) {
-        this.view.onPortalReattached(el);
+        this.reattachedPortals.push(el);
       }
     }
     this.view.pushPortalElement(el, selector, template.id);

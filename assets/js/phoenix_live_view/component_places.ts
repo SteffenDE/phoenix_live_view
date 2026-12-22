@@ -1,4 +1,4 @@
-import { PHX_COMPONENT, PHX_SKIP, PHX_VIEW_REF } from "./constants";
+import { PHX_COMPONENT, PHX_SKIP, PHX_UPDATE, PHX_VIEW_REF } from "./constants";
 import DOM from "./dom";
 import type View from "./view";
 import type ViewClone from "./view_clone";
@@ -22,6 +22,14 @@ export default class ComponentPlaces {
     return DOM.isFading(el, this.view.id);
   }
 
+  private get ignoreSelector(): string {
+    return `[${this.view.binding(PHX_UPDATE)}="ignore"], [data-phx-update="ignore"]`;
+  }
+
+  private isInsideIgnored(el: Element): boolean {
+    return Boolean(el.parentElement?.closest(this.ignoreSelector));
+  }
+
   private existing(cid: number) {
     if (!this.index) {
       this.index = new Map();
@@ -32,13 +40,15 @@ export default class ComponentPlaces {
             ...this.view.detachedPortalElements(this.selector),
           ];
       for (const el of components) {
-        if (this.isAlreadyFading(el)) continue;
+        if (this.isAlreadyFading(el) || this.isInsideIgnored(el)) continue;
         const id = this.cidOf(el)!;
         if (!this.index.has(id)) this.index.set(id, el);
       }
     }
     const candidate = this.detached.get(cid) || this.index.get(cid);
-    return candidate && !this.isAlreadyFading(candidate)
+    return candidate &&
+      !this.isAlreadyFading(candidate) &&
+      !this.isInsideIgnored(candidate)
       ? candidate
       : undefined;
   }
@@ -74,6 +84,7 @@ export default class ComponentPlaces {
    * element itself is a component.
    */
   detach(el: Element): boolean {
+    if (this.isInsideIgnored(el)) return false;
     const cid = this.cidOf(el);
     if (cid !== null) {
       // The outer morphdom call still wants to remove an element from its old
@@ -81,16 +92,20 @@ export default class ComponentPlaces {
       if (this.taken.has(el) && this.isPlaced(el)) return true;
       // A later patch in the same diff can take a child without taking its old parent.
       this.detached.set(cid, el);
-      if (el.firstElementChild) {
-        for (const child of DOM.all(el, this.selector)) {
-          this.detached.set(this.cidOf(child)!, child);
+      for (const root of DOM.portalRoots(el)) {
+        if (root === el && !el.firstElementChild) continue;
+        for (const child of DOM.all(root, this.selector)) {
+          if (!this.isInsideIgnored(child)) {
+            this.detached.set(this.cidOf(child)!, child);
+          }
         }
       }
       el.remove();
       return true;
     }
-    if (el.firstElementChild) {
-      this.outermost(el).forEach((child) => this.detach(child));
+    for (const root of DOM.portalRoots(el)) {
+      if (root === el && !el.firstElementChild) continue;
+      this.outermost(root).forEach((child) => this.detach(child));
     }
     return false;
   }
@@ -141,10 +156,11 @@ export default class ComponentPlaces {
     return check(el);
   }
 
-  private outermost(el: Element): Element[] {
-    return DOM.all(el, this.selector).filter((child) => {
-      const parent = child.parentElement!.closest(this.selector);
-      return !parent || !el.contains(parent) || parent === el;
+  private outermost(root: Element | DocumentFragment): Element[] {
+    return DOM.all(root, this.selector).filter((child) => {
+      if (this.isInsideIgnored(child)) return false;
+      const parent = child.parentElement?.closest(this.selector);
+      return !parent || !root.contains(parent) || parent === root;
     });
   }
 }

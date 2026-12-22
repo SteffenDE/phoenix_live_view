@@ -307,7 +307,19 @@ export default class ViewClone {
   }
 
   private ownsDetachedOrLive(el: Element): boolean {
-    if (el.isConnected) return this.view.ownsElement(el);
+    if (el.isConnected) {
+      return (
+        this.view.ownsElement(el) ||
+        (DOM.isPhxSticky(el) && this.view.ownsElement(el.parentNode))
+      );
+    }
+    // A sticky host inside a detached wrapper belongs to the wrapper's view,
+    // while internals of the sticky view remain private to it.
+    if (DOM.isPhxSticky(el)) {
+      return el.parentElement
+        ? this.ownsDetachedOrLive(el.parentElement)
+        : true;
+    }
     // A detached parked wrapper has no enclosing view (`closestViewEl` is
     // null). Still skip internals of nested LiveViews and portals owned by
     // other views.
@@ -562,7 +574,10 @@ export default class ViewClone {
       const id = template.content.firstElementChild?.id;
       const teleported =
         (id ? document.getElementById(id) : null) ||
-        (id ? this.view.getPortalEntry(id)?.wrapper : null);
+        (id ? this.view.getPortalEntry(id)?.wrapper : null) ||
+        (template.id
+          ? this.view.getPortalEntryByTemplate(template.id)?.wrapper
+          : null);
       if (teleported?.hasAttribute(PHX_TELEPORTED_REF)) {
         const copy = this.clonePortalSubtree(
           this.el.ownerDocument,

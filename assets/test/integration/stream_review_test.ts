@@ -2516,4 +2516,336 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
     ack(ref);
     expect(by("txt").textContent).toBe("edited");
   });
+
+  test("removing a wrapper preserves a sticky LiveView moving into a locked destination", () => {
+    update({
+      0: '<section id="wrap"><div id="sticky-m" data-phx-sticky="" data-phx-session="s"></div></section>',
+      1: "",
+      s: ["<div>", '</div><div id="dest">', "</div>"],
+    });
+    const sticky = socket.getRootById("sticky-m")!;
+    stubChannel(sticky);
+    sticky.isConnected = () => true;
+    sticky.onJoin({
+      rendered: { 0: "old", s: ['<p id="st">', "</p>"] },
+      liveview_version: socket.version(),
+    });
+
+    const ref = hold("dest");
+    update({
+      0: "",
+      1: '<div id="sticky-m" data-phx-sticky="" data-phx-session="s"></div>',
+    });
+    expect(sticky.isDestroyed()).toBe(false);
+    sticky.update({ 0: "new" }, []);
+    ack(ref);
+
+    expect(socket.getRootById("sticky-m")).toBe(sticky);
+    expect(by("dest").querySelector("#st")?.textContent).toBe("new");
+  });
+
+  test.each([false, true])(
+    "promoting a direct non-stream placeholder into a stream row avoids duplicate IDs (locked=%p)",
+    (withLock) => {
+      const events: string[] = [];
+      (socket as any).hooks = {
+        Row: {
+          mounted() {
+            events.push("mounted");
+          },
+          updated() {
+            events.push("updated");
+          },
+          destroyed() {
+            events.push("destroyed");
+          },
+        },
+      };
+      update({
+        0: '<li id="a" phx-hook="Row">pending</li>',
+        1: {
+          k: { kc: 0 },
+          stream: ["0", [], []],
+          s: ['<li id="', '" phx-hook="Row">', "</li>"],
+        },
+        s: [
+          '<button id="lock"></button><ul id="rows" phx-update="stream">',
+          "",
+          "</ul>",
+        ],
+      });
+      const ref = withLock ? hold("lock") : null;
+      update({
+        0: "",
+        1: {
+          k: { 0: { 0: "a", 1: "ready" }, kc: 1 },
+          stream: ["0", [["a", -1, null, false]], []],
+        },
+      });
+      if (ref !== null) ack(ref);
+
+      expect(document.querySelectorAll("#a").length).toBe(1);
+      expect(by("a").textContent).toBe("ready");
+      expect(events).toEqual(["mounted", "updated"]);
+
+      update({ 1: { k: { kc: 0 }, stream: ["0", [], ["a"]] } });
+      expect(document.getElementById("a")).toBeNull();
+      expect(events).toEqual(["mounted", "updated", "destroyed"]);
+    },
+  );
+
+  test("hooked stream container beforeUpdate receives incoming rows and preserves mutations", () => {
+    const seen: string[] = [];
+    (socket as any).hooks = {
+      StreamHook: {
+        beforeUpdate(this: any, toEl: Element) {
+          seen.push(toEl.innerHTML);
+          const b = toEl.querySelector("#b");
+          if (b) b.setAttribute("data-client", "yes");
+        },
+      },
+    };
+    update({
+      0: list(["a"]),
+      s: ['<ul id="items" phx-hook="StreamHook" phx-update="stream">', "</ul>"],
+    });
+    update({ 0: rows(["b"]) });
+    expect(seen.length).toBe(1);
+    expect(seen[0]).toContain('id="b"');
+    expect(by("b").getAttribute("data-client")).toBe("yes");
+  });
+
+  test("stream_delete and stream reset reach a row moved out of its container by client JS", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Card: {
+        destroyed(this: any) {
+          events.push(`destroyed ${this.el.id}`);
+        },
+      },
+    };
+    update({
+      0: {
+        k: { 0: { 0: "x" }, 1: { 0: "y" }, kc: 2 },
+        stream: [
+          "0",
+          [
+            ["y", -1, null, false],
+            ["x", -1, null, false],
+          ],
+          [],
+        ],
+        s: ['<li id="', '" phx-hook="Card">item</li>'],
+      },
+      s: [
+        '<ul id="s1" phx-update="stream">',
+        '</ul><ul id="trash" phx-update="ignore"></ul>',
+      ],
+    });
+    by("trash").appendChild(by("x"));
+    update({ 0: { k: { kc: 0 }, stream: ["0", [], ["x"]] } });
+    expect(document.getElementById("x")).toBeNull();
+    expect(events).toEqual(["destroyed x"]);
+
+    by("trash").appendChild(by("y"));
+    update({ 0: { k: { kc: 0 }, stream: ["0", [], [], true] } });
+    expect(document.getElementById("y")).toBeNull();
+    expect(events).toEqual(["destroyed x", "destroyed y"]);
+  });
+
+  test("<select phx-update=stream> deletes and prepends cleanly under a lock and adopts parked options", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Opt: {
+        mounted() {
+          events.push("mounted");
+        },
+        destroyed() {
+          events.push("destroyed");
+        },
+      },
+    };
+    update({
+      0: {
+        k: { 0: { 0: "o1" }, 1: { 0: "o2" }, kc: 2 },
+        stream: [
+          "0",
+          [
+            ["o2", -1, null, false],
+            ["o1", -1, null, false],
+          ],
+          [],
+        ],
+        s: ['<option id="', '">opt</option>'],
+      },
+      1: '<option id="oa" phx-hook="Opt">A</option>',
+      2: "",
+      s: [
+        '<button id="lock"></button><select id="sel" phx-update="stream">',
+        '</select><select id="sel2"><optgroup id="g1">',
+        '</optgroup><optgroup id="g2">',
+        "</optgroup></select>",
+      ],
+    });
+    const origOpt = by("oa");
+    const r1 = hold("lock");
+    const r2 = hold("g2");
+
+    update({
+      0: {
+        k: { 0: { 0: "o0" }, kc: 1 },
+        stream: ["0", [["o0", 0, null, false]], ["o1"]],
+      },
+      1: "",
+      2: '<option id="oa" phx-hook="Opt">A2</option>',
+    });
+    ack(r1);
+    ack(r2);
+
+    expect(ids("sel")).toEqual(["o0", "o2"]);
+    expect(by("g2").querySelector("#oa")).toBe(origOpt);
+    expect(events).toEqual(["mounted"]);
+  });
+
+  test("ComponentPlaces does not steal or PHX_SKIP stale LiveComponents from phx-update=ignore", () => {
+    update({
+      0: 10,
+      1: 20,
+      c: {
+        1: { 0: "V1", r: 1, s: ['<div class="w">', "</div>"] },
+        10: {
+          0: 1,
+          r: 1,
+          s: [
+            '<div id="c10"><div id="ign" phx-update="ignore">',
+            "</div></div>",
+          ],
+        },
+        20: { 0: "", r: 1, s: ['<div id="c20">', "</div>"] },
+      },
+      s: ["", "", ""],
+    });
+    // Full diff updates CID 1 inside #ign; #ign keeps V1 while Rendered has V2.
+    update({ 0: 10, c: { 1: { 0: "V2" } } });
+    expect(by("ign").querySelector(".w")?.textContent).toBe("V1");
+
+    // Render CID 1 in #c20 while #ign remains: #ign stays untouched, #c20 gets V2.
+    update({ c: { 10: { 0: "" }, 20: { 0: 1 } } });
+    expect(by("ign").querySelector(".w")?.textContent).toBe("V1");
+    expect(by("c20").querySelector(".w")?.textContent).toBe("V2");
+  });
+
+  test("phx-update=ignore destroys removed sibling CIDs beside r:1 function components and on ignored stream reset/limit/update", () => {
+    update({
+      0: 1,
+      1: { r: 1, s: ['<i class="icon"></i>'] },
+      2: {
+        k: { kc: 0 },
+        stream: ["0", [], []],
+        s: ['<li id="', '">', "</li>"],
+      },
+      c: {
+        1: { 0: "C1", r: 1, s: ['<b id="c1">', "</b>"] },
+      },
+      s: [
+        '<div id="ig" phx-update="ignore">',
+        "",
+        '<ul id="is" phx-update="stream">',
+        "</ul></div>",
+      ],
+    });
+    // Client JS owns #ig.innerHTML; insert stream row with CID 2 while #ig is ignored.
+    by("ig").innerHTML = '<ul id="is" phx-update="stream"></ul>';
+    update({
+      2: {
+        k: { 0: { 0: "r1", 1: 2 }, kc: 1 },
+        stream: ["0", [["r1", -1, null, false]], []],
+      },
+      c: { 2: { 0: "C2", r: 1, s: ['<b id="c2">', "</b>"] } },
+    });
+    expect(reports).toEqual([]);
+
+    // Remove conditional CID 1 beside unchanged r:1 icon and reset ignored stream (dropping CID 2).
+    update({
+      0: "",
+      2: { k: { kc: 0 }, stream: ["0", [], [], true] },
+    });
+    expect(reports.flat()).toContain(1);
+    expect(reports.flat()).toContain(2);
+  });
+
+  test("DOM.findExistingParentCIDs skips fading phx-remove subtrees so live siblings receive send_update", () => {
+    const finish: (() => void)[] = [];
+    jest
+      .spyOn(socket, "transitionRemoves")
+      .mockImplementation((_nodes, _view, done) => {
+        finish.push(done);
+      });
+    update({
+      0: 1,
+      1: "",
+      c: {
+        1: { 0: 2, r: 1, s: ['<div id="p1" phx-remove="[]">', "</div>"] },
+        2: { 0: "V1", r: 1, s: ['<span id="k2">', "</span>"] },
+      },
+      s: ['<div id="old">', '</div><div id="live">', "</div>"],
+    });
+    // Fade #p1 (wrapping #k2), then mount CID 1 and CID 2 as live siblings.
+    update({ 0: "" });
+    update({
+      1: { 0: 1, 1: 2, s: ["", "", ""] },
+      c: {
+        1: { 0: "Parent V1", r: 1, s: ['<div id="live-p1">', "</div>"] },
+        2: { 0: "Child V1", r: 1, s: ['<span id="live-k2">', "</span>"] },
+      },
+    });
+    // Component-only update touching both must update #live-k2 too.
+    update({ c: { 1: { 0: "Parent V2" }, 2: { 0: "Child V2" } } });
+    expect(by("live-p1").textContent).toBe("Parent V2");
+    expect(by("live-k2").textContent).toBe("Child V2");
+    finish.forEach((done) => done());
+  });
+
+  test("cross-view loading locks release and flush surviving views on rejoin and destroy", () => {
+    const stickyEl = document.createElement("div");
+    stickyEl.id = "sticky-badge";
+    stickyEl.setAttribute("data-phx-sticky", "");
+    stickyEl.setAttribute("data-phx-session", "s");
+    document.body.appendChild(stickyEl);
+    const sticky = new View(stickyEl, socket, null, null, null);
+    stubChannel(sticky);
+    (socket as any).roots[sticky.id] = sticky;
+    sticky.isConnected = () => true;
+    sticky.onJoin({
+      rendered: { 0: "0", s: ['<span id="badge">', "</span>"] },
+      liveview_version: socket.version(),
+    });
+
+    // Lock #badge from root view, update sticky view, then rejoin root view.
+    view.putRef(
+      [{ el: by("badge"), lock: true, loading: true }],
+      "go",
+      "click",
+    );
+    sticky.update({ 0: "1" }, []);
+    expect(by("badge").textContent).toBe("0");
+
+    view.onJoin({
+      rendered: { s: ["<div>rejoined</div>"] },
+      liveview_version: socket.version(),
+    });
+    expect(by("badge").textContent).toBe("1");
+
+    // Lock #badge again, destroy root view before reply, then update sticky view.
+    view.putRef(
+      [{ el: by("badge"), lock: true, loading: true }],
+      "go2",
+      "click",
+    );
+    view.destroy();
+    expect(by("badge").hasAttribute("data-phx-ref-lock")).toBe(false);
+    sticky.update({ 0: "2" }, []);
+    expect(by("badge").textContent).toBe("2");
+    stickyEl.remove();
+  });
 });

@@ -117,8 +117,7 @@ export default class DOMPatch {
     if (targetCID) {
       this.targetContainer = this.clone
         ? this.clone.findComponent(targetCID)!
-        : DOM.findComponent(this.view.id, targetCID) ||
-          this.view.findDetachedPortalComponent(targetCID) ||
+        : this.view.findLiveComponent(targetCID) ||
           DOM.getComponent(this.view.id, targetCID);
     } else {
       this.targetContainer = container;
@@ -625,7 +624,7 @@ export default class DOMPatch {
         },
         // skip indexing from children when container is stream
         skipFromChildren: (from) => {
-          return from.getAttribute(phxUpdate) === PHX_STREAM;
+          return !isFromClone && from.getAttribute(phxUpdate) === PHX_STREAM;
         },
         onBeforeElChildrenUpdated: (fromEl, toEl) => {
           // Stream items are reconciled by `applyStream` (and in `isFromClone`
@@ -656,6 +655,15 @@ export default class DOMPatch {
           const existing = findExisting(el);
           if (existing) {
             cancelPendingRemove(existing);
+            if (
+              !clone &&
+              existing.getAttribute(PHX_TELEPORTED_REF) === view.id &&
+              !el.hasAttribute(PHX_TELEPORTED_REF)
+            ) {
+              existing.removeAttribute(PHX_TELEPORTED_REF);
+              existing.removeAttribute(PHX_TELEPORTED_SRC);
+              if (existing.id) view.dropPortalElementId(existing.id);
+            }
             reused.set(existing, [[existing, el]]);
             return existing;
           }
@@ -983,7 +991,30 @@ export default class DOMPatch {
                     op.deleteIds.length > 0 ||
                     op.reset,
                 );
-            this.trackBeforeUpdated(fromEl, toEl, hasStreamOps);
+            if (
+              hasStreamOps &&
+              (this.view.getHook(fromEl) || this.liveSocket.hasUpdateCallback())
+            ) {
+              // Temporarily attach extracted incoming stream rows to `toEl` so
+              // `beforeUpdate(toEl)` and `dom.onBeforeElUpdated(fromEl, toEl)`
+              // can inspect/modify incoming rows just as on `main`.
+              const attached: Element[] = [];
+              for (const op of incomingStreams.get(fromEl.id)!) {
+                op.items.forEach((itemEl) => {
+                  toEl.appendChild(itemEl);
+                  attached.push(itemEl);
+                });
+              }
+              try {
+                this.trackBeforeUpdated(fromEl, toEl, hasStreamOps);
+              } finally {
+                for (const itemEl of attached) {
+                  if (itemEl.parentNode === toEl) itemEl.remove();
+                }
+              }
+            } else {
+              this.trackBeforeUpdated(fromEl, toEl, hasStreamOps);
+            }
             // Returning `true` (instead of `fromEl`) avoids morphdom's
             // redundant per-element `indexTree(fromEl)` re-indexing.
             return true;
@@ -1003,23 +1034,18 @@ export default class DOMPatch {
     const applyStream = (liveContainer: Element, ops: StreamOp[]) => {
       const ignoredAncestor = findIgnoredAncestor(liveContainer);
       if (ignoredAncestor) {
-        // Anchor CIDs from stream inserts blocked by an existing
-        // `phx-update="ignore"` ancestor so `classifyDeadCIDs` neither
-        // prematurely destroys them nor leaks them when the container leaves.
+        // Track the simulated row membership and CIDs of stream operations
+        // blocked by an existing `phx-update="ignore"` ancestor so updates,
+        // deletes, resets, and limit evictions neither prematurely destroy nor
+        // permanently leak LiveComponents.
         if (!isFromClone) {
-          for (const op of ops) {
-            for (const delId of op.deleteIds) {
-              this.view.removeIgnoredStreamRow(ignoredAncestor, delId);
-            }
-            op.items.forEach((itemEl, rowId) => {
-              this.view.addIgnoredStreamRow(
-                ignoredAncestor,
-                rowId,
-                itemEl,
-                isJoinPatch,
-              );
-            });
-          }
+          const evictedItems = this.view.updateIgnoredStream(
+            ignoredAncestor,
+            liveContainer,
+            ops,
+            isJoinPatch,
+          );
+          evictedItems.forEach((itemEl) => discardUnmountedItem(itemEl));
         }
         // An existing `phx-update="ignore"` ancestor blocks stream inserts and
         // resets into its subtree (preserving ignored content), while explicit
@@ -1035,7 +1061,13 @@ export default class DOMPatch {
         if (ops.length === 0) return;
       }
 
+      const incomingInsertIds = new Set<string>();
+      for (const op of ops) {
+        for (const ins of op.inserts) incomingInsertIds.add(ins.id);
+      }
+
       const liveMap = new Map<string, Element>();
+      const promotedPlaceholders = new Map<string, Element>();
       const initialIds: string[] = [];
       const initialRefById = new Map<string, string>();
       let nonStreamAnchor: Element | null = null;
@@ -1055,6 +1087,15 @@ export default class DOMPatch {
           // all stream items) anchor appends; client-inserted nodes between
           // stream rows must not pull appended rows ahead of later rows.
           nonStreamAnchor = null;
+        } else if (
+          child.id &&
+          incomingInsertIds.has(child.id) &&
+          !isAlreadyFading(child)
+        ) {
+          // A direct non-stream placeholder with the same ID is being promoted
+          // into a stream row; reuse/replace it instead of duplicating its ID.
+          promotedPlaceholders.set(child.id, child);
+          nonStreamAnchor = null;
         } else if (!nonStreamAnchor) {
           nonStreamAnchor = child;
         }
@@ -1068,21 +1109,69 @@ export default class DOMPatch {
       const finalSet = new Set(ids);
       let containerChanged = false;
 
+      const removeStreamChild = (child: Element) => {
+        if (!this.maybePendingRemove(child)) {
+          if (!this.clone) {
+            DOMPatch.rescuePortals(child, this.liveSocket, this.view);
+          }
+          const detachedSelf = this.places?.detach(child) ?? false;
+          if (!detachedSelf) {
+            child.remove();
+            indexStreamRestorable(child);
+            deferredStreamDiscards.push(child);
+          }
+        }
+      };
+
       // 1. Remove deleted or evicted live stream items, detaching any
       //    LiveComponents for `ComponentPlaces` and deferring discard so
       //    cross-stream moves can reuse them.
       for (const [id, child] of liveMap) {
         if (!finalSet.has(id)) {
           containerChanged = true;
-          if (!this.maybePendingRemove(child)) {
-            if (!this.clone) {
-              DOMPatch.rescuePortals(child, this.liveSocket, this.view);
+          removeStreamChild(child);
+        }
+      }
+      // Also reach rows that client JS (e.g. Sortable) moved out of this
+      // stream container when the server deletes or resets them.
+      if (!ignoredAncestor) {
+        const seenMoved = new Set<Element>();
+        const removeMoved = (moved: Element) => {
+          if (
+            seenMoved.has(moved) ||
+            moved.parentElement === liveContainer ||
+            liveContainer.contains(moved) ||
+            finalSet.has(moved.id) ||
+            isAlreadyFading(moved) ||
+            (!clone && moved.isConnected && !this.view.ownsElement(moved))
+          ) {
+            return;
+          }
+          seenMoved.add(moved);
+          if (clone && moved.parentElement) {
+            clone.markVisited(moved.parentElement);
+          }
+          removeStreamChild(moved);
+        };
+        for (const op of ops) {
+          for (const delId of op.deleteIds) {
+            if (liveMap.has(delId) || finalSet.has(delId)) continue;
+            const moved = findScopedById(delId, true);
+            if (
+              moved &&
+              moved.hasAttribute(PHX_STREAM_REF) &&
+              (op.ref === "" || moved.getAttribute(PHX_STREAM_REF) === op.ref)
+            ) {
+              removeMoved(moved);
             }
-            const detachedSelf = this.places?.detach(child) ?? false;
-            if (!detachedSelf) {
-              child.remove();
-              indexStreamRestorable(child);
-              deferredStreamDiscards.push(child);
+          }
+          if (op.reset && op.ref !== "") {
+            const roots = clone
+              ? clone.roots()
+              : [this.container, ...this.view.allPortalWrappers()];
+            const sel = `[${PHX_STREAM_REF}="${CSS.escape(op.ref)}"]`;
+            for (const root of roots) {
+              DOM.all(root, sel, removeMoved);
             }
           }
         }
@@ -1150,12 +1239,10 @@ export default class DOMPatch {
             containerChanged = true;
             const ref = refById.get(id);
             if (ref) this.setStreamRef(itemEl, ref);
-            const restorable = takeStreamRestorable(
-              itemEl,
-              liveContainer,
-              liveContainer,
-              true,
-            );
+            const promoted = promotedPlaceholders.get(id) || null;
+            const restorable =
+              promoted ||
+              takeStreamRestorable(itemEl, liveContainer, liveContainer, true);
             if (restorable && restorable.nodeName === itemEl.nodeName) {
               cancelPendingRemove(restorable);
               if (ref) this.setStreamRef(restorable, ref);
@@ -1719,6 +1806,7 @@ export default class DOMPatch {
       if (previous?.id === source.id) {
         target.append(...previous.childNodes);
       } else if (previous) {
+        this.clone?.markVisited(template);
         if (!this.places?.detach(previous)) {
           this.onNodeDiscarded(previous);
         }
@@ -1803,13 +1891,14 @@ export default class DOMPatch {
       this.retirePortalWrapper(prevForTemplate.wrapper);
     }
     let portalTarget;
+    let reattached = false;
     if (existing) {
       // check if the element needs to be moved to another target
       if (portalContainer && !portalContainer.contains(existing)) {
         const wasDetached = !existing.isConnected && !!entry;
         portalContainer.appendChild(existing);
         if (wasDetached) {
-          this.view.onPortalReattached(existing);
+          reattached = true;
         }
       }
       // we already teleported in a previous patch
@@ -1841,6 +1930,9 @@ export default class DOMPatch {
     // to cleanup when the view is destroyed and to re-attach if its target
     // container is replaced or temporarily removed
     this.view.pushPortalElement(updated, targetSelector, el.id);
+    if (reattached) {
+      this.view.onPortalReattached(updated);
+    }
     return true;
   }
 
