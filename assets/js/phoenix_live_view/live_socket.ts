@@ -1002,6 +1002,7 @@ export default class LiveSocket {
           stickies.forEach((el) => newMainEl.appendChild(el));
           this.outgoingMainEl!.replaceWith(newMainEl);
           this.outgoingMainEl = null;
+          this.flushConnectedStickies();
           callback && callback(linkRef);
           onDone();
         });
@@ -1061,6 +1062,20 @@ export default class LiveSocket {
     const view = new View(el, this, null, flash, liveReferer);
     this.roots[view.id] = view;
     return view;
+  }
+
+  /** @internal */
+  flushConnectedStickies(exclude?: View) {
+    for (const root of Object.values(this.roots)) {
+      if (
+        root !== exclude &&
+        !root.isDestroyed() &&
+        DOM.isPhxSticky(root.el) &&
+        root.hasPendingParkedFlush()
+      ) {
+        root.flushParked();
+      }
+    }
   }
 
   /** @internal */

@@ -558,11 +558,12 @@ export default class View {
     ];
     this.clone = null;
     this.destroyElements(parked, false);
-    DOM.all(document, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (el) => {
+    const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
+    for (const el of this.refElements(selector)) {
       el.removeAttribute(PHX_REF_LOADING);
       el.removeAttribute(PHX_REF_SRC);
       el.removeAttribute(PHX_REF_LOCK);
-    });
+    }
   }
 
   onJoinComplete({ live_patch }, html, streams, events) {
@@ -668,7 +669,10 @@ export default class View {
     // A child LiveView whose host was parked off-DOM behind a parent lock when
     // its join reply arrived cannot attach to document yet; defer the join
     // patch until the parent reconnects `this.el` (flushed before child diffs).
-    if (this.parent && !document.getElementById(this.id)) {
+    if (
+      (this.parent || DOM.isPhxSticky(this.el)) &&
+      !document.getElementById(this.id)
+    ) {
       this.pendingParkedJoin = () =>
         this.applyJoinPatch(live_patch, html, streams, events);
       return;
@@ -1087,7 +1091,11 @@ export default class View {
     //    component diffs) `StreamTransferState`.
     // 4. Reconcile portals (`removeUnusedPortals`), flush `classifyDeadCIDs`
     //    once on the settled DOM, then dispatch events and join new children.
-    if (!this.clone && (this.hasLocks() || !this.el.isConnected))
+    if (
+      !this.clone &&
+      !isEmpty(diff) &&
+      (this.hasLocks() || !this.el.isConnected)
+    )
       this.clone = new ViewClone(this);
     if (this.clone && (this.clone.needsPatch || !isEmpty(diff))) {
       this.withRemovalBatch(
@@ -1390,19 +1398,29 @@ export default class View {
     });
   }
 
+  hasPendingParkedFlush(): boolean {
+    return !!(
+      (this.clone?.needsPatch && this.el.isConnected) ||
+      (this.pendingParkedJoin && document.getElementById(this.id))
+    );
+  }
+
+  flushParked() {
+    if (this.pendingParkedJoin && document.getElementById(this.id)) {
+      const runJoin = this.pendingParkedJoin;
+      this.pendingParkedJoin = null;
+      runJoin();
+    }
+    if (this.clone?.needsPatch && this.el.isConnected) {
+      if (this.patchFromClone()) this.joinNewChildren();
+    } else {
+      this.flushConnectedChildren();
+    }
+  }
+
   private flushConnectedChildren() {
-    this.eachChild((child) => {
-      if (child.pendingParkedJoin && child.el.isConnected) {
-        const runJoin = child.pendingParkedJoin;
-        child.pendingParkedJoin = null;
-        runJoin();
-      }
-      if (child.clone?.needsPatch && child.el.isConnected) {
-        if (child.patchFromClone()) child.joinNewChildren();
-      } else {
-        child.flushConnectedChildren();
-      }
-    });
+    this.eachChild((child) => child.flushParked());
+    this.liveSocket.flushConnectedStickies(this);
   }
 
   private componentIDsIn(
@@ -2124,6 +2142,28 @@ export default class View {
     });
   }
 
+  private refElements(selector: string): Element[] {
+    const views = this.liveSocket.views();
+    // A hook can also push from inside an element parked behind a lock, a
+    // detached portal wrapper, or a child LiveView parked behind a parent's lock.
+    return Array.from(
+      new Set(
+        DOM.all(document, selector).concat(
+          views.flatMap((view) =>
+            view
+              .parkedElements(selector)
+              .concat(
+                view.detachedPortalElements(selector),
+                view.el.isConnected
+                  ? []
+                  : view.elementsInRoots([view.el], selector),
+              ),
+          ),
+        ),
+      ),
+    );
+  }
+
   // The update of the reply is shown together with the updates that were held back.
   undoRefs(ref, phxEvent, onlyEls?, update?: () => void) {
     if (!this.isConnected()) {
@@ -2133,18 +2173,7 @@ export default class View {
     const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
     const views = this.liveSocket.views();
     const viewsWithClone = views.filter((view) => view.clone);
-    // A hook can also push from inside an element parked behind a lock, a
-    // detached portal wrapper, or a child LiveView parked behind a parent's lock.
-    let els = DOM.all(document, selector).concat(
-      views.flatMap((view) =>
-        view
-          .parkedElements(selector)
-          .concat(
-            view.detachedPortalElements(selector),
-            view.el.isConnected ? [] : DOM.all(view.el, selector),
-          ),
-      ),
-    );
+    let els = this.refElements(selector);
 
     if (onlyEls) {
       const parents = els.filter((el) => onlyEls.includes(el));

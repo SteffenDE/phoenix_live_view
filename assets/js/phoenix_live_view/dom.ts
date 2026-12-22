@@ -107,8 +107,11 @@ const DOM = {
     cid: string | number,
     doc: QueryableNode = document,
   ): Element | null {
-    return doc.querySelector(
-      `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`,
+    const selector = `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`;
+    const first = doc.querySelector(selector);
+    if (!first || !this.isFading(first, viewId)) return first;
+    return (
+      this.all(doc, selector).find((el) => !this.isFading(el, viewId)) || first
     );
   },
 

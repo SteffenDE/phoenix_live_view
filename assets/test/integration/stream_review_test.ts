@@ -1,5 +1,6 @@
 import { Socket } from "phoenix";
 import LiveSocket from "phoenix_live_view/live_socket";
+import View from "phoenix_live_view/view";
 import ViewClone from "phoenix_live_view/view_clone";
 import {
   rootContainer,
@@ -1768,5 +1769,359 @@ describe("linked-clone stream, child LiveView, and C6 regressions", () => {
     expect(by("main").querySelector("#badge")?.textContent).toBe(
       "Parent Badge",
     );
+  });
+
+  test("moving a keyed hook and nested LiveView between retained stream rows preserves live instances", () => {
+    const events: string[] = [];
+    (socket as any).hooks = {
+      Editor: {
+        mounted() {
+          events.push("mounted");
+        },
+        destroyed() {
+          events.push("destroyed");
+        },
+      },
+    };
+    const childHtml = (staticTok: string) =>
+      `<div id="inspector" data-phx-parent-id="root" data-phx-session="s" data-phx-static="${staticTok}"></div>`;
+
+    update({
+      0: {
+        k: {
+          0: {
+            0: "a",
+            1: `<div id="ed" phx-hook="Editor" phx-update="ignore"></div>${childHtml("tok-1")}`,
+          },
+          1: { 0: "b", 1: "" },
+          kc: 2,
+        },
+        stream: [
+          "0",
+          [
+            ["b", -1, null, false],
+            ["a", -1, null, false],
+          ],
+          [],
+        ],
+        s: ['<li id="', '">', "</li>"],
+      },
+      s: ['<ul id="rows" phx-update="stream">', "</ul>"],
+    });
+    const ed = by("ed");
+    ed.textContent = "client-state";
+    const child = view.getChildById("inspector");
+    stubChannel(child);
+    child.onJoin({
+      rendered: { s: ["<span>child-state</span>"] },
+      liveview_version: socket.version(),
+    });
+    expect(events).toEqual(["mounted"]);
+
+    // Move both keyed elements from retained row `a` to retained row `b`.
+    update({
+      0: {
+        k: {
+          0: { 0: "a", 1: "" },
+          1: {
+            0: "b",
+            1: `<div id="ed" phx-hook="Editor" phx-update="ignore"></div>${childHtml("")}`,
+          },
+          kc: 2,
+        },
+        stream: [
+          "0",
+          [
+            ["b", -1, null, false],
+            ["a", -1, null, false],
+          ],
+          [],
+        ],
+      },
+    });
+
+    expect(by("b").querySelector("#ed")).toBe(ed);
+    expect(ed.textContent).toBe("client-state");
+    expect(events).toEqual(["mounted"]);
+    expect(child.isDestroyed()).toBe(false);
+    expect(by("inspector").getAttribute("data-phx-static")).toBe("tok-1");
+    expect(by("b").querySelector("#inspector span")?.textContent).toBe(
+      "child-state",
+    );
+  });
+
+  test.each([false, true])(
+    "nested stream waits for outer row tag replacement and respects phx-update=ignore (locked=%p)",
+    (withLock) => {
+      const nestedStream = (ref: string, id: string, reset = false) => ({
+        k: { 0: { 0: id }, kc: 1 },
+        stream: reset
+          ? [ref, [[id, -1, null, false]], [], true]
+          : [ref, [[id, -1, null, false]], []],
+        s: ['<p id="', '">item</p>'],
+      });
+      update({
+        0: {
+          k: {
+            0: {
+              0: "a",
+              1: {
+                0: nestedStream("inner-tag", "sub1"),
+                s: ['<div id="nested-tag" phx-update="stream">', "</div>"],
+              },
+              2: {
+                0: nestedStream("inner-ign", "ign1"),
+                s: [
+                  '<div id="ign-box" phx-update="ignore"><div id="nested-ign" phx-update="stream">',
+                  "</div></div>",
+                ],
+              },
+            },
+            kc: 1,
+          },
+          stream: ["0", [["a", -1, null, false]], []],
+          s: ['<div id="', '">', "", "</div>"],
+        },
+        s: [
+          '<button id="lock"></button><div id="rows" phx-update="stream">',
+          "</div>",
+        ],
+      });
+      expect(ids("nested-tag")).toEqual(["sub1"]);
+      expect(ids("nested-ign")).toEqual(["ign1"]);
+
+      const ref = withLock ? hold("lock") : null;
+      update({
+        0: {
+          k: {
+            0: {
+              0: "a",
+              1: {
+                0: nestedStream("inner-tag", "sub2", true),
+                s: [
+                  '<section id="nested-tag" phx-update="stream">',
+                  "</section>",
+                ],
+              },
+              2: {
+                0: nestedStream("inner-ign", "ign2"),
+                s: [
+                  '<div id="ign-box" phx-update="ignore"><div id="nested-ign" phx-update="stream">',
+                  "</div></div>",
+                ],
+              },
+            },
+            kc: 1,
+          },
+          stream: ["0", [["a", -1, null, false]], []],
+        },
+      });
+      if (ref !== null) ack(ref);
+
+      expect(document.querySelector("section#nested-tag")).not.toBeNull();
+      expect(ids("nested-tag")).toEqual(["sub2"]);
+      expect(ids("nested-ign")).toEqual(["ign1"]);
+    },
+  );
+
+  test("dynamically added phx-update=ignore in a stream row anchors its LiveComponent CID", () => {
+    (socket as any).hooks = {
+      Widget: {
+        mounted(this: any) {
+          this.el.innerHTML = "<canvas></canvas>";
+        },
+      },
+    };
+    update({
+      0: { k: { kc: 0 }, s: ['<li id="', '">', "</li>"] },
+      s: ['<ul id="rows" phx-update="stream">', "</ul>"],
+    });
+    update({
+      0: {
+        k: {
+          0: {
+            0: "row-1",
+            1: {
+              0: 1,
+              s: [
+                '<div id="w1" phx-hook="Widget" phx-update="ignore">',
+                "</div>",
+              ],
+            },
+          },
+          kc: 1,
+        },
+        stream: ["0", [["row-1", -1, null, false]], []],
+      },
+      c: { 1: { 0: "A", r: 1, s: ['<div class="card">', "</div>"] } },
+    });
+
+    expect(reports).toEqual([]);
+    expect(() =>
+      update({
+        0: {
+          k: { 0: { 0: "row-2", 1: 2 }, kc: 1 },
+          stream: ["0", [["row-2", -1, null, false]], []],
+        },
+        c: { 2: { 0: "B", r: 1, s: -1 } },
+      }),
+    ).not.toThrow();
+  });
+
+  test("ViewClone does not steal host layout elements outside the LiveView", () => {
+    const header = document.createElement("header");
+    header.innerHTML = '<div id="brand">Host Brand</div>';
+    document.body.prepend(header);
+    const hostBrand = header.querySelector("#brand")!;
+
+    update({
+      0: "",
+      s: ['<button id="btn"></button><div id="slot">', "</div>"],
+    });
+    const ref = hold("btn");
+    update({ 0: '<div id="brand">LV Brand</div>' });
+    ack(ref);
+
+    expect(header.querySelector("#brand")).toBe(hostBrand);
+    expect(hostBrand.textContent).toBe("Host Brand");
+    header.remove();
+  });
+
+  test("connected-only child LiveView behind a locked parent element flushes on unlock", () => {
+    const freshEl = document.createElement("div");
+    freshEl.id = "fresh-root";
+    freshEl.setAttribute("data-phx-session", "p");
+    freshEl.innerHTML = '<form id="f"><input id="q" value="" /></form>';
+    document.body.appendChild(freshEl);
+    const fresh = new View(freshEl, socket, null, null, null);
+    stubChannel(fresh);
+    (socket as any).roots[fresh.id] = fresh;
+    fresh.isConnected = () => true;
+
+    fresh.onJoin({
+      rendered: {
+        s: [
+          '<form id="f"><input id="q" value="" /><div id="child-lv" data-phx-parent-id="fresh-root" data-phx-session="c" data-phx-static=""></div></form>',
+        ],
+      },
+      liveview_version: socket.version(),
+    });
+    const child = fresh.getChildById("child-lv");
+    stubChannel(child);
+    child.isConnected = () => true;
+
+    const [ref] = fresh.putRef(
+      [
+        { el: by("q"), lock: true, loading: true },
+        { el: by("f"), lock: true, loading: true },
+      ],
+      "validate",
+      "change",
+    );
+    child.onJoin({
+      rendered: { s: ['<span id="child-msg">Ready</span>'] },
+      liveview_version: socket.version(),
+    });
+
+    fresh.undoRefs(ref, "validate");
+    expect(child.isJoinPending()).toBe(false);
+    expect(by("child-msg").textContent).toBe("Ready");
+    freshEl.remove();
+  });
+
+  test("tag-changed un-ided LiveComponent and locked element leaving locked ancestor avoid duplicates", () => {
+    update({
+      0: 1,
+      1: '<div id="item-x">Old</div>',
+      2: "",
+      c: { 1: { r: 1, s: ["<div>Card v1</div>"] } },
+      s: ['<div id="col-a">', "", '</div><div id="col-b">', "</div>"],
+    });
+    const ref1 = hold("col-a");
+    const ref2 = hold("item-x");
+
+    update({
+      0: "",
+      1: "",
+      2: {
+        0: 1,
+        s: ["", '<span id="item-x">New</span>'],
+      },
+      c: { 1: { r: 1, s: ["<span>Card v2</span>"] } },
+    });
+
+    expect(document.querySelectorAll('[data-phx-component="1"]').length).toBe(
+      1,
+    );
+    expect(document.querySelectorAll("#item-x").length).toBe(1);
+    ack(ref2);
+    ack(ref1);
+  });
+
+  test("parked sticky LiveView updated off-DOM flushes when reconnected by parent diff", () => {
+    update({
+      0: '<div id="sticky-lv" data-phx-sticky="" data-phx-session="s-sess"></div>',
+      1: "",
+      2: "",
+      s: [
+        '<div id="col-a">',
+        '</div><div id="col-b">',
+        '</div><div id="col-c">',
+        "</div>",
+      ],
+    });
+    const stickyView = socket.getRootById("sticky-lv")!;
+    expect(stickyView).toBeDefined();
+    stubChannel(stickyView);
+    stickyView.isConnected = () => true;
+    stickyView.onJoin({
+      rendered: { 0: "Track 1", s: ['<span id="track">', "</span>"] },
+      liveview_version: socket.version(),
+    });
+
+    const ref = hold("col-b");
+    update({
+      0: "",
+      1: '<div id="sticky-lv" data-phx-sticky="" data-phx-session="s-sess"></div>',
+    });
+    expect(stickyView.el.isConnected).toBe(false);
+
+    stickyView.update({ 0: "Track 2" }, []);
+    update({
+      1: "",
+      2: '<div id="sticky-lv" data-phx-sticky="" data-phx-session="s-sess"></div>',
+    });
+
+    expect(stickyView.el.isConnected).toBe(true);
+    expect(by("track").textContent).toBe("Track 2");
+    ack(ref);
+  });
+
+  test("re-adding a fading element/component does not reuse or target the fading copy", () => {
+    const finish: (() => void)[] = [];
+    jest
+      .spyOn(socket, "transitionRemoves")
+      .mockImplementation((_nodes, _view, done) => {
+        finish.push(done);
+      });
+    update({
+      0: 1,
+      c: {
+        1: { 0: "v1", r: 1, s: ['<div id="toast" phx-remove="[]">', "</div>"] },
+      },
+      s: ["<div>", "</div>"],
+    });
+    const first = by("toast");
+    update({ 0: "" });
+    expect(document.contains(first)).toBe(true);
+
+    // Re-add before fade ends, then send component-only update.
+    update({ 0: 1 });
+    update({ c: { 1: { 0: "v2" } } });
+    finish.forEach((done) => done());
+
+    const live = by("toast");
+    expect(live).not.toBe(first);
+    expect(live.textContent).toBe("v2");
   });
 });

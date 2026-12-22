@@ -907,5 +907,108 @@ describe("Portal handling", () => {
         "destroyed p-root",
       ]);
     });
+
+    test("closing a nested portal inside an outer portal under a lock removes it and destroys its CID", () => {
+      const pushes: Array<[string, any]> = [];
+      (view as any).channel.push = (event: string, payload: any) => {
+        pushes.push([event, payload]);
+        return { receive: () => ({ receive: () => ({ receive: () => {} }) }) };
+      };
+
+      update({
+        0: "open",
+        1: {
+          0: 1,
+          s: [
+            '<template id="tpl-inner" data-phx-portal="#inner-slot"><div id="p-inner">',
+            "</div></template>",
+          ],
+        },
+        c: { 1: { 0: "v1", r: 1, s: ['<div id="comp-1">', "</div>"] } },
+        s: [
+          '<button id="btn"></button><div id="portal-target"></div><template id="tpl-outer" data-phx-portal="#portal-target"><div id="p-outer"><span>',
+          '</span><div id="inner-slot"></div></div></template>',
+          "",
+        ],
+      });
+      expect(
+        document.querySelector("#inner-slot #p-inner #comp-1"),
+      ).not.toBeNull();
+
+      const [ref] = view.putRef(
+        [{ el: document.getElementById("btn")!, lock: true, loading: true }],
+        "act",
+        "click",
+      );
+      update({ 0: "closed", 1: "" });
+
+      expect(document.getElementById("p-inner")).toBeNull();
+      expect(
+        pushes.some(
+          ([ev, p]) => ev === "cids_will_destroy" && p.cids.includes(1),
+        ),
+      ).toBe(true);
+      view.undoRefs(ref, "act");
+      expect(document.getElementById("p-inner")).toBeNull();
+    });
+
+    test("mounts a sibling portal whose target is rendered by a later portal on unlock", () => {
+      update({
+        0: "",
+        s: [
+          '<button id="btn"></button><div id="portal-target"></div><div>',
+          "</div>",
+        ],
+      });
+      const [ref] = view.putRef(
+        [{ el: document.getElementById("btn")!, lock: true, loading: true }],
+        "open",
+        "click",
+      );
+      update({ 0: "loading" });
+
+      view.undoRefs(ref, "open", null, () => {
+        update({
+          0: '<template id="tpl-inner" data-phx-portal="#inner-slot"><div id="p-inner">Tooltip</div></template><template id="tpl-outer" data-phx-portal="#portal-target"><div id="p-outer"><div id="inner-slot"></div></div></template>',
+        });
+      });
+
+      expect(document.querySelector("#inner-slot #p-inner")?.textContent).toBe(
+        "Tooltip",
+      );
+    });
+
+    test("clears locks on a detached portal wrapper across reconnect/rejoin", () => {
+      const rendered = (hasTarget: boolean, label: string) => ({
+        0: hasTarget ? '<div id="portal-target"></div>' : "",
+        1: label,
+        s: [
+          "",
+          '<template id="tp" data-phx-portal="#portal-target"><div id="wrap"><button id="p-btn">',
+          "</button></div></template>",
+        ],
+      });
+      update(rendered(true, "a"));
+      const btn = document.getElementById("p-btn")!;
+      view.putRef([{ el: btn, lock: true, loading: true }], "go", "click");
+
+      // Detach portal while its button is locked, then simulate disconnect/rejoin.
+      update({ 0: "" });
+      expect(btn.isConnected).toBe(false);
+
+      view.onClose("error");
+      view.onJoin({
+        rendered: rendered(true, "b"),
+        liveview_version: view.liveSocket.version(),
+      });
+      expect(document.getElementById("p-btn")?.textContent).toBe("b");
+      expect(
+        document.getElementById("p-btn")?.hasAttribute("data-phx-ref-lock"),
+      ).toBe(false);
+      expect(view.clone).toBeNull();
+
+      update({ 1: "c" });
+      expect(document.getElementById("p-btn")?.textContent).toBe("c");
+    });
   });
 });

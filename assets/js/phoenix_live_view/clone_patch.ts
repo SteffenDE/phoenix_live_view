@@ -70,9 +70,29 @@ export default class ClonePatch {
       this.patchInside(clone.el);
     }
     this.notifyAdded();
-    for (const [template, onPage] of this.portals) {
-      this.patchPortal(template, onPage);
-      this.notifyAdded();
+    let pass = 0;
+    let progressed = true;
+    while (this.portals.length > 0 && progressed && pass < 8) {
+      progressed = false;
+      pass++;
+      const current = this.portals.splice(0);
+      const deferred: [template: HTMLTemplateElement, onPage: Element][] = [];
+      for (const [template, onPage] of current) {
+        if (this.patchPortal(template, onPage)) {
+          progressed = true;
+          this.notifyAdded();
+        } else {
+          deferred.push([template, onPage]);
+        }
+      }
+      if (deferred.length > 0) {
+        this.portals.unshift(...deferred);
+      }
+    }
+    // Any portal still waiting after sibling portals settle has a target
+    // behind an active lock; keep its template visited for unlock.
+    for (const [template] of this.portals) {
+      this.clone.markVisited(template);
     }
     // Other places had the chance to take elements out of removed ones.
     this.unused.forEach(([node, parent]) => {
@@ -309,45 +329,43 @@ export default class ClonePatch {
   }
 
   private create(node: Element): Element {
-    // If an element with the same ID switched HTML tags while leaving a locked
-    // ancestor, retire the obsolete live placement before publishing the new
-    // element so the document never exposes duplicate IDs.
-    if (node.id) {
-      const stale = document.getElementById(node.id);
-      if (
-        stale &&
-        stale.localName !== node.localName &&
-        !stale.hasAttribute(PHX_TELEPORTED_REF) &&
-        this.view.ownsElement(stale) &&
-        !DOM.isLocked(stale) &&
-        !DOM.isFading(stale, this.view.id)
-      ) {
-        const origin = this.clone.inCopy(stale);
-        if (!origin || !this.clone.isAttached(origin)) {
-          DOMPatch.rescuePortals(stale, this.view.liveSocket, this.view);
-          this.clone.parkDescendants(stale);
-          // Detach any remaining descendants whose copy origin is still
-          // attached (e.g. unkeyed children moved by morphdom's moveChildren)
-          // so notifyDiscarded only runs on genuinely discarded nodes.
-          if (stale.firstChild) {
-            const detachAttached = (parent: Node) => {
-              let child = parent.firstChild;
-              while (child) {
-                const next = child.nextSibling;
-                const childOrigin = this.clone.inCopy(child);
-                if (childOrigin && this.clone.isAttached(childOrigin)) {
-                  child.parentNode?.removeChild(child);
-                } else if (child.firstChild) {
-                  detachAttached(child);
-                }
-                child = next;
+    // If an element with the same identity (ID, magic ID, or component CID)
+    // switched HTML tags while leaving a locked ancestor, retire the obsolete
+    // live placement before publishing the new element so the document never
+    // exposes duplicate IDs or duplicate `[data-phx-component]` placements.
+    const stale = this.clone.findLiveStale(node);
+    if (
+      stale &&
+      stale.localName !== node.localName &&
+      !stale.hasAttribute(PHX_TELEPORTED_REF) &&
+      this.view.ownsElement(stale) &&
+      !DOM.isFading(stale, this.view.id)
+    ) {
+      const origin = this.clone.inCopy(stale);
+      if (!origin || !this.clone.isAttached(origin)) {
+        DOMPatch.rescuePortals(stale, this.view.liveSocket, this.view);
+        this.clone.parkDescendants(stale);
+        // Detach any remaining descendants whose copy origin is still
+        // attached (e.g. unkeyed children moved by morphdom's moveChildren)
+        // so notifyDiscarded only runs on genuinely discarded nodes.
+        if (stale.firstChild) {
+          const detachAttached = (parent: Node) => {
+            let child = parent.firstChild;
+            while (child) {
+              const next = child.nextSibling;
+              const childOrigin = this.clone.inCopy(child);
+              if (childOrigin && this.clone.isAttached(childOrigin)) {
+                child.parentNode?.removeChild(child);
+              } else if (child.firstChild) {
+                detachAttached(child);
               }
-            };
-            detachAttached(stale);
-          }
-          stale.remove();
-          this.notifyDiscarded(stale);
+              child = next;
+            }
+          };
+          detachAttached(stale);
         }
+        stale.remove();
+        this.notifyDiscarded(stale);
       }
     }
     const el = this.targetOf(node, false);
@@ -397,7 +415,7 @@ export default class ClonePatch {
     node.childNodes.forEach((child) => this.notifyDiscarded(child));
   }
 
-  private patchPortal(template: HTMLTemplateElement, onPage: Element) {
+  private patchPortal(template: HTMLTemplateElement, onPage: Element): boolean {
     syncAttributes(onPage, template);
     (onPage as HTMLTemplateElement).content.replaceChildren(
       template.content.cloneNode(true),
@@ -415,9 +433,9 @@ export default class ClonePatch {
       const targetDeferredInCopy = this.clone.all(selector).length > 0;
       if (targetDeferredInCopy) {
         // The portal's target container exists in the server's latest tree
-        // behind an active lock. Wait until the lock releases it to the page.
+        // behind an active lock or in a sibling portal not yet mounted.
+        if (!entry) return false;
         this.clone.markVisited(template);
-        if (!entry) return;
       } else if (!(entry && entry.target === selector)) {
         throw new Error(
           "portal target with selector " + selector + " not found",
@@ -456,6 +474,7 @@ export default class ClonePatch {
       }
     }
     this.view.pushPortalElement(el, selector, template.id);
+    return true;
   }
 
   // A hook or callback can look at the children, too.

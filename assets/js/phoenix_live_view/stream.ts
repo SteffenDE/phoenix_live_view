@@ -16,6 +16,7 @@ export type StreamOp = {
   deleteIds: string[];
   reset: boolean;
   items: Map<string, Element>;
+  parentContainerId?: string;
 };
 
 export type StreamSimulation = {
@@ -27,7 +28,11 @@ export type StreamSimulation = {
   items: Map<string, Element>;
 };
 
-function allWithPortals(root: Root, selector: string): Element[] {
+function allWithPortals(
+  root: Root,
+  selector: string,
+  templateByContent?: Map<DocumentFragment, Element>,
+): Element[] {
   const matches: Element[] = [];
   if (root instanceof Element && root.matches(selector)) {
     matches.push(root);
@@ -35,7 +40,8 @@ function allWithPortals(root: Root, selector: string): Element[] {
   DOM.all(root, selector, (el) => matches.push(el));
   DOM.all(root, `template[${PHX_PORTAL}]`, (tpl) => {
     if (DOM.isPortalTemplate(tpl)) {
-      matches.push(...allWithPortals(tpl.content, selector));
+      templateByContent?.set(tpl.content, tpl);
+      matches.push(...allWithPortals(tpl.content, selector, templateByContent));
     }
   });
   return matches;
@@ -75,8 +81,11 @@ export function extractStreams(
   const rawByRef = new Map<string, any>();
   rawStreams.forEach((stream) => rawByRef.set(String(stream[0]), stream));
 
-  const markers = allWithPortals(root, `[${PHX_STREAM_ID}]`);
+  const templateByContent = new Map<DocumentFragment, Element>();
+  const markers = allWithPortals(root, `[${PHX_STREAM_ID}]`, templateByContent);
   const seenByContainer = new Map<Element, Set<string>>();
+  const entries: Array<{ container: Element; ref: string; raw: any }> = [];
+  const containerSet = new Set<Element>();
 
   for (const marker of markers) {
     const ref = decodeURIComponent(marker.getAttribute(PHX_STREAM_ID)!);
@@ -101,7 +110,33 @@ export function extractStreams(
     }
     if (seenRefs.has(ref)) continue;
     seenRefs.add(ref);
+    containerSet.add(container);
+    entries.push({ container, ref, raw });
+  }
 
+  // Record enclosing stream containers before detaching any outer stream items
+  // so nested stream ops wait until their enclosing row finishes morphing.
+  const parentContainerByEl = new Map<Element, string>();
+  if (containerSet.size > 1) {
+    for (const container of containerSet) {
+      let cur: Node | null = container.parentNode;
+      while (cur) {
+        if (cur instanceof Element) {
+          if (containerSet.has(cur) && cur.id) {
+            parentContainerByEl.set(container, cur.id);
+            break;
+          }
+          cur = cur.parentNode;
+        } else if (cur instanceof DocumentFragment) {
+          cur = templateByContent.get(cur) || null;
+        } else {
+          cur = null;
+        }
+      }
+    }
+  }
+
+  for (const { container, ref, raw } of entries) {
     const [_ref, rawInserts, rawDeletes, rawReset] = raw;
     // `rawInserts` is newest-first; iterating in order lets the earliest insert's
     // placement/limit options win when the same ID was inserted twice.
@@ -132,6 +167,7 @@ export function extractStreams(
       deleteIds: Array.from(rawDeletes),
       reset: rawReset !== undefined,
       items,
+      parentContainerId: parentContainerByEl.get(container),
     };
     const list = byContainer.get(container.id) || [];
     list.push(op);

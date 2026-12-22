@@ -304,9 +304,14 @@ export default class ViewClone {
   }
 
   private ownsDetachedOrLive(el: Element): boolean {
+    if (el.isConnected) return this.view.ownsElement(el);
     // A detached parked wrapper has no enclosing view (`closestViewEl` is
-    // null). Still skip internals of nested LiveViews, which have their own.
-    return this.view.ownsElement(el) || !DOM.closestViewEl(el);
+    // null). Still skip internals of nested LiveViews and portals owned by
+    // other views.
+    return (
+      this.view.ownsElement(el) ||
+      (!DOM.closestViewEl(el) && !el.closest(`[${PHX_TELEPORTED_REF}]`))
+    );
   }
 
   /**
@@ -449,10 +454,74 @@ export default class ViewClone {
     return existing;
   }
 
+  /**
+   * Finds a live page element with the same identity as `node` (by `id`,
+   * `PHX_MAGIC_ID`, or view-owned `PHX_COMPONENT`) that switched HTML tags.
+   */
+  findLiveStale(node: Element): Element | null {
+    const magic = node.getAttribute(PHX_MAGIC_ID);
+    let stale: Element | null = null;
+    if (node.id) {
+      stale = document.getElementById(node.id);
+      if (!stale && magic) {
+        const byMagic = this.findLiveByMagicId(magic);
+        if (byMagic && DOM.private(byMagic, "clientsideIdAttribute")) {
+          stale = byMagic;
+        }
+      }
+    } else if (magic) {
+      stale = this.findLiveByMagicId(magic);
+    }
+    if (!stale) {
+      const cid = node.getAttribute(PHX_COMPONENT);
+      if (cid && node.getAttribute(PHX_VIEW_REF) === this.view.id) {
+        stale = DOM.findComponent(this.view.id, cid);
+      }
+    }
+    return stale;
+  }
+
   // In the copy, the content of a portal stays in its template.
   private copyPortals() {
     this.all(`[${PHX_TELEPORTED_REF}]`).forEach((el) => el.remove());
     this.copyPortalsIn(this.el);
+  }
+
+  private clonePortalSubtree(
+    doc: Document,
+    onPage: Node,
+    portalRoot: Element,
+  ): Node {
+    if (
+      onPage instanceof Element &&
+      onPage !== portalRoot &&
+      (DOM.isPhxChild(onPage) || DOM.isPhxSticky(onPage))
+    ) {
+      const copy = doc.importNode(onPage, false);
+      this.link(copy, onPage);
+      DOM.copyIgnoredCIDs(copy, onPage);
+      return copy;
+    }
+    if (onPage instanceof HTMLTemplateElement) {
+      const copy = doc.importNode(onPage, true);
+      this.link(copy, onPage);
+      DOM.copyIgnoredCIDs(copy, onPage);
+      return copy;
+    }
+    const copy = doc.importNode(onPage, false);
+    this.link(copy, onPage);
+    if (onPage instanceof Element) {
+      DOM.copyIgnoredCIDs(copy as Element, onPage);
+    }
+    onPage.childNodes.forEach((child) => {
+      // Never pull nested teleported portals into an outer portal's template
+      // copy; each portal template clones and links its own live wrapper.
+      if (child instanceof Element && child.hasAttribute(PHX_TELEPORTED_REF)) {
+        return;
+      }
+      copy.appendChild(this.clonePortalSubtree(doc, child, portalRoot));
+    });
+    return copy;
   }
 
   private copyPortalsIn(root: Element | DocumentFragment) {
@@ -463,15 +532,14 @@ export default class ViewClone {
         (id ? document.getElementById(id) : null) ||
         (id ? this.view.getPortalEntry(id)?.wrapper : null);
       if (teleported?.hasAttribute(PHX_TELEPORTED_REF)) {
-        const copy = this.el.ownerDocument.importNode(teleported, true);
-        this.linkAll(copy, teleported);
+        const copy = this.clonePortalSubtree(
+          this.el.ownerDocument,
+          teleported,
+          teleported,
+        ) as Element;
         this.dropFading(teleported);
         copy.removeAttribute(PHX_TELEPORTED_REF);
         copy.removeAttribute(PHX_TELEPORTED_SRC);
-        DOM.findPhxChildren(copy, this.view.id).forEach((el) =>
-          el.replaceChildren(),
-        );
-        DOM.findPhxSticky(copy).forEach((el) => el.replaceChildren());
         template.content.replaceChildren(copy);
       }
       this.copyPortalsIn(template.content);
